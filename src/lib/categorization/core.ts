@@ -1,5 +1,5 @@
 import { categorizeTransaction } from "@/lib/categorizer";
-import { debugError } from '@/lib/utils/debug';
+import { debugLog, debugError } from '@/lib/utils/debug';
 import { isLLMError } from "@/lib/llm/types";
 import { defaultSubtype } from "@/lib/classification/subtypeCategories";
 import { TransactionType } from "@/models/TransactionType";
@@ -42,7 +42,40 @@ export interface CategorizationCoreOptions {
   generate: (prompt: string) => Promise<string>;
   onProgress?: (progress: CategorizationProgress) => void;
   batchSize?: number;
+  /**
+   * Optional prompt-aware capacity check. When supplied, batches are filled in
+   * source order until adding the next transaction would exceed its context
+   * budget, rather than assuming every description has the same token cost.
+   */
+  fitsBatch?: (batch: CategorizationTransactionInput[]) => boolean;
   statementType?: StatementType;
+}
+
+export function packCategorizationBatches(
+  transactions: CategorizationTransactionInput[],
+  maxBatchSize: number,
+  fitsBatch?: (batch: CategorizationTransactionInput[]) => boolean,
+): CategorizationTransactionInput[][] {
+  if (!fitsBatch) return batchTransactions(transactions, maxBatchSize);
+
+  const batches: CategorizationTransactionInput[][] = [];
+  let current: CategorizationTransactionInput[] = [];
+
+  for (const transaction of transactions) {
+    const candidate = [...current, transaction];
+    if (candidate.length <= maxBatchSize && fitsBatch(candidate)) {
+      current = candidate;
+      continue;
+    }
+
+    if (current.length > 0) batches.push(current);
+    // Keep an individually over-budget item in its own batch. Its caller can
+    // classify it locally without ever dispatching an over-budget provider call.
+    current = [transaction];
+  }
+
+  if (current.length > 0) batches.push(current);
+  return batches;
 }
 
 export function batchTransactions<T>(
@@ -73,9 +106,10 @@ export async function runCategorizationCore(
   }
 
   const allResults: CategorizationResult[] = [];
-  const batches = batchTransactions(
+  const batches = packCategorizationBatches(
     categorizableTransactions,
-    options.batchSize ?? CATEGORIZATION_BATCH_SIZE
+    options.batchSize ?? CATEGORIZATION_BATCH_SIZE,
+    options.fitsBatch,
   );
 
   for (let index = 0; index < batches.length; index++) {
@@ -86,6 +120,25 @@ export async function runCategorizationCore(
       processed: allResults.length,
       current: batch.length,
     });
+
+    // `packCategorizationBatches` isolates a transaction that cannot fit even
+    // by itself. Do not send that known-overflow request to the provider; the
+    // same keyword fallback used for other non-cancellation failures preserves
+    // a complete result set without a wasted call.
+    if (options.fitsBatch && !options.fitsBatch(batch)) {
+      debugLog('Categorizer', 'Batch exceeds the known context budget; using keyword fallback without an LLM call', {
+        batchSize: batch.length,
+      });
+      for (const transaction of batch) {
+        allResults.push({
+          id: transaction.id,
+          category: categorizeByKeywords(transaction),
+          confidence: 0.3,
+          source: 'keyword',
+        });
+      }
+      continue;
+    }
 
     const prompt = buildCategorizationPrompt(batch, options.statementType);
 
@@ -100,9 +153,18 @@ export async function runCategorizationCore(
             ...result,
           });
         } else {
+          // The batch SUCCEEDED but the model's response held no valid entry for
+          // this row (omitted, or dropped by validation — see the companion log
+          // in prompts.ts). This was previously silent, which made the fallback
+          // undiagnosable from the console. Log every occurrence.
+          const keywordCategory = categorizeByKeywords(transaction);
+          debugLog('Categorizer', '[KEYWORD FALLBACK] batch succeeded but the model returned no valid entry for this row — keyword guess applied', {
+            id: transaction.id,
+            keywordCategory,
+          });
           allResults.push({
             id: transaction.id,
-            category: categorizeByKeywords(transaction),
+            category: keywordCategory,
             confidence: 0.3,
             source: "keyword",
           });

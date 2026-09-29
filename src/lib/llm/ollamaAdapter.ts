@@ -3,6 +3,7 @@ import type {
   TokenUsage,
   ChatChunk,
   LLMAdapter,
+  FinishReason,
 } from './types';
 import { LLMError, type FailureKind } from './types';
 import { ENFORCE_JSON_SCHEMA_ON_WIRE } from './types';
@@ -135,7 +136,12 @@ export const ollamaAdapter: LLMAdapter = {
           }
         : undefined;
 
-    return { text, usage };
+    // done_reason 'length' = the model hit its num_predict cap mid-generation —
+    // the response is truncated by definition, even if a prefix could be salvaged.
+    const finishReason: FinishReason =
+      data.done_reason === 'length' ? 'length' : data.done ? 'stop' : null;
+
+    return { text, usage, finishReason };
   },
 
   async *chatStream(baseUrl, model, messages, options) {

@@ -29,6 +29,8 @@ import { getClient } from './index';
 import type { LLMRuntimeConfig, TokenUsage } from './types';
 import { useSettingsStore, calibrationKey, type CalibrationRatios } from '@/lib/store/settingsStore';
 import { debugLog, debugWarn } from '@/lib/utils/debug';
+import { EXTRACTION_SYSTEM_PROMPT } from './prompts';
+import { CC_TRANSACTIONS_SCHEMA } from '@/lib/parsers/prompts';
 
 // A large, realistic block of statement lines (date, merchant + city, amount, DR/CR). Currency is
 // omitted: per-line currency codes aren't reliably present in real statements (this app's INR
@@ -38,62 +40,37 @@ import { debugLog, debugWarn } from '@/lib/utils/debug';
 // Large relative to the one-line instruction so promptTokens is dominated by the sample, making
 // the measured ratio representative of statement text rather than instruction prose.
 export const CALIBRATION_SAMPLE = [
-  '04 MAR STARBUCKS MUMBAI 450.00 DR',
-  '05 MAR AMAZON RETAIL BENGALURU 2,399.00 DR',
-  '06 MAR BIG BASKET GROCERY 1,850.50 DR',
-  '07 MAR SALARY CREDIT HYDERABAD 95,000.00 CR',
-  '08 MAR NETFLIX SUBSCRIPTION 649.00 DR',
-  '09 MAR UBER RIDES BENGALURU 320.00 DR',
-  '10 MAR SWIGGY FOOD ORDER 540.00 DR',
-  '11 MAR ELECTRICITY BILL MUMBAI 2,100.00 DR',
-  '12 MAR PHONEPE TRANSFER FRIEND 1,000.00 DR',
-  '13 MAR BOOKMYSHOW TICKETS 720.00 DR',
-  '14 MAR FUEL BP PETROL PUMP 3,500.00 DR',
-  '15 MAR INTEREST CREDIT SAVINGS 12.40 CR',
-  '16 MAR ZOMATO FOOD DELIVERY 610.00 DR',
-  '17 MAR FLIPKART ELECTRONICS 4,999.00 DR',
-  '18 MAR GYM MEMBERSHIP ANNUAL 8,000.00 DR',
-  '19 MAR ATM CASH WITHDRAWAL 2,000.00 DR',
-  '20 MAR GOOGLE CLOUD SERVICES 1,200.00 DR',
-  '21 MAR INSURANCE PREMIUM 5,600.00 DR',
-  '22 MAR BROADBILL FIBER NET 999.00 DR',
-  '23 MAR MEDPLUS PHARMACY 245.00 DR',
-  '24 MAR RELIANCE FRESH GROCERY 1,332.00 DR',
-  '25 MAR IRCTC TRAIN TICKET 880.00 DR',
-  '26 MAR SPOTIFY PREMIUM 119.00 DR',
-  '27 MAR CARAFE COFFEE ROASTERS 340.00 DR',
-  '28 MAR HOTEL STAY GOA 7,500.00 DR',
-  '29 MAR REFUND PROCESSED RETAILER 1,499.00 CR',
-  '30 MAR DENTAL CLINIC VISIT 1,800.00 DR',
-  '31 MAR RENT TRANSFER LANDLORD 22,000.00 DR',
-  '01 APR CRED BILL PAY 4,500.00 DR',
-  '02 APR AMAZON PRIME RENEWAL 149.00 DR',
-  '03 APR LOCAL KIRANA STORE 220.00 DR',
-  '04 APR PETROL INDMAX FUEL 2,750.00 DR',
-  '05 APR COURSERA LEARNING 899.00 DR',
-  '06 APR H&M APPAREL STORE 1,299.00 DR',
-  '07 APR GROCERY OUTLET DELHI 980.00 DR',
-  '08 APR FASTAG RECHARGE 200.00 DR',
-  '09 APR DOMINOS PIZZA ORDER 599.00 DR',
-  '10 APR SALARY CREDIT HYDERABAD 95,000.00 CR',
-  '11 APR MEDLIFE PHARMACY 410.00 DR',
-  '12 APR MAKEMYTRIP FLIGHT BOOKING 6,200.00 DR',
+  '100||04/03/2026 09:15||STARBUCKS MUMBAI||||450.00||l',
+  '101||05/03/2026 12:10||AMAZON RETAIL BENGALURU||||2,399.00||l',
+  '102||06/03/2026 18:45||BIG BASKET GROCERY||||1,850.50||l',
+  '103||07/03/2026 00:00||SALARY CREDIT HYDERABAD||||+ 95,000.00||l',
+  '104||08/03/2026 21:00||NETFLIX SUBSCRIPTION||||649.00||l',
+  '105||09/03/2026 08:30||UBER RIDES BENGALURU||||320.00||l',
+  '106||10/03/2026 13:20||SWIGGY FOOD ORDER||||540.00||l',
+  '107||11/03/2026 10:05||ELECTRICITY BILL MUMBAI||||2,100.00||l',
+  '108||12/03/2026 17:40||PHONEPE TRANSFER FRIEND||||1,000.00||l',
+  '109||13/03/2026 19:00||BOOKMYSHOW TICKETS||||720.00||l',
+  '110||14/03/2026 07:50||FUEL BP PETROL PUMP||||3,500.00||l',
+  '111||15/03/2026 00:00||INTEREST CREDIT SAVINGS||||+ 12.40||l',
+  '112||16/03/2026 14:10||ZOMATO FOOD DELIVERY||||610.00||l',
+  '113||17/03/2026 16:25||FLIPKART ELECTRONICS||||4,999.00||l',
+  '114||18/03/2026 06:30||GYM MEMBERSHIP ANNUAL||||8,000.00||l',
+  '115||19/03/2026 11:45||ATM CASH WITHDRAWAL||||2,000.00||l',
+  '116||20/03/2026 22:05||GOOGLE CLOUD SERVICES||||1,200.00||l',
+  '117||21/03/2026 09:00||INSURANCE PREMIUM||||5,600.00||l',
+  '118||22/03/2026 08:15||BROADBILL FIBER NET||||999.00||l',
+  '119||23/03/2026 12:35||MEDPLUS PHARMACY||||245.00||l',
 ].join('\n');
 
-// Mirror the real transaction-extraction field set so the measured outputTokensPerInputLine is
-// representative of actual extraction. Uses the credit-card shape (the heaviest real case: the
-// transactionBase keys date, description, amount, type, reasoning, confidence, plus the four
-// CC currency/international fields), wrapped in the {transactions:[...]} envelope the real
-// extractor emits. CC is heavier than bank (bank adds only `balance`), and the chunker is shared
-// across both statement types, so calibrating to the heavier shape correctly sizes CC chunks and
-// slightly over-reserves for bank — and under-reserving is the bug. `reasoning` is the dominant
-// cost driver; it was missing from the earlier thin probe, which under-measured and reproduced
-// the truncation bug.
-const CALIBRATION_INSTRUCTION =
-  'Extract each transaction line below as a JSON object {"transactions":[...]} where each array ' +
-  'element has keys: date, description, amount, type ("debit" or "credit"), reasoning, confidence, ' +
-  'localCurrency, isInternationalTransaction, originalCurrency, originalAmount. ' +
-  'Return ONLY the JSON object, no explanation.';
+// Mirror the production CC transaction output contract so the measured completion size includes
+// the current fields (reasoning, sourceLine, currency metadata, and the transaction envelope).
+// The prompt remains intentionally short: input calibration must be dominated by the sample, not
+// by the full extraction rulebook. The production system prompt/schema are still sent below.
+export const CALIBRATION_INSTRUCTION =
+  'Extract every transaction line below into the JSON object {"transactions":[...]} with each ' +
+  'element containing date, description, amount, reasoning, type ("debit" or "credit"), ' +
+  'localCurrency, isInternationalTransaction, originalCurrency, originalAmount, confidence, ' +
+  'and sourceLine. Include tableHeader and _debug.totalCount when applicable. Return ONLY JSON.';
 
 function buildProbePrompt(): string {
   return `${CALIBRATION_INSTRUCTION}\n\n${CALIBRATION_SAMPLE}`;
@@ -131,29 +108,39 @@ export async function runCalibrationProbe(
 ): Promise<CalibrationRatios | null> {
   const prompt = buildProbePrompt();
   const sampleLineCount = CALIBRATION_SAMPLE.split('\n').length;
+  // Emit a start marker so a probe that hangs is visible in the console WHILE in flight.
+  // Without this the only logs are on completion/failure, so a stuck probe is invisible —
+  // the onboarding-stuck-on-step-3 bug was silent for exactly this reason.
+  debugLog(
+    'Calibration',
+    `Probing ${llmConfig.provider}/${llmConfig.model} — ${sampleLineCount} sample lines, up to 180s…`,
+  );
   try {
     const client = getClient(llmConfig.provider);
-    // No maxOutputTokens cap — a cap would truncate the output and corrupt the measurement.
-    // No systemPrompt — so promptTokens reflects only the probe string.
-    // Text mode (NOT json): both adapters' assertStructuredOptions guard requires a paired
-    // schema + schemaName for json mode and throws otherwise. The probe has no schema — it only
-    // reads usage.completionTokens, and the response content is irrelevant — so text mode is the
-    // honest choice (and with ENFORCE_JSON_SCHEMA_ON_WIRE=false the two are wire-identical anyway).
+    // Use the same system prompt and structured-output options as production extraction. The
+    // probe is measuring the current integration, not a simplified prompt that can drift away
+    // from the real request shape.
     const result = await client.generateWithUsage(
       llmConfig.baseUrl,
       llmConfig.model,
       prompt,
       {
         temperature: 0,
-        responseFormat: 'text',
+        responseFormat: 'json',
+        responseSchema: CC_TRANSACTIONS_SCHEMA,
+        schemaName: 'transactions',
+        systemPrompt: EXTRACTION_SYSTEM_PROMPT,
         stage: 'calibration',
         signal,
-        // 180s covers warm + mildly-cold 1-4B models (the parsing default per CLAUDE.md). A
-        // correct probe emits ~3,900 tokens (40 lines × ~98 tokens/line of real extraction
-        // verbosity), which is ~65-195s on local 1-4B hardware — NOT the 5-10s a thin probe
-        // would take. Slower/cold 7-8B models may time out and fall back to the safe
-        // DEFAULT_OUTPUT_TOKENS_PER_LINE; calibration is an optimization, never a gate. The
-        // cost is one-time per model (cached in settingsStore).
+        // 180s is the failure ceiling, not the expected time. A 20-line probe emits ~1,960
+        // tokens (20 × ~98 tokens/line of real extraction verbosity) — ~30-100s on local
+        // 1-4B hardware, the parsing default per CLAUDE.md. The sample was 40 lines (~3,900
+        // tokens) and reliably timed out on slower/cold models because generation, not prompt
+        // eval, is the cost; halving it keeps the rate measurement (input chars/token averages
+        // fine at 20 lines; output tokens/line over-reserves slightly — the safe direction)
+        // while cutting generation in half. A particularly cold/slow run may still time out
+        // and fall back to DEFAULT_OUTPUT_TOKENS_PER_LINE; calibration is an optimization,
+        // never a gate. One-time per model (cached in settingsStore).
         timeout: 180_000,
       },
     );
@@ -170,21 +157,65 @@ export async function runCalibrationProbe(
   }
 }
 
+// In-flight probes, keyed by the explicit (provider, model) config. A concurrent caller — e.g.
+// the import-start backstop firing while onboarding is still probing — gets the same provider
+// request instead of starting a second one. The shared request deliberately has no caller's
+// AbortSignal: each caller races its own wait against its own signal below, so cancelling one
+// caller cannot abort or strand another caller.
+const inflightCalibration = new Map<string, Promise<void>>();
+
+function waitForCalibrationOrAbort(
+  calibration: Promise<void>,
+  signal?: AbortSignal,
+): Promise<void> {
+  if (!signal) return calibration;
+  if (signal.aborted) return Promise.resolve();
+
+  return new Promise<void>((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      signal.removeEventListener('abort', finish);
+      resolve();
+    };
+
+    signal.addEventListener('abort', finish, { once: true });
+    calibration.then(finish, finish);
+  });
+}
+
 /**
- * Ensure the current (provider, model) is calibrated. Cache hit → no-op. Cache miss → probe
- * and store. On probe failure, leaves the cache empty so consumers fall back to the defaults.
+ * Ensure the current (provider, model) is calibrated. Cache hit → no-op. A probe already in
+ * flight for this key → await that same probe. Cache miss → probe and store. On probe failure,
+ * leaves the cache empty so consumers fall back to the defaults. Never throws.
  */
 export async function ensureModelCalibrated(
   llmConfig: LLMRuntimeConfig,
   signal?: AbortSignal,
 ): Promise<void> {
   const s = useSettingsStore.getState();
-  const key = calibrationKey(s.llmProvider, s.llmModel);
+  const key = calibrationKey(llmConfig.provider, llmConfig.model);
   if (key && s.calibrationByModel[key]) {
     return; // cache hit — this (provider, model) was probed before
   }
-  const ratios = await runCalibrationProbe(llmConfig, signal);
-  if (ratios) {
-    useSettingsStore.getState().setModelCalibration(ratios);
+  if (key && inflightCalibration.has(key)) {
+    return waitForCalibrationOrAbort(inflightCalibration.get(key)!, signal);
   }
+  // The shared request is independent of any one caller. A caller that aborts stops waiting
+  // through waitForCalibrationOrAbort, while another caller can continue using the same probe.
+  const promise = runCalibrationProbe(llmConfig).then((ratios) => {
+    if (ratios) {
+      useSettingsStore.getState().setModelCalibrationFor(llmConfig.provider, llmConfig.model, ratios);
+    }
+  });
+  if (key) {
+    inflightCalibration.set(key, promise);
+    // Clear on settle so a failed/timed-out probe can be retried on the next trigger. Attach
+    // both handlers directly; an ignored finally() promise would become an unhandled rejection
+    // if the cache write ever failed.
+    const clearInflight = () => inflightCalibration.delete(key);
+    promise.then(clearInflight, clearInflight);
+  }
+  return waitForCalibrationOrAbort(promise, signal);
 }

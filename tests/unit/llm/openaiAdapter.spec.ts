@@ -94,6 +94,28 @@ describe('createOpenAIAdapter', () => {
       });
     });
 
+    it('surfaces finish_reason from the wire: length, stop, and absent', async () => {
+      // 'length' = the model hit its output-token cap: the response is
+      // truncated and the retry engine must react (detect-and-shrink).
+      mockFetch.mockResolvedValueOnce(okResponse({
+        choices: [{ message: { content: '{"cut' }, finish_reason: 'length' }],
+      }));
+      const truncated = await adapter.generate(BASE, 'llama3', 'p', defaultOptions({}));
+      expect(truncated.finishReason).toBe('length');
+
+      mockFetch.mockResolvedValueOnce(okResponse({
+        choices: [{ message: { content: 'done' }, finish_reason: 'stop' }],
+      }));
+      const stopped = await adapter.generate(BASE, 'llama3', 'p', defaultOptions({}));
+      expect(stopped.finishReason).toBe('stop');
+
+      mockFetch.mockResolvedValueOnce(okResponse({
+        choices: [{ message: { content: 'done' } }],
+      }));
+      const absent = await adapter.generate(BASE, 'llama3', 'p', defaultOptions({}));
+      expect(absent.finishReason).toBeNull();
+    });
+
     it('emits response_format json_schema envelope with strict:false when json', async () => {
       mockFetch.mockResolvedValue(okResponse({
         choices: [{ message: { content: '{}' } }],

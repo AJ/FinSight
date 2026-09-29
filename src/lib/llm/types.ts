@@ -112,13 +112,20 @@ export interface StatusResult {
   selectedModel: string | null;
 }
 
+/**
+ * Why a generation stopped. 'length' means the model hit its output-token
+ * cap mid-generation — the response is truncated by definition, even when a
+ * valid prefix could be salvaged from the cut JSON.
+ */
+export type FinishReason = 'stop' | 'length' | null;
+
 export interface LLMAdapter {
   generate(
     baseUrl: string,
     model: string,
     prompt: string,
     options: AdapterOptions,
-  ): Promise<{ text: string; usage?: TokenUsage }>;
+  ): Promise<{ text: string; usage?: TokenUsage; finishReason: FinishReason }>;
   chatStream(
     baseUrl: string,
     model: string,
@@ -189,7 +196,7 @@ export interface LLMCallOptions {
 
 export interface LLMClient {
   generate(baseUrl: string, model: string, prompt: string, options: LLMCallOptions): Promise<string>;
-  generateWithUsage(baseUrl: string, model: string, prompt: string, options: LLMCallOptions): Promise<{ text: string; usage?: TokenUsage }>;
+  generateWithUsage(baseUrl: string, model: string, prompt: string, options: LLMCallOptions): Promise<{ text: string; usage?: TokenUsage; finishReason: FinishReason }>;
   chatStream(baseUrl: string, model: string, messages: { role: string; content: string }[], options: LLMCallOptions): AsyncIterable<ChatChunk>;
   listModels(baseUrl: string, selectedModel?: string): Promise<ModelInfo[]>;
   checkStatus(baseUrl: string, selectedModel?: string): Promise<StatusResult>;

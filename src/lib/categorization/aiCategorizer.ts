@@ -6,9 +6,11 @@ import {
   getContextWindowInfo,
   calculateMaxOutputTokens,
   calculateMaxItems,
+  estimateTokens,
+  fitsSingleShot,
   overflowKind,
 } from "@/lib/llm/contextWindow";
-import { CATEGORIZATION_SYSTEM_PROMPT, CATEGORIZATION_SCHEMA } from "./prompts";
+import { buildCategorizationPrompt, CATEGORIZATION_SYSTEM_PROMPT, CATEGORIZATION_SCHEMA } from "./prompts";
 import { findMerchantRuleForTransaction } from "@/lib/services/merchantRuleService";
 import { isValidCombo, defaultSubtype } from "@/lib/classification/subtypeCategories";
 import { addReason, type ReviewReason } from "@/lib/review/reviewReasons";
@@ -33,7 +35,10 @@ export type { CategorizationProgress, CategorizationResult } from "./types";
 // calibrate live. INPUT = description + amount + date in the batch prompt; OUTPUT = category
 // + confidence.
 const INPUT_TOKENS_PER_TRANSACTION = 40;
-const OUTPUT_TOKENS_PER_TRANSACTION = 15;
+// A result contains an id, subtype, category, confidence, and JSON syntax. This
+// reserve intentionally exceeds the old 15-token estimate so a packed batch has
+// room for valid output rather than merely enough room to start generating it.
+const OUTPUT_TOKENS_PER_TRANSACTION = 30;
 const MAX_BATCH_SIZE = 50;
 const MIN_BATCH_SIZE = 5;
 
@@ -52,6 +57,20 @@ export function deriveBatchSize(contextWindowTokens: number): number {
   );
   if (!raw || raw <= 0) return 1;
   return Math.max(MIN_BATCH_SIZE, Math.min(MAX_BATCH_SIZE, raw));
+}
+
+function fitsCategorizationBatch(
+  contextWindowTokens: number,
+  transactions: CategorizationTransactionInput[],
+  statementType?: StatementType,
+): boolean {
+  const prompt = buildCategorizationPrompt(transactions, statementType);
+  return fitsSingleShot(
+    contextWindowTokens,
+    estimateTokens(CATEGORIZATION_SYSTEM_PROMPT),
+    estimateTokens(prompt),
+    transactions.length * OUTPUT_TOKENS_PER_TRANSACTION,
+  );
 }
 
 /**
@@ -138,6 +157,9 @@ export async function categorizeTransactions(
     batchSize: contextInfo.contextLength
       ? deriveBatchSize(contextInfo.contextLength)
       : undefined,
+    fitsBatch: contextInfo.contextLength
+      ? (batch) => fitsCategorizationBatch(contextInfo.contextLength!, batch, options.statementType)
+      : undefined,
   });
 
   // Merchant rules apply AFTER classification as an override (user intent wins). The LLM has
@@ -149,7 +171,7 @@ export async function categorizeTransactions(
     if (!txn) return result;
     const matchedRule = findMerchantRuleForTransaction(txn);
     if (!matchedRule?.activeCategoryId) return result;
-    debugLog('MerchantRules', '[APPLIED override]', {
+    debugLog('MerchantRules: applied override', {
       merchantKey: matchedRule.merchantKey,
       categoryId: matchedRule.activeCategoryId,
       overLLM: result.category,

@@ -684,7 +684,7 @@ describe('LLMClient.generateWithUsage', () => {
     globalThis.fetch = vi.fn(async () =>
       new Response(
         JSON.stringify({
-          choices: [{ message: { content: '{"x":1}' } }],
+          choices: [{ message: { content: '{"x":1}' }, finish_reason: 'length' }],
           usage: { prompt_tokens: 40, completion_tokens: 120 },
         }),
         { status: 200, headers: { 'content-type': 'application/json' } },
@@ -708,5 +708,6 @@ describe('LLMClient.generateWithUsage', () => {
     expect(result.usage).toBeDefined();
     expect(result.usage?.promptTokens).toBe(40);
     expect(result.usage?.completionTokens).toBe(120);
+    expect(result.finishReason).toBe('length');
   });
 });

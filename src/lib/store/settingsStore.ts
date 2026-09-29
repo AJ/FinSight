@@ -164,11 +164,14 @@ export interface CalibrationRatios {
 /**
  * Cache key for per-model calibration. Returns null when no model is selected — callers must
  * not cache against a null model. Embeds provider so ratios never leak across providers even
- * if two providers happen to serve a model with the same id.
+ * if two providers happen to serve a model with the same id. The probe-v2 suffix invalidates
+ * every pre-v2 measurement: the probe's field set gained amountCell and sourceLine (2026-08-19),
+ * and ratios measured against the thinner output under-reserved the output budget and truncated
+ * real imports. Bump the suffix whenever the probe's output shape changes.
  */
 export function calibrationKey(provider: LLMProvider, model: string | null): string | null {
   if (!model) return null;
-  return `${provider}|${model}`;
+  return `${provider}|${model}|probe-v2`;
 }
 
 interface SettingsStore extends Settings {
@@ -188,6 +191,7 @@ interface SettingsStore extends Settings {
   setLLMModel: (model: string | null) => void;
   setModelContextLength: (length: number | null) => void;
   setModelCalibration: (ratios: CalibrationRatios) => void;
+  setModelCalibrationFor: (provider: LLMProvider, model: string, ratios: CalibrationRatios) => void;
 }
 
 export const useSettingsStore = create<SettingsStore>()(
@@ -248,6 +252,13 @@ export const useSettingsStore = create<SettingsStore>()(
       setModelCalibration: (ratios) => set((state) => {
         const key = calibrationKey(state.llmProvider, state.llmModel);
         if (!key) return {}; // No model selected — nothing to cache against.
+        return {
+          calibrationByModel: { ...state.calibrationByModel, [key]: ratios },
+        };
+      }),
+      setModelCalibrationFor: (provider, model, ratios) => set((state) => {
+        const key = calibrationKey(provider, model);
+        if (!key) return {};
         return {
           calibrationByModel: { ...state.calibrationByModel, [key]: ratios },
         };

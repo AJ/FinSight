@@ -529,6 +529,35 @@ describe('categorizeTransactions', () => {
     expect(mockFetch).toHaveBeenCalledTimes(2);
   });
 
+  it('packs verbose credit-card descriptions against the actual prompt budget', async () => {
+    mockGetContextWindowInfo.mockResolvedValue({
+      contextLength: 8192,
+      source: 'settings_cache',
+      provider: 'ollama',
+      modelId: 'llama3',
+    });
+    const txns = Array.from({ length: 25 }, (_, i) =>
+      makeTransaction({ id: String(i), description: `CARD MERCHANT ${i} ${'very-long-narration '.repeat(35)}` })
+    );
+    mockFetch.mockImplementation((_url: string, opts: RequestInit) => {
+      const prompt = JSON.parse(opts.body as string).prompt as string;
+      const ids = [...prompt.matchAll(/"id":\s*"(\d+)"/g)].map(match => match[1]);
+      return ollamaResponse(JSON.stringify(ids.map(id => ({
+        id, category: 'shopping', confidence: 0.9, source: 'ai', transactionSubType: 'purchase',
+      }))));
+    });
+
+    const results = await categorizeTransactions(txns, {
+      provider: 'ollama', baseUrl: 'http://localhost:11434', model: 'llama3', statementType: 'credit_card',
+    });
+
+    // Fixed count batching would put all 25 long descriptions in one request.
+    // Prompt-aware packing must split before dispatching an over-budget prompt.
+    expect(mockFetch.mock.calls.length).toBeGreaterThan(1);
+    expect(results).toHaveLength(25);
+    expect(results.every(result => result.source === 'ai')).toBe(true);
+  });
+
   it('passes a context-aware maxTokens to the generate call when context window is known', async () => {
     mockGetContextWindowInfo.mockResolvedValue({
       contextLength: 8192,
@@ -582,7 +611,7 @@ describe('categorizeTransactions', () => {
 });
 
 describe('deriveBatchSize', () => {
-  // deriveBatchSize(ctx) = clamp(calculateMaxItems(ctx, CATEGORIZATION_SYSTEM_PROMPT, 40, 15), [5, 50]).
+  // deriveBatchSize(ctx) = clamp(calculateMaxItems(ctx, CATEGORIZATION_SYSTEM_PROMPT, 40, 30), [5, 50]).
   // Linear-coupled regime (spec §6). CATEGORIZATION_SYSTEM_PROMPT is large (persona + category
   // taxonomy + rules), so windows too small to fit it yield a degenerate batch of 1; once the
   // window fits the overhead, batches grow with the window up to the 50-item cap.

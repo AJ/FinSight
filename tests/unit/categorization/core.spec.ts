@@ -1,4 +1,4 @@
-import { describe, it, expect, vi } from 'vitest';
+import { describe, it, expect, vi, beforeEach } from 'vitest';
 import '@/lib/categorization/categories'; // Register categories for real keyword matching
 import { LLMError } from '@/lib/llm/types';
 
@@ -6,6 +6,7 @@ import {
   shouldSkipAICategorization,
   categorizeByKeywords,
   batchTransactions,
+  packCategorizationBatches,
   runCategorizationCore,
 } from '@/lib/categorization/core';
 
@@ -102,6 +103,26 @@ describe('batchTransactions', () => {
     const batches = batchTransactions(txns, 10);
     expect(batches).toHaveLength(1);
     expect(batches[0]).toHaveLength(2);
+  });
+});
+
+describe('packCategorizationBatches', () => {
+  const transactions = Array.from({ length: 5 }, (_, i) => ({
+    id: String(i + 1), description: `Transaction ${i + 1}`, amount: i + 1, type: 'debit' as const,
+  }));
+
+  it('packs in source order until the real-prompt budget rejects the next item', () => {
+    const batches = packCategorizationBatches(transactions, 50, (batch) => batch.length <= 2);
+    expect(batches.map((batch) => batch.map((transaction) => transaction.id))).toEqual([
+      ['1', '2'], ['3', '4'], ['5'],
+    ]);
+  });
+
+  it('keeps an individually oversized transaction isolated for local fallback', () => {
+    const batches = packCategorizationBatches(transactions, 50, (batch) => batch.length === 1 && batch[0].id !== '3');
+    expect(batches.map((batch) => batch.map((transaction) => transaction.id))).toEqual([
+      ['1'], ['2'], ['3'], ['4'], ['5'],
+    ]);
   });
 });
 
@@ -235,5 +256,64 @@ describe('runCategorizationCore', () => {
     );
 
     expect(onProgress).toHaveBeenCalled();
+  });
+});
+
+// ── Keyword-fallback observability (fix 1) ─────────────────────────────────────
+// A row falling to the keyword fallback inside a SUCCEEDED batch was previously
+// silent — the obs-4 CC-payment investigation couldn't see why the row degraded.
+// The fallback must now log every occurrence.
+
+vi.mock('@/lib/utils/debug', () => ({
+  debugLog: vi.fn(),
+  debugError: vi.fn(),
+}));
+
+import { debugLog } from '@/lib/utils/debug';
+
+describe('keyword fallback logging', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it('logs when a successful batch omits a row and the keyword fallback catches it', async () => {
+    // The model answers only id 2; row 1 must fall to the fallback AND be logged.
+    const generate = vi.fn().mockResolvedValue(
+      JSON.stringify([{ id: '2', category: 'dining', confidence: 0.9 }]),
+    );
+
+    const result = await runCategorizationCore(
+      [
+        { id: '1', description: 'AMAZON PURCHASE', amount: 1299, type: 'debit', transactionSubType: 'purchase' },
+        { id: '2', description: 'SWIGGY ORDER', amount: 350, type: 'debit', transactionSubType: 'purchase' },
+      ],
+      { generate },
+    );
+
+    expect(result).toHaveLength(2);
+    expect(result[0].source).toBe('keyword');
+    expect(result[1].source).toBe('ai');
+
+    expect(debugLog).toHaveBeenCalledWith(
+      'Categorizer',
+      '[KEYWORD FALLBACK] batch succeeded but the model returned no valid entry for this row — keyword guess applied',
+      expect.objectContaining({ id: '1', keywordCategory: 'shopping' }),
+    );
+  });
+
+  it('does not log a fallback for rows the model answered', async () => {
+    const generate = vi.fn().mockResolvedValue(
+      JSON.stringify([{ id: '1', category: 'dining', confidence: 0.9 }]),
+    );
+
+    await runCategorizationCore(
+      [{ id: '1', description: 'SWIGGY ORDER', amount: 350, type: 'debit', transactionSubType: 'purchase' }],
+      { generate },
+    );
+
+    const fallbackLogs = (debugLog as ReturnType<typeof vi.fn>).mock.calls.filter(
+      (call) => String(call[1]).includes('KEYWORD FALLBACK'),
+    );
+    expect(fallbackLogs).toHaveLength(0);
   });
 });

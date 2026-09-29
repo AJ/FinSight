@@ -120,6 +120,30 @@ describe('ollamaAdapter.generate', () => {
     });
   });
 
+  it('surfaces done_reason from the wire: length, done, and absent', async () => {
+    // Ollama reports done_reason 'length' when num_predict cuts generation —
+    // the response is truncated and the retry engine must react.
+    mockFetch.mockResolvedValueOnce(
+      okResponse({ response: '{"cut', done: true, done_reason: 'length' }),
+    );
+    const truncated = await ollamaAdapter.generate(baseUrl, model, 'p', defaultOptions());
+    expect(truncated.finishReason).toBe('length');
+
+    mockFetch.mockResolvedValueOnce(
+      okResponse({ response: 'ok', done: true, done_reason: 'stop' }),
+    );
+    const stopped = await ollamaAdapter.generate(baseUrl, model, 'p', defaultOptions());
+    expect(stopped.finishReason).toBe('stop');
+
+    // Legacy servers send done without done_reason: a normal completion, so
+    // 'stop' — only 'length' carries truncation meaning.
+    mockFetch.mockResolvedValueOnce(
+      okResponse({ response: 'ok', done: true }),
+    );
+    const noReason = await ollamaAdapter.generate(baseUrl, model, 'p', defaultOptions());
+    expect(noReason.finishReason).toBe('stop');
+  });
+
   it('emits format: <schema object> when responseFormat is json', async () => {
     mockFetch.mockResolvedValueOnce(okResponse({ response: 'ok' }));
 

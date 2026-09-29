@@ -4,6 +4,7 @@ import {
   calculateMaxOutputTokens,
   calculateMaxInputTokens,
   calculateMaxItems,
+  fitsSingleShot,
   overflowKind,
   MIN_VIABLE_CONTEXT_TOKENS,
   estimateTokens,
@@ -377,6 +378,24 @@ describe('budget stability across context sizes', () => {
     for (let i = 1; i < n.length; i++) {
       expect(n[i]).toBeGreaterThanOrEqual(n[i - 1]);
     }
+  });
+});
+
+describe('fitsSingleShot (Q4)', () => {
+  it('true when buffered overhead + input + output fit the window', () => {
+    // 1000 overhead + 5000 input + 8000 output; buffers 1.1x each →
+    // 1100 + 5500 + 8800 = 15400 ≤ 16384.
+    expect(fitsSingleShot(16384, 1000, 5000, 8000)).toBe(true);
+  });
+
+  it('false when the buffered sum exceeds the window', () => {
+    // 1000 + 5000 + 10000 → 1100 + 5500 + 11000 = 17600 > 16384.
+    expect(fitsSingleShot(16384, 1000, 5000, 10000)).toBe(false);
+  });
+
+  it('boundary: equality passes (≤, not <)', () => {
+    // Buffered sum exactly at the window: 1100 + 5500 + 9784 = 16384.
+    expect(fitsSingleShot(16384, 1000, 5000, 9784 / 1.1)).toBe(true);
   });
 });
 

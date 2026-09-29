@@ -1,4 +1,4 @@
-import type { TokenUsage, ChatChunk, LLMAdapter } from './types';
+import type { TokenUsage, ChatChunk, LLMAdapter, FinishReason } from './types';
 import { LLMError, type FailureKind } from './types';
 import { ENFORCE_JSON_SCHEMA_ON_WIRE } from './types';
 import { debugWarn, debugError } from '@/lib/utils/debug';
@@ -145,6 +145,11 @@ export function createOpenAIAdapter(config: OpenAIAdapterConfig): LLMAdapter {
 
       const data = await res.json();
       const text = data.choices?.[0]?.message?.content ?? '';
+      // 'length' means the model hit its output-token cap mid-generation — the
+      // response is truncated by definition, even if a prefix could be salvaged.
+      const rawFinish = data.choices?.[0]?.finish_reason;
+      const finishReason: FinishReason =
+        rawFinish === 'length' ? 'length' : rawFinish === 'stop' ? 'stop' : null;
 
       if (!text || text.trim().length === 0) {
         const choice = data.choices?.[0];
@@ -155,7 +160,7 @@ export function createOpenAIAdapter(config: OpenAIAdapterConfig): LLMAdapter {
         ? { promptTokens: data.usage.prompt_tokens ?? 0, completionTokens: data.usage.completion_tokens ?? 0 }
         : undefined;
 
-      return { text, usage };
+      return { text, usage, finishReason };
     },
 
     async *chatStream(baseUrl, model, messages, options) {

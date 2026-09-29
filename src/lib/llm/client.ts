@@ -7,6 +7,7 @@ import type {
   ModelInfo,
   StatusResult,
   TokenUsage,
+  FinishReason,
 } from './types';
 import { PROVIDERS } from './types';
 import { ollamaAdapter } from './ollamaAdapter';
@@ -85,7 +86,7 @@ export function createClient(provider: LLMProvider): LLMClient {
   const adapter = getAdapter(provider);
 
   return {
-    async generateWithUsage(baseUrl, model, prompt, options: LLMCallOptions): Promise<{ text: string; usage?: TokenUsage }> {
+    async generateWithUsage(baseUrl, model, prompt, options: LLMCallOptions): Promise<{ text: string; usage?: TokenUsage; finishReason: FinishReason }> {
       const temperature = options.temperature ?? 0;
       const stage = options.stage ?? 'unknown';
       let lastError: LLMError | null = null;
@@ -126,7 +127,7 @@ export function createClient(provider: LLMProvider): LLMClient {
             );
           }
 
-          return { text: result.text.trim(), usage: result.usage };
+          return { text: result.text.trim(), usage: result.usage, finishReason: result.finishReason };
         } catch (e: unknown) {
           const error = classifyError(e, config.name, options.signal);
 

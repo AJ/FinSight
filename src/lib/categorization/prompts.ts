@@ -4,6 +4,7 @@ import { normalizeMerchantName } from "@/lib/categorizer";
 import { normalizeTransactionType } from '@/models/TransactionType';
 import type { SourceType } from "@/types";
 import { TRANSACTION_SUB_TYPES, type TransactionSubType } from "@/models/Transaction";
+import { categoriesFor } from '@/lib/classification/subtypeCategories';
 import type { StatementType } from "@/types/creditCard";
 import type { CategorizationSource } from "./types";
 import type { JSONSchema } from "@/lib/llm/types";
@@ -44,6 +45,10 @@ Rules:
     - self_transfer is for movements to an account, a person, a payment handle, or a generic payee — e.g. "Transfer to RANJANA", "NEFT-…", "UPI-payment@…", "Moved to savings", "Sent to John", "To A/c 12345". The destination is not a merchant, so ownership is unresolved: assign self_transfer and category "transfer"; the reviewer confirms whether it is the user's own account.
     - Payment rails (IMPS/NEFT/UPI/RTGS/ACH/SEPA/Wire/Zelle/Pix) are EXAMPLES of fund movements, not the trigger. A movement phrased with no rail word is still self_transfer; a purchase that happens to mention a rail is still a purchase.
     - The "transfer" category is for fund movements only (self_transfer subtype).
+
+Allowed subtype/category pairs (different fields, not interchangeable):
+${TRANSACTION_SUB_TYPES.map(subtype => `- transactionSubType "${subtype}": category ${categoriesFor(subtype).map(category => `"${category.id}"`).join(', ')}`).join('\n')}
+Use a subtype from the left and a category from its allowed list. A category ID is not a substitute for a subtype.
 
 Category guidance:
 ${Object.entries(CATEGORY_GUIDANCE)
@@ -120,7 +125,7 @@ export function parseCategorizationResponse(
   try {
     const parsed = JSON.parse(response);
     if (Array.isArray(parsed)) {
-      return parsed.map(normalizeResult).filter(isValidResult);
+      return toValidResults(parsed);
     }
   } catch {
     // Continue to try extraction
@@ -132,7 +137,7 @@ export function parseCategorizationResponse(
     try {
       const parsed = JSON.parse(codeBlockMatch[1].trim());
       if (Array.isArray(parsed)) {
-        return parsed.map(normalizeResult).filter(isValidResult);
+        return toValidResults(parsed);
       }
     } catch {
       // Continue to try extraction
@@ -145,7 +150,7 @@ export function parseCategorizationResponse(
     try {
       const parsed = JSON.parse(arrayMatch[0]);
       if (Array.isArray(parsed)) {
-        return parsed.map(normalizeResult).filter(isValidResult);
+        return toValidResults(parsed);
       }
     } catch {
       // Continue
@@ -160,7 +165,7 @@ export function parseCategorizationResponse(
     try {
       const parsed = JSON.parse(fixed);
       if (Array.isArray(parsed)) {
-        return parsed.map(normalizeResult).filter(isValidResult);
+        return toValidResults(parsed);
       }
     } catch {
       // Give up
@@ -168,6 +173,28 @@ export function parseCategorizationResponse(
   }
 
   return [];
+}
+
+/**
+ * Normalize then validate every entry, LOGGING each dropped one. A dropped
+ * entry silently became a keyword fallback downstream — invisible in the
+ * console before this log existed, which made model-response loss
+ * (invalid category, bad confidence, empty id) undiagnosable.
+ */
+function toValidResults(
+  parsed: unknown[]
+): { id: string; category: string; confidence: number; source: CategorizationSource; transactionSubType?: TransactionSubType }[] {
+  return parsed.map(normalizeResult).filter((result) => {
+    if (isValidResult(result)) return true;
+    debugLog('Categorizer', '[INVALID ENTRY DROPPED] model returned an entry that failed validation — this row will fall to the keyword fallback', {
+      id: result.id,
+      category: result.category,
+      confidence: result.confidence,
+      source: result.source,
+      hasTransactionSubType: result.transactionSubType !== undefined,
+    });
+    return false;
+  });
 }
 
 /**

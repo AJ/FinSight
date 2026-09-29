@@ -163,6 +163,25 @@ export function calculateMaxItems(
   return Math.max(0, Math.floor((contextWindow - totalFixed) / perItem));
 }
 
+/**
+ * Q4 — single-shot row-budget test. Does the fixed prompt overhead plus the
+ * WHOLE variable input plus the output (sized per transaction row, not per
+ * input line) fit the window? Buffers fold in as ×(1+ratio) terms, same as
+ * Q1–Q3. The caller decides chunking; safety is unchanged — the Q1 guard
+ * still gates every actual call.
+ */
+export function fitsSingleShot(
+  contextWindow: number,
+  overheadTokens: number,
+  inputTokens: number,
+  outputTokens: number,
+): boolean {
+  const totalFixed = Math.round(overheadTokens * (1 + INPUT_BUFFER_RATIO));
+  const totalInput = Math.round(inputTokens * (1 + INPUT_BUFFER_RATIO));
+  const totalOutput = Math.round(outputTokens * (1 + OUTPUT_BUFFER_RATIO));
+  return totalFixed + totalInput + totalOutput <= contextWindow;
+}
+
 // Below this floor, preflight overflow is classified `model-too-small` (the model is
 // fundamentally too small for the feature); otherwise `input-too-large` (the request as
 // built is too big). Starting value — spec §13 (calibrate live).

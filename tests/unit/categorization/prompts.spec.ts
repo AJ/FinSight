@@ -302,3 +302,92 @@ describe('categorization prompt skeleton (restored)', () => {
     expect(p).toContain('transactionSubType');
   });
 });
+
+// ── Invalid-entry drop observability (fix 1) ───────────────────────────────────
+// Entries failing validation were silently filtered, making model-response loss
+// (unknown category, bad confidence, empty id) undiagnosable. Every drop logs.
+
+import { vi, beforeEach } from 'vitest';
+import { debugLog } from '@/lib/utils/debug';
+
+vi.mock('@/lib/utils/debug', () => ({
+  debugLog: vi.fn(),
+  debugError: vi.fn(),
+}));
+
+describe('invalid-entry drop logging', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it('coerces an unknown category to other — KEPT, not dropped, not logged (documented behavior)', () => {
+    // normalizeResult maps unknown categories to 'other' BEFORE validation runs,
+    // so isValidResult's category check never fires for them. A garbage category
+    // therefore surfaces as 'other' at the model's own confidence — this test
+    // pins that (surprising) behavior so it is at least a known quantity.
+    const response = JSON.stringify([
+      { id: '1', category: 'dining', confidence: 0.9 },
+      { id: '2', category: 'not_a_real_category', confidence: 0.9 },
+    ]);
+
+    const results = parseCategorizationResponse(response);
+
+    expect(results).toHaveLength(2);
+    expect(results[1].category).toBe('other');
+    expect(results[1].id).toBe('2');
+    expect(
+      (debugLog as ReturnType<typeof vi.fn>).mock.calls.some((call) =>
+        String(call[1]).includes('INVALID ENTRY DROPPED'),
+      ),
+    ).toBe(false);
+  });
+
+  it('drops and LOGS an entry with an empty id', () => {
+    const response = JSON.stringify([
+      { id: '', category: 'dining', confidence: 0.9 },
+    ]);
+
+    const results = parseCategorizationResponse(response);
+
+    expect(results).toHaveLength(0);
+    expect(
+      (debugLog as ReturnType<typeof vi.fn>).mock.calls.some((call) =>
+        String(call[1]).includes('INVALID ENTRY DROPPED'),
+      ),
+    ).toBe(true);
+  });
+
+  it('does NOT log a drop for fully valid entries (negative case)', () => {
+    const response = JSON.stringify([
+      { id: '1', category: 'dining', confidence: 0.9 },
+      { id: '2', category: 'other', confidence: 0.2 },
+    ]);
+
+    const results = parseCategorizationResponse(response);
+
+    expect(results).toHaveLength(2);
+    expect(
+      (debugLog as ReturnType<typeof vi.fn>).mock.calls.some((call) =>
+        String(call[1]).includes('INVALID ENTRY DROPPED'),
+      ),
+    ).toBe(false);
+  });
+
+  it('normalizes a known alias without dropping it (kept, not logged)', () => {
+    // "cc_payment" is an alias the alias table maps to cc_bill_payment —
+    // normalization maps it, the entry survives, and no drop log fires.
+    const response = JSON.stringify([
+      { id: '1', category: 'cc_payment', confidence: 0.9 },
+    ]);
+
+    const results = parseCategorizationResponse(response);
+
+    expect(results).toHaveLength(1);
+    expect(results[0].category).toBe('cc_bill_payment');
+    expect(
+      (debugLog as ReturnType<typeof vi.fn>).mock.calls.some((call) =>
+        String(call[1]).includes('INVALID ENTRY DROPPED'),
+      ),
+    ).toBe(false);
+  });
+});
