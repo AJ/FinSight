@@ -17,6 +17,18 @@ export interface StatementParserOutcome {
 
 const externalProviders: StatementParserProvider[] = [];
 
+function isAbortError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const candidate = error as { name?: unknown; message?: unknown };
+  const message =
+    typeof candidate.message === "string" ? candidate.message.toLowerCase() : "";
+  return (
+    candidate.name === "AbortError" ||
+    message.includes("cancelled") ||
+    message.includes("canceled")
+  );
+}
+
 export function registerStatementParserProvider(
   provider: StatementParserProvider,
 ): void {
@@ -38,11 +50,14 @@ export async function parseWithStatementProviders(
   };
   const fallbackReasons: string[] = [];
 
-  for (const provider of externalProviders) {
+  for (const provider of options.skipExternalProviders
+    ? []
+    : externalProviders) {
     let supported: boolean;
     try {
       supported = await provider.supports(file, context);
-    } catch {
+    } catch (error) {
+      if (isAbortError(error)) throw error;
       fallbackReasons.push(`${provider.name} was unavailable`);
       continue;
     }
@@ -56,6 +71,7 @@ export async function parseWithStatementProviders(
         parserName: provider.name,
       };
     } catch (error) {
+      if (isAbortError(error)) throw error;
       if (error instanceof StatementParserSelectionRequiredError) {
         throw error;
       }
@@ -68,13 +84,16 @@ export async function parseWithStatementProviders(
     }
   }
 
+  const fallbackNotice =
+    fallbackReasons.length > 0
+      ? `${fallbackReasons.join(" ")} Falling back to ${llmStatementParserProvider.name}.`
+      : undefined;
+  if (fallbackNotice) options.onFallbackNotice?.(fallbackNotice);
+
   return {
     result: await llmStatementParserProvider.parse(file, options),
     parserId: llmStatementParserProvider.id,
     parserName: llmStatementParserProvider.name,
-    fallbackNotice:
-      fallbackReasons.length > 0
-        ? `${fallbackReasons.join(" ")} Falling back to ${llmStatementParserProvider.name}.`
-        : undefined,
+    fallbackNotice,
   };
 }

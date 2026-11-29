@@ -9,7 +9,10 @@ import { parseXLS } from "@/lib/parsers/xlsParser";
 import {
   isPasswordError,
 } from "@/lib/parsers/llmParser";
-import { parseWithStatementProviders } from "@/lib/parsers/providers";
+import {
+  parseWithStatementProviders,
+  StatementParserSelectionRequiredError,
+} from "@/lib/parsers/providers";
 import { AbortManager } from '@/lib/utils/AbortManager';
 import { subscribeToLLMConnection } from '@/lib/store/llmConnectionStore';
 import { normalizeMerchantName } from "@/lib/categorizer";
@@ -98,6 +101,13 @@ export function FileProcessor({ onSuccess, onProcessingChange }: FileProcessorPr
   const [passwordError, setPasswordError] = useState<string | null>(null);
   const [passwordAttempts, setPasswordAttempts] = useState(0);
   const [pendingFile, setPendingFile] = useState<File | null>(null);
+  const [bankSelection, setBankSelection] = useState<{
+    file: File;
+    statementType: "auto" | "bank" | "credit_card";
+    password?: string;
+    choices: Array<{ id: string; name: string }>;
+  } | null>(null);
+  const [selectedBankId, setSelectedBankId] = useState("");
 
   // Statement type selector state
   const [statementTypeDialogOpen, setStatementTypeDialogOpen] = useState(false);
@@ -123,7 +133,7 @@ export function FileProcessor({ onSuccess, onProcessingChange }: FileProcessorPr
     parsed: ParsedStatement,
     detectedCurrency: Currency | null,
     verificationReport?: VerificationReport | CCVerificationReport,
-    parserInfo?: { name: string; fallbackNotice?: string },
+    parserInfo?: { name: string },
   ) => {
     if (wasCancelledRef.current) {
       return;
@@ -155,13 +165,6 @@ export function FileProcessor({ onSuccess, onProcessingChange }: FileProcessorPr
         "pendingVerificationReport",
         JSON.stringify(verificationReport),
       );
-    }
-
-    if (parserInfo?.fallbackNotice) {
-      toast.warning("Using the LLM parser instead", {
-        description: parserInfo.fallbackNotice,
-        duration: 10000,
-      });
     }
 
     // Auto-set detected currency
@@ -240,7 +243,9 @@ export function FileProcessor({ onSuccess, onProcessingChange }: FileProcessorPr
   const processFileWithStatementType = useCallback(async (
     file: File,
     selectedType: 'auto' | 'bank' | 'credit_card',
-    password?: string
+    password?: string,
+    bankId?: string,
+    skipExternalProviders = false,
   ) => {
     const ext = file.name.toLowerCase();
     const isCSV = ext.endsWith(".csv");
@@ -261,9 +266,16 @@ export function FileProcessor({ onSuccess, onProcessingChange }: FileProcessorPr
           file,
           {
             onProgress: setProgress,
+            onFallbackNotice: (message) =>
+              toast.warning("Using the LLM parser instead", {
+                description: message,
+                duration: 10000,
+              }),
             password,
             statementType: statementTypeParam,
             signal: abortController.signal,
+            bankId,
+            skipExternalProviders,
           },
         );
         if (wasCancelledRef.current || abortController.signal.aborted) {
@@ -314,7 +326,6 @@ export function FileProcessor({ onSuccess, onProcessingChange }: FileProcessorPr
         }
         processParsedStatement(parsed, detectedCurrency, result.verification, {
           name: outcome.parserName,
-          fallbackNotice: outcome.fallbackNotice,
         });
       } catch (err) {
         if (abortController.signal.aborted || wasCancelledRef.current || isAbortError(err)) {
@@ -457,8 +468,16 @@ export function FileProcessor({ onSuccess, onProcessingChange }: FileProcessorPr
       setPendingTypePassword(undefined);
       setStatementType('auto');
     } catch (err) {
-      // debugError('[FileProcessor][PasswordSubmit] Error:', err, 'isPasswordError:', isPasswordError(err));
-      if (isPasswordError(err)) {
+      if (err instanceof StatementParserSelectionRequiredError) {
+        const typeToUse = pendingTypeFile ? statementType : 'auto';
+        setSelectedBankId("");
+        setBankSelection({
+          file: pendingFile,
+          statementType: typeToUse,
+          password,
+          choices: err.choices,
+        });
+      } else if (isPasswordError(err)) {
         const newAttempts = passwordAttempts + 1;
         setPasswordAttempts(newAttempts);
         debugLog(`[FileProcessor][PasswordSubmit] Password attempt ${newAttempts} failed for file:`, pendingFile.name, 'max attempts:', MAX_PASSWORD_ATTEMPTS);
@@ -521,9 +540,16 @@ export function FileProcessor({ onSuccess, onProcessingChange }: FileProcessorPr
         setPendingTypeFile(null);
         setPendingTypePassword(undefined);
       } catch (err) {
-        // Password errors are handled inside processFileWithStatementType (shows dialog)
-        // Just swallow the error here - don't let it bubble up
-        if (!isPasswordError(err)) {
+        if (err instanceof StatementParserSelectionRequiredError) {
+          setSelectedBankId("");
+          setBankSelection({
+            file: pendingTypeFile,
+            statementType,
+            password: pendingTypePassword,
+            choices: err.choices,
+          });
+          setIsProcessing(false);
+        } else if (!isPasswordError(err)) {
           // Non-password errors should still be shown
           throw err;
         }
@@ -552,6 +578,72 @@ export function FileProcessor({ onSuccess, onProcessingChange }: FileProcessorPr
     setIsProcessing(false);
     setProgress(null);
   }, []);
+
+  const handleBankSelection = useCallback(async (useLlm = false) => {
+    if (!bankSelection || (!selectedBankId && !useLlm)) return;
+
+    const pending = bankSelection;
+    setBankSelection(null);
+    setIsProcessing(true);
+    setError(null);
+    setProgress(useLlm ? "Parsing with the LLM..." : "Parsing with the selected bank profile...");
+    if (useLlm) {
+      toast.warning("Using the LLM parser instead", {
+        description: "No Monopoly bank profile was selected.",
+        duration: 10000,
+      });
+    }
+
+    try {
+      await processFileWithStatementType(
+        pending.file,
+        pending.statementType,
+        pending.password,
+        useLlm ? undefined : selectedBankId,
+        useLlm,
+      );
+      setPendingFile(null);
+      setPasswordAttempts(0);
+      setPasswordError(null);
+      setPendingTypeFile(null);
+      setPendingTypePassword(undefined);
+      setSelectedBankId("");
+      setStatementType("auto");
+    } catch (err) {
+      if (err instanceof StatementParserSelectionRequiredError) {
+        setSelectedBankId("");
+        setBankSelection({ ...pending, choices: err.choices });
+      } else if (isPasswordError(err)) {
+        if (pending.password) {
+          const newAttempts = passwordAttempts + 1;
+          setPasswordAttempts(newAttempts);
+          if (newAttempts >= MAX_PASSWORD_ATTEMPTS) {
+            setPendingFile(null);
+            setPasswordAttempts(0);
+            setPendingTypeFile(null);
+            setPendingTypePassword(undefined);
+            setError("Too many failed password attempts. Please try uploading again.");
+          } else {
+            const remaining = MAX_PASSWORD_ATTEMPTS - newAttempts;
+            setPasswordError(
+              `Incorrect password. ${remaining} attempt${remaining > 1 ? "s" : ""} remaining.`,
+            );
+            setPendingFile(pending.file);
+            setPasswordDialogOpen(true);
+          }
+        } else {
+          setPasswordError(null);
+          setPendingFile(pending.file);
+          setPasswordDialogOpen(true);
+        }
+      } else {
+        setError(err instanceof Error ? err.message : "Failed to parse PDF file");
+      }
+    } finally {
+      setIsProcessing(false);
+      setProgress(null);
+    }
+  }, [bankSelection, selectedBankId, processFileWithStatementType, passwordAttempts]);
 
   const handleFileSelect = async (file: File) => {
     wasCancelledRef.current = false;
@@ -681,6 +773,66 @@ export function FileProcessor({ onSuccess, onProcessingChange }: FileProcessorPr
           </AlertDescription>
         </Alert>
       )}
+
+      <Dialog
+        open={bankSelection !== null}
+        onOpenChange={(open) => {
+          if (!open && !isProcessing && bankSelection) {
+            void handleBankSelection(true);
+          }
+        }}
+      >
+        <DialogContent
+          onPointerDownOutside={(event) => event.preventDefault()}
+          onEscapeKeyDown={(event) => {
+            event.preventDefault();
+            if (!isProcessing) {
+              void handleBankSelection(true);
+            }
+          }}
+        >
+          <DialogHeader>
+            <DialogTitle>Choose a Bank Profile</DialogTitle>
+            <DialogDescription>
+              Monopoly could not identify this bank automatically. Choose a supported Canadian bank profile to retry or use the LLM parser instead.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-2">
+            <Label htmlFor="monopoly-bank">Bank</Label>
+            <select
+              id="monopoly-bank"
+              value={selectedBankId}
+              onChange={(event) => setSelectedBankId(event.target.value)}
+              disabled={isProcessing}
+              className="w-full rounded-md border border-input bg-background px-3 py-2 text-sm"
+            >
+              <option value="">Select a bank</option>
+              {bankSelection?.choices.map((choice) => (
+                <option key={choice.id} value={choice.id}>
+                  {choice.name}
+                </option>
+              ))}
+            </select>
+          </div>
+          <DialogFooter>
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => void handleBankSelection(true)}
+              disabled={isProcessing}
+            >
+              Use LLM parser
+            </Button>
+            <Button
+              type="button"
+              onClick={() => void handleBankSelection()}
+              disabled={!selectedBankId || isProcessing}
+            >
+              {isProcessing ? "Parsing..." : "Continue"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       {/* Statement Type Selector Dialog */}
       <Dialog

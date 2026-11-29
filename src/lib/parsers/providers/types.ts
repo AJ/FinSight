@@ -6,9 +6,11 @@ export interface StatementParserContext {
 
 export interface StatementParserOptions extends StatementParserContext {
   onProgress?: (status: string) => void;
+  onFallbackNotice?: (message: string) => void;
   password?: string;
   signal?: AbortSignal;
   bankId?: string;
+  skipExternalProviders?: boolean;
 }
 
 export type StatementParserResult = Pick<
