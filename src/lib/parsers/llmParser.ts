@@ -310,7 +310,7 @@ export async function parseWithLLMExtended(
   const isPDF = ext.endsWith(".pdf");
 
   // 1 — Extract text
-  onProgress?.("Extracting text from document...");
+  onProgress?.("Extracting text from PDF...");
   const rawText = isPDF
     ? await extractTextFromPDF(file, password)
     : await extractTextFromTabular(file);
@@ -373,7 +373,7 @@ export async function parseWithLLMExtended(
 
   if (typeResult.statementType === 'credit_card') {
     // Credit card statement
-    onProgress?.("Parsing credit card statement...");
+    onProgress?.("FinSight AI analyzing credit-card transactions...");
 
     // === NEW MULTI-PASS PIPELINE ===
     debugLog('llmParser', 'Using NEW multi-pass pipeline for CC statement');
@@ -411,7 +411,7 @@ export async function parseWithLLMExtended(
 
     if (ccStatement) {
       // Run CC verification (Approach B + C)
-      onProgress?.("Verifying credit card statement...");
+      onProgress?.("Checking credit-card statement totals...");
 
       const ccMeta: CCStatementMeta = {
         previousBalance: ccStatement.previousBalance ?? 0,
@@ -473,7 +473,7 @@ export async function parseWithLLMExtended(
     }
   } else if (typeResult.statementType === 'bank') {
     // Bank statement
-    onProgress?.("Parsing bank statement...");
+    onProgress?.("FinSight AI analyzing bank transactions...");
 
     // === NEW MULTI-PASS PIPELINE ===
     debugLog('llmParser', 'Using NEW multi-pass pipeline for bank statement');
@@ -505,7 +505,7 @@ export async function parseWithLLMExtended(
 
     // Run bank verification (balance reconciliation)
     if (pipelineSummary) {
-      onProgress?.("Verifying bank statement...");
+      onProgress?.("Checking bank statement balances...");
 
       const bankMeta: StatementMeta = {
         openingBalance: pipelineSummary.openingBalance ?? undefined,

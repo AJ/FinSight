@@ -210,7 +210,7 @@ Browser
 
 ### Parsing Flow
 
-1. **Optional Monopoly parsing** — When enabled, PDFs are processed by the Monopoly CLI on the machine running the Next.js server. If it is disabled or cannot parse the statement, FinSight continues with the existing browser/LLM flow.
+1. **Optional Monopoly parsing** — When selected in the Upload Statement dialog, PDFs are processed by the Monopoly CLI on the machine running the Next.js server. If it is unavailable or cannot parse the statement, FinSight continues with its AI parser.
 2. **Text extraction** — `pdfjs-dist` (for PDFs) or built-in parsers (for CSV/XLS) extract raw text from the document
 3. **Statement type detection** — AI analyzes the content to detect if it's a bank statement or credit card statement
 4. **LLM parsing** — The extracted text is sent to your local LLM. The model returns structured JSON with dates, descriptions, amounts, types, and auto-detected currency
@@ -327,7 +327,7 @@ src/
 
 ### Optional: Monopoly Parser
 
-The optional [Monopoly CLI](https://github.com/benjamin-awd/monopoly) can parse supported bank and credit-card statement PDFs before FinSight's existing LLM parser. It is disabled by default; unsupported statements fall back to the LLM parser.
+The optional [Monopoly CLI](https://github.com/benjamin-awd/monopoly) can parse supported bank and credit-card statement PDFs. Choose Monopoly or FinSight AI for each PDF in the Upload Statement dialog; FinSight AI remains the default, and unsupported statements fall back to it.
 
 Install Monopoly and its required PDF system dependencies on the same machine that runs the FinSight Next.js server:
 
@@ -335,18 +335,17 @@ Install Monopoly and its required PDF system dependencies on the same machine th
 pipx install monopoly-core
 ```
 
-Set these environment variables to opt in:
+Configure the CLI with these environment variables. No enable flag is required; the parser choice is made for each PDF in the Upload Statement dialog.
 
 ```env
-MONOPOLY_ENABLED=true
 MONOPOLY_BIN=monopoly
 MONOPOLY_TIMEOUT_MS=60000
 MONOPOLY_MAX_BYTES=20971520
 ```
 
-`MONOPOLY_BIN` defaults to `monopoly`. On Windows, install the CLI with `pipx` and ensure its shim directory is on the server's `PATH`. If `execFile` cannot find the command, set `MONOPOLY_BIN` to the full path to the shim, for example `C:\Users\you\.local\bin\monopoly.exe`. The parser status is available at `/api/monopoly/status`.
+`MONOPOLY_BIN` defaults to `monopoly`. On Windows, install the CLI with `pipx` and ensure its shim directory is on the server's `PATH`. If `execFile` cannot find the command, set `MONOPOLY_BIN` to the full path to the shim, for example `C:\Users\you\.local\bin\monopoly.exe`. CLI reachability is available at `/api/monopoly/status`.
 
-With Monopoly enabled, PDFs are sent to the local Next.js server and temporarily written for CLI processing; the temporary files are removed afterward. If the app is hosted on another machine, the PDF is sent to that host. Passwords are passed to Monopoly through its process environment and are not written to disk or logged.
+When Monopoly is selected, PDFs are sent to the local Next.js server and temporarily written for CLI processing; the temporary files are removed afterward. If the app is hosted on another machine, the PDF is sent to that host. Passwords are passed to Monopoly through its process environment and are not written to disk or logged.
 
 ### Running LLM on a Different Machine
 

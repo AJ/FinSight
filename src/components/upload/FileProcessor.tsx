@@ -112,6 +112,7 @@ export function FileProcessor({ onSuccess, onProcessingChange }: FileProcessorPr
   // Statement type selector state
   const [statementTypeDialogOpen, setStatementTypeDialogOpen] = useState(false);
   const [statementType, setStatementType] = useState<'auto' | 'bank' | 'credit_card'>('auto');
+  const [pdfParserChoice, setPdfParserChoice] = useState<"llm" | "monopoly">("llm");
   const [pendingTypeFile, setPendingTypeFile] = useState<File | null>(null);
   const [pendingTypePassword, setPendingTypePassword] = useState<string | undefined>();
 
@@ -259,6 +260,11 @@ export function FileProcessor({ onSuccess, onProcessingChange }: FileProcessorPr
     wasCancelledRef.current = false;
 
     if (ext.endsWith(".pdf")) {
+      setProgress(
+        skipExternalProviders
+          ? "Preparing PDF for FinSight AI..."
+          : "Checking Monopoly availability...",
+      );
       // Pass statement type to parser (undefined = auto-detect)
       const statementTypeParam = selectedType === 'auto' ? undefined : selectedType;
       try {
@@ -352,7 +358,7 @@ export function FileProcessor({ onSuccess, onProcessingChange }: FileProcessorPr
         }
       }
     } else if (isCSV) {
-      setProgress("Parsing CSV...");
+      setProgress("Reading CSV on this device...");
       const result = await parseCSV(file);
       if (wasCancelledRef.current || abortController.signal.aborted) {
         return;
@@ -361,7 +367,7 @@ export function FileProcessor({ onSuccess, onProcessingChange }: FileProcessorPr
       detectedCurrency = result.detectedCurrency;
       
       // Categorize transactions using LLM
-      setProgress("Categorizing transactions...");
+      setProgress("Sending CSV transactions to AI for category analysis...");
       const settings = useSettingsStore.getState();
       try {
         const categorizer = await import('@/lib/categorization/aiCategorizer');
@@ -371,6 +377,8 @@ export function FileProcessor({ onSuccess, onProcessingChange }: FileProcessorPr
             provider: settings.llmProvider,
             baseUrl: settings.llmServerUrl,
             model: settings.llmModel || undefined,
+            onProgress: ({ processed, total }) =>
+              setProgress(`AI analyzing categories (${processed}/${total})...`),
           }
         );
         // Apply categories to transactions
@@ -385,7 +393,7 @@ export function FileProcessor({ onSuccess, onProcessingChange }: FileProcessorPr
       
       processParsedStatement(parsed, detectedCurrency);
     } else if (isXLS) {
-      setProgress("Parsing Excel file...");
+      setProgress("Reading spreadsheet on this device...");
       const result = await parseXLS(file);
       if (wasCancelledRef.current || abortController.signal.aborted) {
         return;
@@ -394,7 +402,7 @@ export function FileProcessor({ onSuccess, onProcessingChange }: FileProcessorPr
       detectedCurrency = result.detectedCurrency;
       
       // Categorize transactions using LLM
-      setProgress("Categorizing transactions...");
+      setProgress("Sending spreadsheet transactions to AI for category analysis...");
       const settings = useSettingsStore.getState();
       try {
         const categorizer = await import('@/lib/categorization/aiCategorizer');
@@ -404,6 +412,8 @@ export function FileProcessor({ onSuccess, onProcessingChange }: FileProcessorPr
             provider: settings.llmProvider,
             baseUrl: settings.llmServerUrl,
             model: settings.llmModel || undefined,
+            onProgress: ({ processed, total }) =>
+              setProgress(`AI analyzing categories (${processed}/${total})...`),
           }
         );
         // Apply categories to transactions
@@ -439,6 +449,7 @@ export function FileProcessor({ onSuccess, onProcessingChange }: FileProcessorPr
       setPendingTypeFile(file);
       setPendingTypePassword(password);
       setStatementType('auto');  // Reset to auto-detect default
+      setPdfParserChoice("llm");
       setStatementTypeDialogOpen(true);
       return;  // Wait for user selection
     }
@@ -459,7 +470,13 @@ export function FileProcessor({ onSuccess, onProcessingChange }: FileProcessorPr
     try {
       // Use the saved statement type from the type dialog (or 'auto' if coming from old flow)
       const typeToUse = pendingTypeFile ? statementType : 'auto';
-      await processFileWithStatementType(pendingFile, typeToUse, password);
+      await processFileWithStatementType(
+        pendingFile,
+        typeToUse,
+        password,
+        undefined,
+        pdfParserChoice === "llm",
+      );
       // Success - clear password state
       debugLog('[FileProcessor][PasswordSubmit] Password correct, file processed successfully. Clearing password state and setpendingfile to null');
       setPendingFile(null);
@@ -511,7 +528,7 @@ export function FileProcessor({ onSuccess, onProcessingChange }: FileProcessorPr
       setIsProcessing(false);
       setProgress(null);
     }
-  }, [pendingFile, passwordAttempts, processFileWithStatementType, pendingTypeFile, statementType, passwordDialogOpen]);
+  }, [pendingFile, passwordAttempts, processFileWithStatementType, pendingTypeFile, statementType, passwordDialogOpen, pdfParserChoice]);
 
   // Handle password dialog cancel
   const handlePasswordCancel = useCallback(() => {
@@ -536,7 +553,13 @@ export function FileProcessor({ onSuccess, onProcessingChange }: FileProcessorPr
     if (pendingTypeFile) {
       setIsProcessing(true);
       try {
-        await processFileWithStatementType(pendingTypeFile, statementType, pendingTypePassword);
+        await processFileWithStatementType(
+          pendingTypeFile,
+          statementType,
+          pendingTypePassword,
+          undefined,
+          pdfParserChoice === "llm",
+        );
         setPendingTypeFile(null);
         setPendingTypePassword(undefined);
       } catch (err) {
@@ -555,7 +578,7 @@ export function FileProcessor({ onSuccess, onProcessingChange }: FileProcessorPr
         }
       }
     }
-  }, [pendingTypeFile, statementType, pendingTypePassword, processFileWithStatementType]);
+  }, [pendingTypeFile, statementType, pendingTypePassword, processFileWithStatementType, pdfParserChoice]);
   // ========== FIX (2026-03-16) END ==========
   // Old code (sync, no error handling):
   /*
@@ -704,17 +727,24 @@ export function FileProcessor({ onSuccess, onProcessingChange }: FileProcessorPr
             className="overflow-hidden"
           >
             <Card className="bg-muted/50 border-primary/20">
-              <CardContent className="flex flex-col items-center justify-center py-12 gap-4">
-                <Loader2 className="h-12 w-12 animate-spin text-primary" />
-                <div className="text-center">
-                  <p className="text-lg font-semibold">
+              <CardContent className="space-y-3 py-4">
+                <div role="status" aria-live="polite" className="flex items-center gap-3">
+                  <Loader2 className="h-5 w-5 shrink-0 animate-spin text-primary" />
+                  <div className="min-w-0">
+                    <p className="text-sm font-medium">
                     {progress || 'Processing your statement...'}
-                  </p>
-                  {!progress && (
-                    <p className="text-sm text-muted-foreground">
-                      This may take a few moments depending on file size
                     </p>
-                  )}
+                    <p className="text-xs text-muted-foreground">
+                    Processing status updates as each step completes.
+                    </p>
+                  </div>
+                </div>
+                <div aria-hidden="true" className="h-1 overflow-hidden rounded-full bg-primary/15">
+                  <motion.div
+                    className="h-full w-1/3 rounded-full bg-primary"
+                    animate={{ x: ["-100%", "300%"] }}
+                    transition={{ repeat: Infinity, duration: 1.5, ease: "linear" }}
+                  />
                 </div>
               </CardContent>
             </Card>
@@ -856,7 +886,7 @@ export function FileProcessor({ onSuccess, onProcessingChange }: FileProcessorPr
           <DialogHeader>
             <DialogTitle>Statement Type</DialogTitle>
             <DialogDescription>
-              How should we detect the statement type?
+              Choose the statement type and parser for this PDF.
             </DialogDescription>
           </DialogHeader>
           <RadioGroup 
@@ -874,7 +904,7 @@ export function FileProcessor({ onSuccess, onProcessingChange }: FileProcessorPr
               <Label htmlFor="auto-detect" className="flex-1">
                 <div className="font-medium">Auto-detect</div>
                 <div className="text-sm text-muted-foreground">
-                  Uses AI to identify statement type (takes 5-10 seconds)
+                  Automatically identifies whether this is a bank or credit card statement.
                 </div>
               </Label>
             </div>
@@ -897,6 +927,32 @@ export function FileProcessor({ onSuccess, onProcessingChange }: FileProcessorPr
               </Label>
             </div>
           </RadioGroup>
+          <div className="space-y-3 border-t pt-4">
+            <p className="text-sm font-medium">PDF Parser</p>
+            <RadioGroup
+              value={pdfParserChoice}
+              onValueChange={(value) => setPdfParserChoice(value as "llm" | "monopoly")}
+            >
+              <div className="flex items-start space-x-2">
+                <RadioGroupItem value="llm" id="llm-parser" />
+                <Label htmlFor="llm-parser" className="flex-1">
+                  <div className="font-medium">FinSight AI (default)</div>
+                  <div className="text-sm text-muted-foreground">
+                    Use your configured AI model to parse this PDF.
+                  </div>
+                </Label>
+              </div>
+              <div className="flex items-start space-x-2">
+                <RadioGroupItem value="monopoly" id="monopoly-parser" />
+                <Label htmlFor="monopoly-parser" className="flex-1">
+                  <div className="font-medium">Monopoly</div>
+                  <div className="text-sm text-muted-foreground">
+                    Try the installed Monopoly parser first; unsupported or unavailable PDFs fall back to FinSight AI.
+                  </div>
+                </Label>
+              </div>
+            </RadioGroup>
+          </div>
           <DialogFooter>
             <Button variant="outline" onClick={handleStatementTypeCancel}>
               Cancel

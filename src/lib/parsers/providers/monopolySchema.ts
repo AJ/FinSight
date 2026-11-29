@@ -28,7 +28,6 @@ export const MonopolyStatementSchema = z
 export type MonopolyStatement = z.infer<typeof MonopolyStatementSchema>;
 
 export const MonopolyStatusSchema = z.object({
-  enabled: z.boolean(),
   reachable: z.boolean(),
 });
 

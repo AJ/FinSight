@@ -79,10 +79,6 @@ export function getMonopolyConfig(): MonopolyConfig {
   };
 }
 
-export function isMonopolyEnabled(): boolean {
-  return process.env.MONOPOLY_ENABLED?.trim().toLowerCase() === "true";
-}
-
 function mapDiagnostic(diagnostic: string): MonopolyApiError | undefined {
   const normalized = diagnostic.toLowerCase();
   if (/password|encrypted pdf|decrypt/.test(normalized)) {
@@ -182,19 +178,14 @@ async function assertReachable(binary: string): Promise<void> {
 }
 
 export async function getMonopolyStatus(): Promise<{
-  enabled: boolean;
   reachable: boolean;
 }> {
-  if (!isMonopolyEnabled()) {
-    return { enabled: false, reachable: false };
-  }
-
   try {
     const config = getMonopolyConfig();
     await assertReachable(config.binary);
-    return { enabled: true, reachable: true };
+    return { reachable: true };
   } catch {
-    return { enabled: true, reachable: false };
+    return { reachable: false };
   }
 }
 
@@ -234,14 +225,6 @@ export async function parseWithMonopoly(
   password: string | undefined,
   bankId: string | undefined,
 ): Promise<MonopolyStatement> {
-  if (!isMonopolyEnabled()) {
-    throw new MonopolyApiError(
-      "DISABLED",
-      "Monopoly parsing is disabled.",
-      404,
-    );
-  }
-
   const config = getMonopolyConfig();
   validateBankId(bankId);
 

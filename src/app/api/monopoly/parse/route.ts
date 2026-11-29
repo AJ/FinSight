@@ -1,6 +1,5 @@
 import { NextResponse } from "next/server";
 import {
-  isMonopolyEnabled,
   MonopolyApiError,
   MonopolyBankSelectionRequiredError,
   parseWithMonopoly,
@@ -21,14 +20,6 @@ function errorResponse(
 }
 
 export async function POST(request: Request) {
-  if (!isMonopolyEnabled()) {
-    return errorResponse(
-      "DISABLED",
-      "Monopoly parsing is disabled.",
-      404,
-    );
-  }
-
   try {
     const formData = await request.formData();
     const file = formData.get("file");

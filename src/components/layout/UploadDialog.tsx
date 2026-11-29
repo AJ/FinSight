@@ -71,7 +71,7 @@ export function UploadDialog({ open, onOpenChange, isProcessing = false }: Uploa
               onProcessingChange={setLocalProcessing}
             />
             <p className="text-xs text-muted-foreground text-center">
-              Supports PDF, CSV, XLS, XLSX • All processing happens locally on your device
+              Supports PDF, CSV, XLS, XLSX • Choose the PDF parser before processing. Monopoly runs on the machine hosting FinSight.
             </p>
           </div>
         </DialogContent>

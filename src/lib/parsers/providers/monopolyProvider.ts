@@ -30,10 +30,16 @@ export const monopolyStatementParserProvider: StatementParserProvider = {
         "Monopoly availability could not be checked.",
       );
     }
-    return status.data.enabled;
+    if (!status.data.reachable) {
+      throw new StatementParserProviderError(
+        "Monopoly is not reachable.",
+        "Monopoly is unavailable. Check MONOPOLY_BIN. Falling back to FinSight AI.",
+      );
+    }
+    return true;
   },
   parse: async (file, options) => {
-    options.onProgress?.("Parsing with Monopoly...");
+    options.onProgress?.("Parsing PDF via Monopoly...");
     const formData = new FormData();
     formData.append("file", file);
     if (options.password) formData.append("password", options.password);
