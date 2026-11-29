@@ -7,9 +7,9 @@ import { PasswordDialog } from "./PasswordDialog";
 import { parseCSV } from "@/lib/parsers/csvParser";
 import { parseXLS } from "@/lib/parsers/xlsParser";
 import {
-  parseWithLLMExtended,
   isPasswordError,
 } from "@/lib/parsers/llmParser";
+import { parseWithStatementProviders } from "@/lib/parsers/providers";
 import { AbortManager } from '@/lib/utils/AbortManager';
 import { subscribeToLLMConnection } from '@/lib/store/llmConnectionStore';
 import { normalizeMerchantName } from "@/lib/categorizer";
@@ -123,6 +123,7 @@ export function FileProcessor({ onSuccess, onProcessingChange }: FileProcessorPr
     parsed: ParsedStatement,
     detectedCurrency: Currency | null,
     verificationReport?: VerificationReport | CCVerificationReport,
+    parserInfo?: { name: string; fallbackNotice?: string },
   ) => {
     if (wasCancelledRef.current) {
       return;
@@ -154,6 +155,13 @@ export function FileProcessor({ onSuccess, onProcessingChange }: FileProcessorPr
         "pendingVerificationReport",
         JSON.stringify(verificationReport),
       );
+    }
+
+    if (parserInfo?.fallbackNotice) {
+      toast.warning("Using the LLM parser instead", {
+        description: parserInfo.fallbackNotice,
+        duration: 10000,
+      });
     }
 
     // Auto-set detected currency
@@ -212,7 +220,7 @@ export function FileProcessor({ onSuccess, onProcessingChange }: FileProcessorPr
     if (processingStartTime.current > 0) {
       const elapsed = ((Date.now() - processingStartTime.current) / 1000).toFixed(2);
       toast.success('Statement processed successfully', {
-        description: `Completed in ${elapsed} seconds`,
+        description: `${parserInfo ? `Parsed with ${parserInfo.name}. ` : ""}Completed in ${elapsed} seconds`,
         duration: 5000,
       });
       debugLog(`[FileProcessor] Processing completed in ${elapsed}s`);
@@ -249,16 +257,19 @@ export function FileProcessor({ onSuccess, onProcessingChange }: FileProcessorPr
       // Pass statement type to parser (undefined = auto-detect)
       const statementTypeParam = selectedType === 'auto' ? undefined : selectedType;
       try {
-        const result = await parseWithLLMExtended(
+        const outcome = await parseWithStatementProviders(
           file,
-          setProgress,
-          password,
-          statementTypeParam,
-          abortController.signal,
+          {
+            onProgress: setProgress,
+            password,
+            statementType: statementTypeParam,
+            signal: abortController.signal,
+          },
         );
         if (wasCancelledRef.current || abortController.signal.aborted) {
           return;
         }
+        const result = outcome.result;
         parsed = result.statement;
         detectedCurrency = result.currency;
         // Store CC statement metadata for the credit cards page
@@ -301,7 +312,10 @@ export function FileProcessor({ onSuccess, onProcessingChange }: FileProcessorPr
             isPaid: false,
           });
         }
-        processParsedStatement(parsed, detectedCurrency, result.verification);
+        processParsedStatement(parsed, detectedCurrency, result.verification, {
+          name: outcome.parserName,
+          fallbackNotice: outcome.fallbackNotice,
+        });
       } catch (err) {
         if (abortController.signal.aborted || wasCancelledRef.current || isAbortError(err)) {
           return;
