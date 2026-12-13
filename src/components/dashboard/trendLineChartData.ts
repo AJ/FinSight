@@ -5,13 +5,11 @@ import {
   endOfWeek,
   differenceInWeeks,
   addWeeks,
+  endOfMonth,
 } from 'date-fns';
-
-export interface TrendTransactionLike {
-  date: Date;
-  amount: number;
-  category?: { isIncome?: boolean; isExpense?: boolean } | null;
-}
+import { computeFlowMetrics } from '@/lib/analytics';
+import type { Transaction } from '@/models/Transaction';
+import { SourceType } from '@/models/SourceType';
 
 export interface TrendPeriod {
   start: Date;
@@ -26,15 +24,15 @@ export interface TrendData {
   isWeekly: boolean;
 }
 
-export function normalizeTransactionDates(
-  transactions: TrendTransactionLike[],
-): Array<TrendTransactionLike & { dateObj: Date }> {
-  return transactions
-    .map((t) => ({
-      ...t,
-      dateObj: t.date,
-    }))
-    .filter((t) => !isNaN(t.dateObj.getTime()));
+/** Describe the plotted buckets, including the monthly cap and complete weekly boundaries. */
+export function formatTrendRange(periods: readonly TrendPeriod[], isWeekly: boolean): string | null {
+  const first = periods[0];
+  const last = periods[periods.length - 1];
+  if (!first || !last) return null;
+  const pattern = isWeekly ? 'd MMM yyyy' : 'MMM yyyy';
+  const start = format(first.start, pattern);
+  const end = format(last.end, pattern);
+  return start === end ? start : `${start} – ${end}`;
 }
 
 export function shouldUseWeeklyPeriods(firstDate: Date, lastDate: Date): boolean {
@@ -70,14 +68,7 @@ export function buildMonthlyPeriods(
   const months: TrendPeriod[] = [];
   let current = firstMonth;
   while (current <= lastMonth) {
-    const monthEnd = new Date(
-      current.getFullYear(),
-      current.getMonth() + 1,
-      0,
-      23,
-      59,
-      59,
-    );
+    const monthEnd = endOfMonth(current);
     months.push({
       start: new Date(current),
       end: monthEnd,
@@ -91,53 +82,50 @@ export function buildMonthlyPeriods(
 }
 
 export function aggregateByPeriod(
-  transactions: Array<{ dateObj: Date; amount: number; category?: { isIncome?: boolean; isExpense?: boolean } | null }>,
+  transactions: Transaction[],
   periods: TrendPeriod[],
 ): { incomeByPeriod: number[]; expensesByPeriod: number[] } {
   const incomeByPeriod: number[] = [];
   const expensesByPeriod: number[] = [];
 
   for (const period of periods) {
-    const periodTxns = transactions.filter(
-      (t) => t.dateObj >= period.start && t.dateObj <= period.end,
-    );
-
-    const income = periodTxns
-      .filter((t) => t.category?.isIncome)
-      .reduce((sum, t) => sum + Math.abs(t.amount), 0);
-
-    const expenses = periodTxns
-      .filter((t) => t.category?.isExpense)
-      .reduce((sum, t) => sum + Math.abs(t.amount), 0);
-
-    incomeByPeriod.push(income);
-    expensesByPeriod.push(expenses);
+    const flow = computeFlowMetrics(transactions, period, 'bank');
+    // Compatibility field names; values are full bank receipts/payments, not earnings/consumption.
+    incomeByPeriod.push(flow.inflow);
+    expensesByPeriod.push(flow.outflow);
   }
 
   return { incomeByPeriod, expensesByPeriod };
 }
 
-export function buildTrendData(transactions: TrendTransactionLike[]): TrendData {
-  if (transactions.length === 0) {
-    return { labels: [], incomeByPeriod: [], expensesByPeriod: [], isWeekly: false };
+export function buildTrendScope(transactions: Transaction[]) {
+  const bankTransactions = transactions.filter(t => t.sourceType === SourceType.Bank && Number.isFinite(t.date.getTime()));
+  if (bankTransactions.length === 0) {
+    return { rows: [], periods: [] as TrendPeriod[], isWeekly: false };
   }
 
-  const normalized = normalizeTransactionDates(transactions);
-  if (normalized.length === 0) {
-    return { labels: [], incomeByPeriod: [], expensesByPeriod: [], isWeekly: false };
-  }
+  // Copy before sorting — the store's array is shared and must not be reordered in place.
+  // Transaction.date is a valid Date by the store's ingest invariant, so it's used directly.
+  const sorted = [...bankTransactions].sort(
+    (a, b) => a.date.getTime() - b.date.getTime(),
+  );
 
-  normalized.sort((a, b) => a.dateObj.getTime() - b.dateObj.getTime());
-
-  const firstDate = normalized[0].dateObj;
-  const lastDate = normalized[normalized.length - 1].dateObj;
+  const firstDate = sorted[0].date;
+  const lastDate = sorted[sorted.length - 1].date;
   const isWeekly = shouldUseWeeklyPeriods(firstDate, lastDate);
 
   const periods = isWeekly
     ? buildWeeklyPeriods(firstDate, lastDate)
     : buildMonthlyPeriods(firstDate, lastDate);
 
-  const { incomeByPeriod, expensesByPeriod } = aggregateByPeriod(normalized, periods);
+  const rows = sorted.filter(row => row.date >= periods[0].start && row.date <= periods[periods.length - 1].end);
+  return { rows, periods, isWeekly };
+}
+
+export function buildTrendData(transactions: Transaction[]): TrendData {
+  const { rows, periods, isWeekly } = buildTrendScope(transactions);
+
+  const { incomeByPeriod, expensesByPeriod } = aggregateByPeriod(rows, periods);
 
   return {
     labels: periods.map((p) => p.label),

@@ -19,7 +19,9 @@ import { Transaction } from "@/types";
 import { useSettingsStore } from "@/lib/store/settingsStore";
 import { formatCurrency } from "@/lib/currencyFormatter";
 import { debugLog } from "@/lib/utils/debug";
-import { buildTrendData } from "./trendLineChartData";
+import { buildTrendData, buildTrendScope, formatTrendRange } from "./trendLineChartData";
+import { monetaryRows, transactionMoney, resolvedMoneyCurrency, BANK_FLOW_ROLES } from '@/lib/analytics/monetaryPresentation';
+import { MonetaryNotice } from '@/components/shared/MonetaryNotice';
 
 ChartJS.register(
   CategoryScale,
@@ -37,20 +39,23 @@ interface TrendLineChartProps {
 }
 
 export function TrendLineChart({ transactions }: TrendLineChartProps) {
-  const currency = useSettingsStore((state) => state.currency);
+  const baseCurrency = useSettingsStore((state) => state.currency);
+  const scope = useMemo(() => buildTrendScope(transactions), [transactions]);
+  const readiness = useMemo(() => transactionMoney(monetaryRows(scope.rows, BANK_FLOW_ROLES), baseCurrency), [scope, baseCurrency]);
+  const currency = resolvedMoneyCurrency(readiness, baseCurrency);
 
   const chartData = useMemo(() => {
-    const { labels, incomeByPeriod, expensesByPeriod, isWeekly } = buildTrendData(transactions);
+    const { labels, incomeByPeriod, expensesByPeriod, isWeekly } = buildTrendData(readiness.status === 'blocked' ? [] : transactions);
 
-    debugLog('TrendLineChart', 'Labels:', labels);
-    debugLog('TrendLineChart', 'Income:', incomeByPeriod);
-    debugLog('TrendLineChart', 'Expenses:', expensesByPeriod);
+    debugLog({ file: 'components/dashboard/TrendLineChart.tsx', method: 'TrendLineChart', sensitive: true }, 'TrendLineChart', 'Labels:', labels);
+    debugLog({ file: 'components/dashboard/TrendLineChart.tsx', method: 'TrendLineChart', sensitive: true }, 'TrendLineChart', 'Bank inflow:', incomeByPeriod);
+    debugLog({ file: 'components/dashboard/TrendLineChart.tsx', method: 'TrendLineChart', sensitive: true }, 'TrendLineChart', 'Bank outflow:', expensesByPeriod);
 
     return {
       labels,
       datasets: [
         {
-          label: "Income",
+          label: "Bank inflow",
           data: incomeByPeriod,
           borderColor: "#10b981",
           backgroundColor: "rgba(16, 185, 129, 0.15)",
@@ -64,7 +69,7 @@ export function TrendLineChart({ transactions }: TrendLineChartProps) {
           borderWidth: 2,
         },
         {
-          label: "Expenses",
+          label: "Bank outflow",
           data: expensesByPeriod,
           borderColor: "#ef4444",
           backgroundColor: "rgba(239, 68, 68, 0.15)",
@@ -80,7 +85,7 @@ export function TrendLineChart({ transactions }: TrendLineChartProps) {
       ],
       isWeekly,
     };
-  }, [transactions]);
+  }, [transactions, readiness]);
 
   const options = {
     responsive: true,
@@ -123,18 +128,20 @@ export function TrendLineChart({ transactions }: TrendLineChartProps) {
     },
   };
 
-  const title = chartData.isWeekly
-    ? "Weekly Income vs Expenses"
-    : "Monthly Income vs Expenses";
+  const title = scope.isWeekly
+    ? "Weekly Bank Cash Flow"
+    : "Monthly Bank Cash Flow";
+  const periodLabel = formatTrendRange(scope.periods, scope.isWeekly);
 
   return (
     <Card>
       <CardHeader>
         <CardTitle>{title}</CardTitle>
+        {periodLabel && <p className="text-xs text-muted-foreground">{periodLabel}</p>}
       </CardHeader>
       <CardContent>
         <div className="h-75">
-          <Line data={chartData} options={options} />
+          {readiness.status === 'blocked' ? <MonetaryNotice readiness={readiness} /> : <Line data={chartData} options={options} />}
         </div>
       </CardContent>
     </Card>
