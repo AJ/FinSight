@@ -1,4 +1,5 @@
 import type { DueDateItem } from '@/types/creditCard';
+import { differenceInCalendarDays } from 'date-fns';
 
 export type UrgencyLevel = 'overdue' | 'today' | 'tomorrow' | 'urgent' | 'soon' | 'comfortable';
 
@@ -17,7 +18,7 @@ export function getDaysUntilDue(dueDate: Date, now: Date = new Date()): number {
   ref.setHours(0, 0, 0, 0);
   const due = new Date(dueDate);
   due.setHours(0, 0, 0, 0);
-  return Math.ceil((due.getTime() - ref.getTime()) / (1000 * 60 * 60 * 24));
+  return differenceInCalendarDays(due, ref);
 }
 
 export function classifyUrgency(
@@ -29,7 +30,7 @@ export function classifyUrgency(
       level: 'overdue',
       badgeVariant: 'destructive',
       textClass: 'text-destructive',
-      label: 'Overdue',
+      label: 'Due date passed · payment not confirmed',
     };
   }
 
@@ -95,11 +96,13 @@ export function getCompactUrgencyInfo(
   item: DueDateItem,
   formattedDate: string,
 ): CompactUrgencyInfo {
+  if (item.daysUntilDue === null || item.dueDate === null) {
+    return { badge: 'outline', text: 'Due date not available' };
+  }
   if (item.isOverdue) {
-    const absDays = Math.abs(item.daysUntilDue);
     return {
       badge: 'destructive',
-      text: `${formattedDate} · ${absDays} day${absDays !== 1 ? 's' : ''} overdue`,
+      text: `${formattedDate} · Due date passed · payment not confirmed`,
     };
   }
 
@@ -130,8 +133,7 @@ export function getDueDateText(daysUntilDue: number, isPaid: boolean, formattedD
   if (isPaid) return 'Paid';
   const isOverdue = daysUntilDue < 0;
   if (isOverdue) {
-    const absDays = Math.abs(daysUntilDue);
-    return `${formattedDate} · ${absDays} day${absDays !== 1 ? 's' : ''} overdue`;
+    return `${formattedDate} · Due date passed · payment not confirmed`;
   }
   if (daysUntilDue === 0) return 'Today';
   if (daysUntilDue === 1) return 'Tomorrow';

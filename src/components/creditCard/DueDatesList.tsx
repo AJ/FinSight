@@ -1,27 +1,28 @@
 "use client";
+import { identityText } from '@/lib/statements/identity';
 
-import { useMemo, useState } from "react";
+import { useMemo } from "react";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Calendar, AlertTriangle, Clock, CheckCircle2, Check } from "lucide-react";
+import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
+import { Calendar, AlertTriangle, Clock, CheckCircle2, Check, Landmark } from "lucide-react";
 import { useCreditCardStore } from "@/lib/store/creditCardStore";
 import { useSettingsStore } from "@/lib/store/settingsStore";
 import { formatCurrency } from "@/lib/currencyFormatter";
 import { format } from "date-fns";
+import { useLocalCalendarDay } from '@/lib/useLocalCalendarDay';
 import {
   getCompactUrgencyInfo,
   classifyUrgency,
-  classifyPaidUrgency,
 } from "@/lib/creditCard/dueDateUrgency";
 
 interface DueDateItemWithStatement {
   cardIssuer: string;
   cardLastFour: string;
-  dueDate: Date;
-  totalDue: number;
-  minimumDue: number;
-  daysUntilDue: number;
+  dueDate: Date | null;
+  totalDue: number | null;
+  minimumDue: number | null;
+  daysUntilDue: number | null;
   isOverdue: boolean;
   statementId?: string;
 }
@@ -40,29 +41,26 @@ interface DueDatesListProps {
  * In compact mode, shows only the most urgent payment as a KPI card.
  */
 export function DueDatesList({ compact = false }: DueDatesListProps) {
-  const getDueDates = useCreditCardStore((state) => state.getDueDates);
-  const getMostRecentStatement = useCreditCardStore((state) => state.getMostRecentStatement);
+  const cardState = useCreditCardStore();
+  const today = useLocalCalendarDay();
   const markStatementPaid = useCreditCardStore((state) => state.markStatementPaid);
   const currency = useSettingsStore((state) => state.currency);
-  const [paidCards, setPaidCards] = useState<Set<string>>(new Set());
 
   const dueDates = useMemo(() => {
-    const dates = getDueDates();
+    const dates = cardState.getDueDates(today);
     // Enhance with statement ID for marking as paid
     return dates.map((item): DueDateItemWithStatement => {
-      const recent = getMostRecentStatement(item.cardIssuer, item.cardLastFour);
+      const recent = cardState.getMostRecentStatement(item.cardIssuer, item.cardLastFour, item.statementId);
       return {
         ...item,
         statementId: recent?.id,
       };
     });
-  }, [getDueDates, getMostRecentStatement]);
+  }, [cardState, today]);
 
   // Handle compact mode first - show "All caught up!" if no due dates
   if (compact) {
-    const relevantDueDates = dueDates.filter(
-      (item) => !item.isOverdue || Math.abs(item.daysUntilDue) <= 30
-    );
+    const relevantDueDates = dueDates;
 
     const mostUrgent = relevantDueDates[0];
 
@@ -85,11 +83,9 @@ export function DueDatesList({ compact = false }: DueDatesListProps) {
       );
     }
 
-    const dueDate = mostUrgent.dueDate instanceof Date
-      ? mostUrgent.dueDate
-      : new Date(mostUrgent.dueDate);
+    const dueDate = mostUrgent.dueDate;
 
-    const urgency = getCompactUrgencyInfo(mostUrgent, format(dueDate, "MMM d"));
+    const urgency = getCompactUrgencyInfo(mostUrgent, dueDate ? format(dueDate, "MMM d") : '');
 
     return (
       <Card>
@@ -97,15 +93,28 @@ export function DueDatesList({ compact = false }: DueDatesListProps) {
           <div className="text-[11px] font-semibold text-muted-foreground uppercase tracking-wide">
             Next Payment Due
           </div>
-          <div className="text-2xl font-bold mt-1.5">
-            {formatCurrency(mostUrgent.totalDue, currency)}
+          <div className="mt-1.5 flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
+            <div className="flex min-w-0 items-center gap-2">
+              <Landmark className="size-5 shrink-0 text-primary" aria-hidden="true" />
+              <p className="min-w-0 break-words text-base font-semibold text-foreground">
+                {identityText(mostUrgent.cardIssuer)}
+              </p>
+            </div>
+            <p className="ml-auto text-right text-2xl font-bold tabular-nums">{formatCurrency(mostUrgent.totalDue, currency)}</p>
           </div>
-          <div className="flex items-center gap-2 mt-1.5 flex-wrap">
-            <Badge variant={urgency.badge}>{urgency.text}</Badge>
-            <span className="text-xs text-muted-foreground">
-              {mostUrgent.cardIssuer}
-            </span>
+          <div className="mt-1.5 space-y-1 text-xs">
+            <p className="text-muted-foreground">
+              {mostUrgent.isOverdue && dueDate
+                ? `${format(dueDate, 'MMM d')} · Due date passed`
+                : urgency.text}
+            </p>
+            {mostUrgent.isOverdue && <p className="text-amber-600 dark:text-amber-400/80">
+              Payment not confirmed
+            </p>}
           </div>
+          {dueDates.some(item => item.dueDate === null) && mostUrgent.dueDate !== null && (
+            <p className="text-sm text-muted-foreground mt-2">Other unpaid card statements have no due date.</p>
+          )}
         </CardContent>
       </Card>
     );
@@ -138,107 +147,94 @@ export function DueDatesList({ compact = false }: DueDatesListProps) {
 
   // Get status for a due date
   const getStatus = (item: DueDateItemWithStatement): {
-    variant: "default" | "secondary" | "destructive" | "outline";
     icon: React.ReactNode;
     label: string;
     className: string;
   } => {
-    const cardKey = `${item.cardIssuer}-${item.cardLastFour}`;
-    if (paidCards.has(cardKey)) {
-      const paid = classifyPaidUrgency();
-      return { variant: paid.badgeVariant, icon: <Check className="w-3 h-3" />, label: paid.label, className: paid.textClass };
-    }
-
+    if (item.daysUntilDue === null) return { icon: <Calendar className="w-3 h-3" />,
+      label: 'Due date not available', className: 'text-muted-foreground' };
     const urgency = classifyUrgency(item.daysUntilDue, item.isOverdue);
     const icon = urgency.level === 'overdue' || urgency.level === 'today'
       ? <AlertTriangle className="w-3 h-3" />
       : urgency.level === 'urgent' || urgency.level === 'soon'
         ? <Clock className="w-3 h-3" />
         : <CheckCircle2 className="w-3 h-3" />;
-    return { variant: urgency.badgeVariant, icon, label: urgency.label, className: urgency.textClass };
+    return { icon, label: urgency.label, className: urgency.textClass };
   };
 
   const handleMarkPaid = (item: DueDateItemWithStatement) => {
-    const cardKey = `${item.cardIssuer}-${item.cardLastFour}`;
     if (item.statementId) {
-      markStatementPaid(item.statementId, new Date(), item.totalDue);
-      setPaidCards((prev) => new Set(prev).add(cardKey));
+      markStatementPaid(item.statementId, new Date(), item.totalDue ?? undefined);
     }
   };
 
-  const unpaidDueDates = dueDates.filter(
-    (item) => !paidCards.has(`${item.cardIssuer}-${item.cardLastFour}`)
-  );
-
   return (
-    <Card>
+    <Card className="@container">
       <CardHeader className="pb-2">
         <CardTitle className="flex items-center gap-2 text-base">
           <Calendar className="w-4 h-4 text-primary" />
           Payment Due Dates
         </CardTitle>
       </CardHeader>
+      <TooltipProvider>
       <CardContent className="space-y-3">
         {dueDates.map((item) => {
           const status = getStatus(item);
-          const dueDate = item.dueDate instanceof Date
-            ? item.dueDate
-            : new Date(item.dueDate);
-          const cardKey = `${item.cardIssuer}-${item.cardLastFour}`;
-          const isPaid = paidCards.has(cardKey);
+          const dueDate = item.dueDate;
+          const cardKey = item.statementId ?? `${item.cardIssuer}-${item.cardLastFour}`;
 
           return (
             <div
               key={cardKey}
-              className={`flex items-center justify-between p-2 rounded-lg ${isPaid ? 'bg-muted/30 hover:bg-muted/50':'bg-muted/10 hover:bg-muted/20'}`}
+              className="grid grid-cols-[minmax(0,1fr)_fit-content(45%)] items-start gap-x-3 gap-y-1 rounded-lg bg-muted/10 p-3 hover:bg-muted/20 @min-[30rem]:grid-cols-[minmax(0,1fr)_auto_auto]"
             >
-              <div className="space-y-0.5 flex-1">
-                <div className="flex items-center gap-2">
-                  <span className="text-sm font-medium">
-                    {item.cardIssuer} ****{item.cardLastFour}
-                  </span>
-                  <Badge variant={status.variant} className="text-xs gap-1">
-                    {status.icon}
-                    {status.label}
-                  </Badge>
-                </div>
-                <div className="text-xs text-muted-foreground">
-                  Due: {format(dueDate, "MMM dd, yyyy")}
-                </div>
+              <div className="col-start-1 row-start-1 min-w-0 break-words text-sm font-medium">
+                {identityText(item.cardIssuer)} ****{identityText(item.cardLastFour)}
               </div>
-              <div className="flex items-center gap-3">
-                <div className="text-right">
-                  <div className={`font-mono text-sm font-semibold ${status.className}`}>
-                    {formatCurrency(item.totalDue, currency)}
-                  </div>
-                  <div className="text-xs text-muted-foreground">
-                    Min: {formatCurrency(item.minimumDue, currency)}
-                  </div>
-                </div>
-                {!isPaid && item.statementId && (
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    className="h-7 px-2 text-xs"
-                    onClick={() => handleMarkPaid(item)}
-                  >
-                    <Check className="w-3 h-3 mr-1" />
-                    Paid
-                  </Button>
+              <div className={`col-start-2 row-start-1 min-w-0 break-words text-right font-mono text-sm font-semibold ${status.className}`}>
+                {formatCurrency(item.totalDue, currency)}
+              </div>
+              {/* On narrow cards, date and status align with the minimum and Paid on separate rows. */}
+              <div className="contents @min-[30rem]:col-start-1 @min-[30rem]:row-start-2 @min-[30rem]:flex @min-[30rem]:flex-wrap @min-[30rem]:items-center @min-[30rem]:gap-x-3 @min-[30rem]:gap-y-1">
+                <span className="col-start-1 row-start-2 text-xs text-muted-foreground">
+                  {dueDate ? `Due: ${format(dueDate, "MMM dd, yyyy")}` : 'Due date not available'}
+                </span>
+                {item.isOverdue ? (
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <button type="button" className="col-start-1 row-start-3 inline-flex items-center gap-1 justify-self-start self-center text-left text-xs text-amber-600 dark:text-amber-400 cursor-help"
+                        aria-label="Due date passed — payment not confirmed">
+                        <AlertTriangle className="size-3 shrink-0" aria-hidden="true" />
+                        Due date passed
+                      </button>
+                    </TooltipTrigger>
+                    <TooltipContent>Payment not confirmed. Check whether payment was made before marking this statement as paid.</TooltipContent>
+                  </Tooltip>
+                ) : item.daysUntilDue !== null && (
+                  <span className={`col-start-1 row-start-3 inline-flex items-center gap-1 justify-self-start self-center text-xs ${status.className}`}>
+                    {status.icon}{status.label}
+                  </span>
                 )}
               </div>
+              <div className="col-start-2 row-start-2 min-w-0 break-words text-right text-xs text-muted-foreground">
+                Min: {formatCurrency(item.minimumDue, currency)}
+              </div>
+              {item.statementId && (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="col-start-2 row-start-3 h-7 justify-self-end px-2 text-xs @min-[30rem]:col-start-3 @min-[30rem]:row-start-1 @min-[30rem]:row-end-3"
+                  onClick={() => handleMarkPaid(item)}
+                >
+                  <Check className="size-3" aria-hidden="true" />
+                  Paid
+                </Button>
+              )}
             </div>
           );
         })}
-
-        {/* Summary warning if any overdue */}
-        {unpaidDueDates.some((d) => d.isOverdue) && (
-          <div className="flex items-center gap-2 text-xs text-destructive pt-2 border-t">
-            <AlertTriangle className="w-3 h-3" />
-            <span>Pay overdue bills immediately to avoid additional fees</span>
-          </div>
-        )}
       </CardContent>
+      </TooltipProvider>
     </Card>
   );
 }

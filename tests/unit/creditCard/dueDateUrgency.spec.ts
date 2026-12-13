@@ -60,7 +60,7 @@ describe('classifyUrgency', () => {
     const result = classifyUrgency(-3, true);
     expect(result.level).toBe('overdue');
     expect(result.badgeVariant).toBe('destructive');
-    expect(result.label).toBe('Overdue');
+    expect(result.label).toBe('Due date passed · payment not confirmed');
   });
 
   it('classifies today', () => {
@@ -136,13 +136,13 @@ describe('getCompactUrgencyInfo', () => {
     const item = dueItem(-5, { isOverdue: true });
     const result = getCompactUrgencyInfo(item, 'Jun 15');
     expect(result.badge).toBe('destructive');
-    expect(result.text).toBe('Jun 15 · 5 days overdue');
+    expect(result.text).toBe('Jun 15 · Due date passed · payment not confirmed');
   });
 
   it('uses singular for 1 day overdue', () => {
     const item = dueItem(-1, { isOverdue: true });
     const result = getCompactUrgencyInfo(item, 'Jun 15');
-    expect(result.text).toBe('Jun 15 · 1 day overdue');
+    expect(result.text).toBe('Jun 15 · Due date passed · payment not confirmed');
   });
 
   it('handles due today', () => {
@@ -206,11 +206,11 @@ describe('getDueDateText', () => {
   });
 
   it('returns overdue text', () => {
-    expect(getDueDateText(-3, false, 'Jun 15')).toBe('Jun 15 · 3 days overdue');
+    expect(getDueDateText(-3, false, 'Jun 15')).toBe('Jun 15 · Due date passed · payment not confirmed');
   });
 
   it('uses singular for 1 day overdue', () => {
-    expect(getDueDateText(-1, false, 'Jun 15')).toBe('Jun 15 · 1 day overdue');
+    expect(getDueDateText(-1, false, 'Jun 15')).toBe('Jun 15 · Due date passed · payment not confirmed');
   });
 
   it('returns Today', () => {
