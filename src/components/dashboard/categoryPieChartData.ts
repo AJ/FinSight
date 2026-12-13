@@ -1,14 +1,10 @@
+import { computeFlowMetrics, computeSpendByCategory, hasRole } from '@/lib/analytics';
+import type { Transaction } from '@/models/Transaction';
+
 export interface CategoryLike {
   id?: string;
   name?: string;
   color?: string;
-  isIncome?: boolean;
-  isExpense?: boolean;
-}
-
-export interface TransactionLike {
-  amount: number;
-  category?: { id?: string; isIncome?: boolean; isExpense?: boolean } | null;
 }
 
 function hexToRgb(hex: string): [number, number, number] {
@@ -53,17 +49,33 @@ export interface PieChartData {
 }
 
 export function aggregateSpendByCategory(
-  transactions: TransactionLike[],
+  transactions: Transaction[],
 ): Record<string, number> {
-  const byCategory: Record<string, number> = {};
-  for (const t of transactions) {
-    if (t.category?.isIncome) continue;
-    if (t.category?.isExpense === false) continue;
-    const amount = Math.abs(t.amount);
-    const categoryId = t.category?.id || 'uncategorized';
-    byCategory[categoryId] = (byCategory[categoryId] || 0) + amount;
-  }
-  return byCategory;
+  return buildCategorySpendingSummary(transactions).byCategory;
+}
+
+/** Presentation parts derived from central accounting over one shared dated row scope. */
+export function buildCategorySpendingSummary(transactions: Transaction[]) {
+  // Match the central aggregator's Date/serialized-date boundary, without rewriting stored rows.
+  const dated = transactions.map(row => ({ row, date: row.date instanceof Date ? row.date : new Date(row.date) }))
+    .filter(entry => Number.isFinite(entry.date.getTime()));
+  const valid = dated.map(entry => entry.row);
+  if (!valid.length) return { byCategory: {} as Record<string, number>, positiveTotal: 0,
+    negativeCategories: [] as { category: string; amount: number }[], categoryDeduction: 0,
+    cardCashback: 0, netSpending: 0, hasActivity: false, period: null, excludedDates: transactions.length };
+  let first = Infinity;
+  let last = -Infinity;
+  for (const entry of dated) { first = Math.min(first, entry.date.getTime()); last = Math.max(last, entry.date.getTime()); }
+  const period = { start: new Date(first), end: new Date(last) };
+  const categories = computeSpendByCategory(valid, period);
+  const flow = computeFlowMetrics(valid, period);
+  const negativeCategories = categories.filter(category => category.amount < 0);
+  return { byCategory: Object.fromEntries(categories.map(category => [category.category, category.amount])),
+    positiveTotal: categories.reduce((sum, category) => sum + Math.max(0, category.amount), 0),
+    negativeCategories, categoryDeduction: negativeCategories.reduce((sum, category) => sum - category.amount, 0),
+    cardCashback: flow.cardCashback, netSpending: flow.spend,
+    hasActivity: valid.some(row => hasRole(row, 'spend') || hasRole(row, 'spendOffset') || hasRole(row, 'cardCashback')),
+    period, excludedDates: transactions.length - valid.length };
 }
 
 export function buildPieChartData(
@@ -71,17 +83,33 @@ export function buildPieChartData(
   categoryLookup: (id: string) => CategoryLike,
   maxSlices: number = 8,
 ): PieChartData {
+  // The pie is composition of positive category totals after refunds, not bank Outflow or net spending.
+  // Non-positive categories and unallocated card cashback are reconciled outside its slices.
   const sorted = Object.entries(byCategory)
-    .sort(([, a], [, b]) => b - a)
-    .slice(0, maxSlices);
+    .filter(([, amount]) => amount > 1e-9)
+    .sort(([, a], [, b]) => b - a);
 
-  const total = sorted.reduce((sum, [, amount]) => sum + amount, 0);
+  // All positive categories form the denominator; the remainder retains every undisplayed category.
+  const grandTotal = sorted.reduce((sum, [, amount]) => sum + amount, 0);
 
-  const items = sorted.map(([categoryId, amount]) => ({
+  const top = sorted.slice(0, maxSlices);
+  const tailTotal = sorted.slice(maxSlices).reduce((sum, [, amount]) => sum + amount, 0);
+
+  // Synthetic id for the long-tail bucket: categories beyond maxSlices, aggregated. It is
+  // never a real category, so it cannot collide with the genuine miscellaneous "other"
+  // category and cannot be resolved by categoryLookup — display-only aggregation.
+  const TAIL_ID = '__other_categories__';
+  const TAIL_NAME = 'Other categories';
+  const TAIL_COLOR = '#d1d5db';
+
+  const items = top.map(([categoryId, amount]) => ({
     categoryId,
     amount,
     color: categoryLookup(categoryId).color || '#6b7280',
   }));
+  if (tailTotal > 0) {
+    items.push({ categoryId: TAIL_ID, amount: tailTotal, color: TAIL_COLOR });
+  }
 
   const reordered = reorderForContrast(items);
 
@@ -90,9 +118,10 @@ export function buildPieChartData(
   const colors: string[] = [];
 
   for (const { categoryId, amount } of reordered) {
-    const catInfo = categoryLookup(categoryId);
-    const percentage = total > 0 ? ((amount / total) * 100).toFixed(1) : '0.0';
-    labels.push(`${catInfo.name || categoryId} (${percentage}%)`);
+    const isTail = categoryId === TAIL_ID;
+    const name = isTail ? TAIL_NAME : (categoryLookup(categoryId).name || categoryId);
+    const percentage = grandTotal > 0 ? ((amount / grandTotal) * 100).toFixed(1) : '0.0';
+    labels.push(`${name} (${percentage}%)`);
     data.push(amount);
   }
   colors.push(...reordered.map((item) => item.color));

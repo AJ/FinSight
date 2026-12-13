@@ -5,13 +5,14 @@ import {
   reorderForContrast,
   type CategoryLike,
 } from '@/components/dashboard/categoryPieChartData';
+import { makeTransaction, makeCategory } from '@tests/unit/factories';
 
 describe('aggregateSpendByCategory', () => {
   it('groups amounts by category id', () => {
     const txns = [
-      { amount: 100, category: { id: 'food', isExpense: true } },
-      { amount: 200, category: { id: 'food', isExpense: true } },
-      { amount: 150, category: { id: 'transport', isExpense: true } },
+      makeTransaction({ amount: 100, type: 'debit', category: makeCategory('food', true) }),
+      makeTransaction({ amount: 200, type: 'debit', category: makeCategory('food', true) }),
+      makeTransaction({ amount: 150, type: 'debit', category: makeCategory('transport', true) }),
     ];
 
     const result = aggregateSpendByCategory(txns);
@@ -21,20 +22,38 @@ describe('aggregateSpendByCategory', () => {
 
   it('uses absolute values for amounts', () => {
     const txns = [
-      { amount: -100, category: { id: 'food', isExpense: true } },
+      makeTransaction({ amount: -100, type: 'debit', category: makeCategory('food', true) }),
     ];
 
     expect(aggregateSpendByCategory(txns).food).toBe(100);
   });
 
-  it('uses "uncategorized" for missing category', () => {
+  it('groups purchases with a missing category or category ID under uncategorized', () => {
+    const noCategory = makeTransaction({ amount: 50, transactionSubType: 'purchase' });
+    const noId = makeTransaction({ amount: 30, transactionSubType: 'purchase' });
+    // Simulate incomplete records after construction because the factory supplies a default category.
+    Object.defineProperty(noCategory, 'category', { value: null });
+    Object.defineProperty(noId.category, 'id', { value: undefined });
+
+    expect(aggregateSpendByCategory([noCategory, noId])).toEqual({ uncategorized: 80 });
+  });
+
+  it('keeps uncategorized purchases separate from the real Other category', () => {
+    const missing = makeTransaction({ amount: 50, transactionSubType: 'purchase' });
+    Object.defineProperty(missing, 'category', { value: null });
+    const other = makeTransaction({ amount: 30, transactionSubType: 'purchase', category: makeCategory('other') });
+
+    expect(aggregateSpendByCategory([other, missing])).toEqual({ other: 30, uncategorized: 50 });
+  });
+
+  it('excludes transactions without proper routing from spending', () => {
     const txns = [
-      { amount: 50, category: null },
-      { amount: 30, category: { id: undefined } },
+      makeTransaction({ amount: 50, type: 'debit', transactionSubType: 'self_transfer', category: makeCategory('transfer', false) }),
+      makeTransaction({ amount: 30, type: 'debit', transactionSubType: 'self_transfer', category: makeCategory('transfer', false) }),
     ];
 
     const result = aggregateSpendByCategory(txns);
-    expect(result.uncategorized).toBe(80);
+    expect(result).toEqual({});
   });
 
   it('returns empty for empty input', () => {
@@ -43,10 +62,10 @@ describe('aggregateSpendByCategory', () => {
 
   it('only includes expense categories in spending aggregation', () => {
     const txns = [
-      { amount: 100, category: { id: 'food', isIncome: false, isExpense: true } },
-      { amount: 5000, category: { id: 'salary', isIncome: true, isExpense: false } },
-      { amount: 200, category: { id: 'transfer', isIncome: false, isExpense: false } },
-      { amount: 150, category: { id: 'transport', isIncome: false, isExpense: true } },
+      makeTransaction({ amount: 100, type: 'debit', category: makeCategory('food', true) }),
+      makeTransaction({ amount: 5000, type: 'credit', category: makeCategory('salary', false) }),
+      makeTransaction({ amount: 200, type: 'debit', transactionSubType: 'self_transfer', category: makeCategory('transfer', false) }),
+      makeTransaction({ amount: 150, type: 'debit', category: makeCategory('transport', true) }),
     ];
 
     const result = aggregateSpendByCategory(txns);
@@ -56,13 +75,13 @@ describe('aggregateSpendByCategory', () => {
     expect(result.transfer).toBeUndefined();
   });
 
-  it('includes categories with undefined isExpense and isIncome', () => {
+  it('excludes categories that are not expense-routed', () => {
     const txns = [
-      { amount: 100, category: { id: 'food' } },
+      makeTransaction({ amount: 100, type: 'debit', transactionSubType: 'self_transfer', category: makeCategory('transfer', false) }),
     ];
 
     const result = aggregateSpendByCategory(txns);
-    expect(result.food).toBe(100);
+    expect(result.transfer).toBeUndefined();
   });
 });
 
@@ -90,15 +109,31 @@ describe('buildPieChartData', () => {
     expect(result.labels[1]).toBe('Transport (25.0%)');
   });
 
-  it('slices to maxSlices', () => {
+  it('slices to maxSlices and buckets the rest into an "Other categories" tail', () => {
     const byCategory: Record<string, number> = {};
     for (let i = 0; i < 15; i++) {
       byCategory[`cat${i}`] = 15 - i;
     }
 
     const result = buildPieChartData(byCategory, lookup, 5);
-    expect(result.labels).toHaveLength(5);
-    expect(result.data).toHaveLength(5);
+    // 5 named slices + 1 tail bucket for the remaining 10 categories.
+    expect(result.labels).toHaveLength(6);
+    expect(result.data).toHaveLength(6);
+    expect(result.labels.some((l) => l.startsWith('Other categories'))).toBe(true);
+  });
+
+  it('computes percentages against total spending, not just the displayed slices', () => {
+    // 5 categories, cap at 3 → top 3 (a, b, c) + a tail (d + e). grandTotal = 100.
+    const byCategory = { a: 50, b: 30, c: 10, d: 5, e: 5 };
+
+    const result = buildPieChartData(byCategory, lookup, 3);
+
+    // 'a' is 50% of TOTAL spending. The old code divided by the top-3 sum (90) and
+    // reported 55.6%, inflating every slice. The tail carries the remaining 10%.
+    expect(result.labels).toContain('A (50.0%)');
+    expect(result.labels).toContain('B (30.0%)');
+    expect(result.labels).toContain('C (10.0%)');
+    expect(result.labels).toContain('Other categories (10.0%)');
   });
 
   it('returns empty for empty input', () => {
@@ -117,12 +152,16 @@ describe('buildPieChartData', () => {
     expect(result.colors[0]).toBe('#6b7280');
   });
 
-  it('handles zero-amount categories with 0.0% label', () => {
-    const byCategory = { food: 0, transport: 0 };
+  it('drops zero and negative categories — a pie cannot draw a non-positive slice', () => {
+    // After netting refunds against purchases, a category can net to 0 (refunds met purchases
+    // exactly) or negative (refunds beat purchases). Neither can occupy a positive angle, so both
+    // are excluded; the pie collapses to empty rather than rendering a misleading 0.0% slice.
+    const byCategory = { food: 0, transport: -50, dining: 80 };
 
     const result = buildPieChartData(byCategory, lookup);
-    expect(result.labels).toHaveLength(2);
-    expect(result.labels[0]).toContain('0.0%');
+    expect(result.labels).toHaveLength(1);
+    expect(result.labels[0]).toContain('Dining');
+    expect(result.data[0]).toBe(80);
   });
 });
 
@@ -140,8 +179,6 @@ describe('reorderForContrast', () => {
     ];
 
     const result = reorderForContrast(items);
-    // First stays red. Next should be blue (most different from red).
-    // Near-red should be last.
     expect(result[0].color).toBe('#ff0000');
     expect(result[1].color).toBe('#0000ff');
     expect(result[2].color).toBe('#ff1111');
