@@ -1,37 +1,25 @@
 import { test, expect } from '@playwright/test';
-import { setupTestContext, mockCategorizationAPI } from '../e2e/helpers/e2eHelpers';
+import { setupTestContext } from '../e2e/helpers/e2eHelpers';
+import { bankRow, seedLedger } from '../e2e/helpers/uiFixtures';
 
 test.describe('Subscriptions discovery E2E', () => {
   test.beforeEach(async ({ context }) => {
     await setupTestContext(context);
-    await mockCategorizationAPI(context);
   });
 
-  test('seeded recurring transactions produce subscription content', async ({ context, page }) => {
-    await context.addInitScript(() => {
-      window.localStorage.setItem('transaction-storage', JSON.stringify({
-        state: {
-          transactions: [
-            { id: 't1', date: '2026-04-05', description: 'Netflix', amount: -499, type: 'debit', category: 'entertainment', merchant: 'Netflix', localCurrency: { code: 'INR', symbol: '₹', name: 'Indian Rupee' }, sourceType: 'bank' },
-            { id: 't2', date: '2026-03-05', description: 'Netflix', amount: -499, type: 'debit', category: 'entertainment', merchant: 'Netflix', localCurrency: { code: 'INR', symbol: '₹', name: 'Indian Rupee' }, sourceType: 'bank' },
-            { id: 't3', date: '2026-02-05', description: 'Netflix', amount: -499, type: 'debit', category: 'entertainment', merchant: 'Netflix', localCurrency: { code: 'INR', symbol: '₹', name: 'Indian Rupee' }, sourceType: 'bank' },
-          ],
-        },
-        version: 0,
-      }));
-    });
-
+  test('three monthly Netflix purchases show the INR subscription and active total', async ({ context, page }) => {
+    await page.clock.setFixedTime(new Date('2026-04-12T06:30:00Z'));
+    await seedLedger(context, [2, 3, 4].map(month => bankRow({
+      id: `netflix-${month}`, date: `2026-0${month}-05T06:30:00Z`,
+      description: 'Netflix', merchant: 'Netflix', amount: 499, category: 'entertainment',
+    })));
     await page.goto('/subscriptions');
-    // Page must render
-    await expect(page.locator('body')).toBeVisible({ timeout: 10000 });
-
-    // Must NOT show "no transactions" since we seeded data
-    await expect(page.getByText(/no transactions|upload.*first/i)).not.toBeVisible({ timeout: 5000 });
-
-    // Must show Netflix or subscription-related content (recurring pattern detected)
-    const hasNetflix = await page.getByText(/netflix/i).isVisible({ timeout: 8000 }).catch(() => false);
-    const hasRecurring = await page.getByText(/recurring|subscription|monthly/i).isVisible({ timeout: 3000 }).catch(() => false);
-    expect(hasNetflix || hasRecurring).toBe(true);
+    const card = page.locator('[data-slot="card"]').filter({ has: page.getByRole('heading', { name: /netflix/i }) });
+    await expect(card).toContainText('₹499/month');
+    await expect(card).toContainText('3 payments');
+    await expect(card).not.toContainText('Missed');
+    await expect(page.getByText('Monthly Total', { exact: true }).locator('..')).toHaveText('Monthly Total₹499');
+    await expect(page.getByText(/upload your first statement/i)).toHaveCount(0);
   });
 
   test('no transactions shows empty state with upload prompt', async ({ page }) => {

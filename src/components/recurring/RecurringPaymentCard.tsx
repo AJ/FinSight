@@ -6,13 +6,16 @@ import { Badge } from '@/components/ui/badge';
 import { RecurringPayment } from '@/lib/recurring';
 import { useSettingsStore } from '@/lib/store/settingsStore';
 import { useRecurringStore } from '@/lib/store/recurringStore';
-import { formatCurrency } from '@/lib/currencyFormatter';
+import type { MonetaryInputReadiness } from '@/lib/analytics';
+import { formatCheckedMoney } from '@/lib/analytics/monetaryPresentation';
+import { MonetaryNotice } from '@/components/shared/MonetaryNotice';
 import { format } from 'date-fns';
 import { AlertTriangle, X, Calendar, CheckCircle } from 'lucide-react';
 import { cn } from '@/lib/utils';
 
 interface RecurringPaymentCardProps {
   payment: RecurringPayment;
+  readiness: MonetaryInputReadiness;
   onDismiss?: () => void;
 }
 
@@ -34,7 +37,7 @@ const CATEGORY_ICONS: Record<string, string> = {
   uncategorized: '📦',
 };
 
-export function RecurringPaymentCard({ payment, onDismiss }: RecurringPaymentCardProps) {
+export function RecurringPaymentCard({ payment, readiness, onDismiss }: RecurringPaymentCardProps) {
   const currency = useSettingsStore((state) => state.currency);
   const markAsNotRecurring = useRecurringStore((state) => state.markAsNotRecurring);
 
@@ -82,17 +85,18 @@ export function RecurringPaymentCard({ payment, onDismiss }: RecurringPaymentCar
           {/* Amount */}
           <div className="text-right shrink-0">
             <p className="text-lg font-bold">
-              {formatCurrency(payment.amount, currency, false)}
-              <span className="text-sm font-normal text-muted-foreground">{frequencyLabel}</span>
+              {formatCheckedMoney(payment.amount, readiness, currency, false)}
+              {readiness.status !== 'blocked' && <span className="text-sm font-normal text-muted-foreground">{frequencyLabel}</span>}
             </p>
-            {payment.averageAmount !== payment.amount && (
+            {readiness.status !== 'blocked' && payment.averageAmount !== payment.amount && (
               <p className="text-xs text-muted-foreground">
-                Avg: {formatCurrency(payment.averageAmount, currency, false)}
+                Avg: {formatCheckedMoney(payment.averageAmount, readiness, currency, false)}
               </p>
             )}
           </div>
         </div>
 
+        <MonetaryNotice readiness={readiness} />
         {/* Divider */}
         <div className="border-t my-3" />
 

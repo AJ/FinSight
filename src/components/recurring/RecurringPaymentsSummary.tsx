@@ -6,38 +6,34 @@ import { Button } from '@/components/ui/button';
 import { useRecurringStore } from '@/lib/store/recurringStore';
 import { useSettingsStore } from '@/lib/store/settingsStore';
 import { useTransactionStore } from '@/lib/store/transactionStore';
-import { formatCurrency } from '@/lib/currencyFormatter';
+import { formatCheckedMoney } from '@/lib/analytics/monetaryPresentation';
+import { MonetaryNotice } from '@/components/shared/MonetaryNotice';
+import { recurringSummaryMoney } from './recurringSummaryMoney';
 import { RefreshCw, AlertTriangle, ChevronRight } from 'lucide-react';
-import { useEffect, useRef } from 'react';
+import { useEffect, useMemo } from 'react';
+import { useLocalCalendarDay } from '@/lib/useLocalCalendarDay';
 
 export function RecurringPaymentsSummary() {
   const router = useRouter();
   const currency = useSettingsStore((state) => state.currency);
   const transactions = useTransactionStore((state) => state.transactions);
   const recurringPayments = useRecurringStore((state) => state.recurringPayments);
-  const lastScanned = useRecurringStore((state) => state.lastScanned);
+  const scanError = useRecurringStore((state) => state.scanError);
   const isScanning = useRecurringStore((state) => state.isScanning);
   const scanTransactions = useRecurringStore((state) => state.scanTransactions);
   const getTotalMonthlyRecurring = useRecurringStore((state) => state.getTotalMonthlyRecurring);
 
-  const hasScannedRef = useRef(false);
-
-  // Auto-scan on mount if we have transactions but no scan
+  const today = useLocalCalendarDay();
+  // Store mutations refresh immediately; this also refreshes daily activity and
+  // validates a restored cache on mount. Shared input checks avoid duplicate work.
   useEffect(() => {
-    if (transactions.length > 0 && !hasScannedRef.current && !isScanning) {
-      const shouldScan = !lastScanned ||
-        new Date().getTime() - new Date(lastScanned).getTime() > 24 * 60 * 60 * 1000; // Re-scan after 24h
-
-      if (shouldScan) {
-        scanTransactions(transactions);
-      }
-      hasScannedRef.current = true;
-    }
-  }, [transactions, isScanning, lastScanned, scanTransactions]);
+    scanTransactions(transactions);
+  }, [transactions, today, scanTransactions]);
 
   const activePayments = recurringPayments.filter(p => p.isActive);
   const inactivePayments = recurringPayments.filter(p => !p.isActive);
-  const totalMonthly = getTotalMonthlyRecurring();
+  const { total: readiness } = useMemo(() => recurringSummaryMoney(recurringPayments, transactions, currency), [recurringPayments, transactions, currency]);
+  const totalMonthly = readiness.status === 'blocked' ? NaN : getTotalMonthlyRecurring();
 
   if (transactions.length === 0) {
     return null;
@@ -54,7 +50,7 @@ export function RecurringPaymentsSummary() {
           <Button
             variant="ghost"
             size="sm"
-            onClick={() => scanTransactions(transactions)}
+            onClick={() => scanTransactions(transactions, { force: true })}
             disabled={isScanning}
             className="h-8"
           >
@@ -64,7 +60,7 @@ export function RecurringPaymentsSummary() {
         </div>
 
         <div className="space-y-3">
-          {recurringPayments.length === 0 && !isScanning ? (
+          {scanError ? <p role="alert" className="text-sm text-amber-500">{scanError}</p> : recurringPayments.length === 0 && !isScanning ? (
             <p className="text-sm text-muted-foreground">
               No recurring payments detected. Add more transaction history for better detection.
             </p>
@@ -72,13 +68,14 @@ export function RecurringPaymentsSummary() {
             <>
               <div className="flex items-baseline gap-2">
                 <span className="text-2xl font-bold">
-                  {formatCurrency(totalMonthly, currency, false)}
+                  {formatCheckedMoney(totalMonthly, readiness, currency, false)}
                 </span>
                 <span className="text-sm text-muted-foreground">/month</span>
                 <span className="text-sm text-muted-foreground">
                   across {activePayments.length} subscription{activePayments.length !== 1 ? 's' : ''}
                 </span>
               </div>
+              <MonetaryNotice readiness={readiness} />
 
               {inactivePayments.length > 0 && (
                 <div className="flex items-center gap-2 text-amber-500 text-sm">

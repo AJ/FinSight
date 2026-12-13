@@ -1,10 +1,10 @@
 import { test, expect } from '@playwright/test';
-import { setupTestContext, mockCategorizationAPI } from '../e2e/helpers/e2eHelpers';
+import { setupTestContext } from '../e2e/helpers/e2eHelpers';
+import { bankRow, seedLedger } from '../e2e/helpers/uiFixtures';
 
 test.describe('Subscriptions page', () => {
   test.beforeEach(async ({ context }) => {
     await setupTestContext(context);
-    await mockCategorizationAPI(context);
   });
 
   test('no transactions shows upload prompt', async ({ page }) => {
@@ -16,7 +16,22 @@ test.describe('Subscriptions page', () => {
     await expect(page.getByText(/netflix|spotify/i)).not.toBeVisible({ timeout: 3000 });
   });
 
-  test('with transactions shows subscription-related content', async ({ context, page }) => {
+  test('inactive Netflix history keeps its INR price but contributes zero to the monthly total', async ({ context, page }) => {
+    await page.clock.setFixedTime(new Date('2026-10-12T06:30:00Z'));
+    await seedLedger(context, [2, 3, 4].map(month => bankRow({
+      id: `netflix-${month}`, date: `2026-0${month}-05T06:30:00Z`,
+      description: 'Netflix Subscription', merchant: 'Netflix', amount: 499, category: 'entertainment',
+    })));
+    await page.goto('/subscriptions');
+    const card = page.locator('[data-slot="card"]').filter({ has: page.getByRole('heading', { name: /netflix/i }) });
+    await expect(card).toContainText('₹499/month');
+    await expect(card).toContainText('3 payments');
+    await expect(card).toContainText('Missed');
+    await expect(page.getByText('Monthly Total', { exact: true }).locator('..')).toHaveText('Monthly Total₹0');
+    await expect(page.getByText(/upload your first statement/i)).toHaveCount(0);
+  });
+
+  test('older unclassified debits alone do not prove a subscription', async ({ context, page }) => {
     await context.addInitScript(() => {
       window.localStorage.setItem('transaction-storage', JSON.stringify({
         state: {
@@ -31,34 +46,19 @@ test.describe('Subscriptions page', () => {
     });
 
     await page.goto('/subscriptions');
-    // Page body must render
-    await expect(page.locator('body')).toBeVisible({ timeout: 10000 });
-    // Must NOT show empty state since we seeded data
-    await expect(page.getByText(/no transactions|upload.*first/i)).not.toBeVisible({ timeout: 5000 });
-    // Should show Netflix or subscription-related content
-    const hasNetflix = await page.getByText(/netflix/i).isVisible({ timeout: 8000 }).catch(() => false);
-    const hasRecurring = await page.getByText(/recurring|subscription|monthly/i).isVisible({ timeout: 3000 }).catch(() => false);
-    expect(hasNetflix || hasRecurring).toBe(true);
+    await expect(page.getByRole('heading', { name: 'No recurring payments detected' })).toBeVisible();
+    await expect(page.getByRole('heading', { name: /netflix/i })).toHaveCount(0);
   });
 
-  test('rescan button triggers loading state', async ({ context, page }) => {
-    await context.addInitScript(() => {
-      window.localStorage.setItem('transaction-storage', JSON.stringify({
-        state: {
-          transactions: [
-            { id: 't1', date: '2025-01-05', description: 'Spotify', amount: -119, type: 'debit', category: 'entertainment', merchant: 'Spotify', localCurrency: { code: 'INR', symbol: '₹', name: 'Indian Rupee' }, sourceType: 'bank' },
-          ],
-        },
-        version: 0,
-      }));
-    });
+  test('rescanning a single purchase keeps the recurring total at zero', async ({ context, page }) => {
+    await seedLedger(context, [bankRow({ description: 'Spotify', merchant: 'Spotify', amount: 119, category: 'entertainment' })]);
 
     await page.goto('/subscriptions');
 
     const rescanBtn = page.getByRole('button', { name: /rescan|scan|detect/i });
     await expect(rescanBtn).toBeVisible({ timeout: 5000 });
     await rescanBtn.click();
-    // Page must still be rendered without crash
-    await expect(page.locator('body')).toBeVisible({ timeout: 5000 });
+    await expect(page.getByRole('heading', { name: 'No recurring payments detected' })).toBeVisible();
+    await expect(page.getByText('Monthly Total', { exact: true }).locator('..')).toHaveText('Monthly Total₹0');
   });
 });

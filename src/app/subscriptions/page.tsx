@@ -1,6 +1,7 @@
 'use client';
 
-import { useEffect, useState, useRef } from 'react';
+import { useEffect, useMemo, useState } from 'react';
+import { useLocalCalendarDay } from '@/lib/useLocalCalendarDay';
 import { useTransactionStore } from '@/lib/store/transactionStore';
 import { useRecurringStore } from '@/lib/store/recurringStore';
 import { useSettingsStore } from '@/lib/store/settingsStore';
@@ -8,7 +9,9 @@ import { usePersistHydrated } from '@/lib/store/usePersistHydrated';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent } from '@/components/ui/card';
 import { RecurringPaymentCard } from '@/components/recurring/RecurringPaymentCard';
-import { formatCurrency } from '@/lib/currencyFormatter';
+import { recurringSummaryMoney } from '@/components/recurring/recurringSummaryMoney';
+import { formatCheckedMoney } from '@/lib/analytics/monetaryPresentation';
+import { MonetaryNotice } from '@/components/shared/MonetaryNotice';
 import { RefreshCw, AlertTriangle, CheckCircle, Filter, Upload } from 'lucide-react';
 import { useUpload } from '@/components/layout/UploadContext';
 import {
@@ -31,26 +34,28 @@ export default function SubscriptionsPage() {
   const transactions = useTransactionStore((state) => state.transactions);
   const recurringPayments = useRecurringStore((state) => state.recurringPayments);
   const isScanning = useRecurringStore((state) => state.isScanning);
+  const scanError = useRecurringStore((state) => state.scanError);
   const scanTransactions = useRecurringStore((state) => state.scanTransactions);
   const getTotalMonthlyRecurring = useRecurringStore((state) => state.getTotalMonthlyRecurring);
 
   const [filter, setFilter] = useState<FilterOption>('all');
-  const hasScannedRef = useRef(false);
+  const today = useLocalCalendarDay();
 
   // Auto-scan on mount if we have transactions
   useEffect(() => {
-    if (transactions.length > 0 && !hasScannedRef.current && !isScanning) {
-      scanTransactions(transactions);
-      hasScannedRef.current = true;
-    }
-  }, [transactions, isScanning, scanTransactions]);
+    scanTransactions(transactions);
+  }, [transactions, today, scanTransactions]);
 
-  const activePayments = recurringPayments.filter(p => p.isActive);
-  const inactivePayments = recurringPayments.filter(p => !p.isActive);
-  const totalMonthly = getTotalMonthlyRecurring();
+  const activePayments = scanError ? [] : recurringPayments.filter(p => p.isActive);
+  const inactivePayments = scanError ? [] : recurringPayments.filter(p => !p.isActive);
+  const { total, byPayment } = useMemo(() => recurringSummaryMoney(recurringPayments, transactions, currency),
+    [recurringPayments, transactions, currency]);
+  const monthlyLabel = scanError || total.status === 'blocked'
+    ? 'Not available'
+    : formatCheckedMoney(getTotalMonthlyRecurring(), total, currency, false);
 
   // Apply filter
-  let filteredPayments = recurringPayments;
+  let filteredPayments = scanError ? [] : recurringPayments;
   if (filter === 'active') {
     filteredPayments = activePayments;
   } else if (filter === 'inactive') {
@@ -86,14 +91,14 @@ export default function SubscriptionsPage() {
           <div>
             <h1 className="text-xl font-bold text-foreground">Recurring Payments</h1>
             <p className="text-sm text-muted-foreground">
-              {recurringPayments.length} subscription{recurringPayments.length !== 1 ? 's' : ''} •{' '}
-              {formatCurrency(totalMonthly, currency, false)}/month total
+              {scanError ? 'Recurring totals unavailable' : <>{recurringPayments.length} subscription{recurringPayments.length !== 1 ? 's' : ''} •{' '}
+              {total.status === 'blocked' ? 'Monthly total unavailable' : `${monthlyLabel}/month total`}</>}
             </p>
           </div>
 
           <Button
             variant="outline"
-            onClick={() => scanTransactions(transactions)}
+            onClick={() => scanTransactions(transactions, { force: true })}
             disabled={isScanning}
           >
             <RefreshCw className={`w-4 h-4 mr-2 ${isScanning ? 'animate-spin' : ''}`} />
@@ -104,6 +109,7 @@ export default function SubscriptionsPage() {
 
       {/* Main Content */}
       <div className="p-6">
+        {scanError && <p role="alert" className="mb-6 text-sm text-amber-500">{scanError}</p>}
         {/* Summary Cards */}
         <div className="grid md:grid-cols-3 gap-6 mb-8">
           <Card>
@@ -115,8 +121,9 @@ export default function SubscriptionsPage() {
                 <div>
                   <p className="text-sm text-muted-foreground">Monthly Total</p>
                   <p className="text-2xl font-bold">
-                    {formatCurrency(totalMonthly, currency, false)}
+                    {monthlyLabel}
                   </p>
+                  {!scanError && <MonetaryNotice readiness={total} />}
                 </div>
               </div>
             </CardContent>
@@ -130,7 +137,7 @@ export default function SubscriptionsPage() {
                 </div>
                 <div>
                   <p className="text-sm text-muted-foreground">Active</p>
-                  <p className="text-2xl font-bold">{activePayments.length}</p>
+                  <p className="text-2xl font-bold">{scanError ? 'Not available' : activePayments.length}</p>
                 </div>
               </div>
             </CardContent>
@@ -145,7 +152,7 @@ export default function SubscriptionsPage() {
                 <div>
                   <p className="text-sm text-muted-foreground">Possibly Cancelled</p>
                   <p className={`text-2xl font-bold ${inactivePayments.length > 0 ? 'text-amber-500' : ''}`}>
-                    {inactivePayments.length}
+                    {scanError ? 'Not available' : inactivePayments.length}
                   </p>
                 </div>
               </div>
@@ -162,9 +169,9 @@ export default function SubscriptionsPage() {
                 <SelectValue placeholder="Filter" />
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value="all">All ({recurringPayments.length})</SelectItem>
-                <SelectItem value="active">Active ({activePayments.length})</SelectItem>
-                <SelectItem value="inactive">Inactive ({inactivePayments.length})</SelectItem>
+                <SelectItem value="all">{scanError ? 'All' : `All (${recurringPayments.length})`}</SelectItem>
+                <SelectItem value="active">{scanError ? 'Active' : `Active (${activePayments.length})`}</SelectItem>
+                <SelectItem value="inactive">{scanError ? 'Inactive' : `Inactive (${inactivePayments.length})`}</SelectItem>
               </SelectContent>
             </Select>
           </div>
@@ -179,7 +186,7 @@ export default function SubscriptionsPage() {
         )}
 
         {/* Empty State */}
-        {!isScanning && filteredPayments.length === 0 && (
+        {!scanError && !isScanning && filteredPayments.length === 0 && (
           <div className="text-center py-12">
             <RefreshCw className="w-8 h-8 mx-auto mb-4 text-muted-foreground" />
             <h3 className="text-lg font-semibold mb-2">No recurring payments detected</h3>
@@ -204,9 +211,8 @@ export default function SubscriptionsPage() {
                   </div>
                 )}
                 <div className="space-y-4">
-                  {(filter === 'all' ? activePayments : activePayments)
-                    .map((payment) => (
-                      <RecurringPaymentCard key={payment.id} payment={payment} />
+                  {activePayments.map((payment) => (
+                      <RecurringPaymentCard key={payment.id} payment={payment} readiness={byPayment.get(payment)!} />
                     ))}
                 </div>
               </div>
@@ -222,9 +228,8 @@ export default function SubscriptionsPage() {
                   </div>
                 )}
                 <div className="space-y-4">
-                  {(filter === 'all' ? inactivePayments : inactivePayments)
-                    .map((payment) => (
-                      <RecurringPaymentCard key={payment.id} payment={payment} />
+                  {inactivePayments.map((payment) => (
+                      <RecurringPaymentCard key={payment.id} payment={payment} readiness={byPayment.get(payment)!} />
                     ))}
                 </div>
               </div>
