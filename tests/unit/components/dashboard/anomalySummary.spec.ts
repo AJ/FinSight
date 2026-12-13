@@ -45,6 +45,21 @@ describe('filterActiveAnomalies', () => {
     expect(filterActiveAnomalies(txns)).toHaveLength(0);
   });
 
+  it('excludes a row when its only anomaly type was acknowledged', () => {
+    const txns = [anomaly({ anomalyTypes: [AnomalyType.Duplicate],
+      dismissedAnomalyTypes: [AnomalyType.Duplicate] })];
+
+    expect(filterActiveAnomalies(txns)).toEqual([]);
+  });
+
+  it('keeps a row when another anomaly type remains active', () => {
+    const txns = [anomaly({ anomalyTypes: [AnomalyType.Duplicate, AnomalyType.HighAmount],
+      dismissedAnomalyTypes: [AnomalyType.Duplicate] })];
+
+    expect(filterActiveAnomalies(txns)).toHaveLength(1);
+    expect(countAnomaliesByType(txns)).toEqual({ [AnomalyType.HighAmount]: 1 });
+  });
+
   it('handles undefined fields', () => {
     const txns = [
       { isAnomaly: true },
