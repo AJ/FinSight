@@ -36,6 +36,7 @@ const bottomItems = [
 
 export function Sidebar() {
   const [collapsed, setCollapsed] = useState(false);
+  const [mobileOpen, setMobileOpen] = useState(false);
   const [llmConnected, setLlmConnected] = useState<boolean | null>(null); // null = checking
   const hasCompletedOnboarding = useOnboardingStore((state) => state.hasCompletedOnboarding);
   const pathname = usePathname();
@@ -58,27 +59,56 @@ export function Sidebar() {
     });
   }, [hasCompletedOnboarding]);
 
+  useEffect(() => {
+    if (!mobileOpen) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setMobileOpen(false);
+    };
+    const onHistoryChange = () => setMobileOpen(false);
+    const desktop = window.matchMedia('(min-width: 768px)');
+    const onViewportChange = () => {
+      if (desktop.matches) setMobileOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('popstate', onHistoryChange);
+    desktop.addEventListener('change', onViewportChange);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('popstate', onHistoryChange);
+      desktop.removeEventListener('change', onViewportChange);
+    };
+  }, [mobileOpen]);
+
   const isActive = (href: string) => {
     if (href === '/') return pathname === '/';
     return pathname.startsWith(href);
   };
 
+  const expandedContentClass = cn(!mobileOpen && 'max-md:hidden', collapsed && 'md:hidden');
+  const expandedContentVisible = mobileOpen || !collapsed;
+
   return (
+    <>
+    {mobileOpen && <button type="button" aria-label="Close navigation" onClick={() => setMobileOpen(false)}
+      className="fixed inset-0 z-40 bg-black/50 md:hidden" />}
+    <div className={cn('w-16 shrink-0', collapsed ? 'md:w-16' : 'md:w-56')}>
     <aside
+      aria-label="Main navigation"
       className={cn(
-        'flex flex-col h-screen bg-card border-r border-border transition-all duration-300',
-        collapsed ? 'w-16' : 'w-56'
+        'fixed inset-y-0 left-0 z-50 flex h-screen flex-col border-r border-border bg-card transition-[width] duration-300 motion-reduce:transition-none md:static md:z-auto',
+        mobileOpen ? 'w-56' : 'w-16',
+        collapsed ? 'md:w-16' : 'md:w-56'
       )}
     >
       {/* Header */}
       <div className="flex items-center justify-between h-14 px-3 border-b border-border">
-        {!collapsed && (
+        {expandedContentVisible && (
           <Image
             src="/primary-logo.svg"
             alt="FinSight"
             width={100}
             height={24}
-            className="pl-[10px]"
+            className={cn('pl-[10px]', expandedContentClass)}
             style={{ width: 'auto', height: '24px' }}
             priority
           />
@@ -86,8 +116,20 @@ export function Sidebar() {
         <Button
           variant="ghost"
           size="icon"
+          aria-label={mobileOpen ? 'Collapse navigation' : 'Expand navigation'}
+          aria-controls="primary-navigation"
+          aria-expanded={mobileOpen}
+          onClick={() => setMobileOpen(value => !value)}
+          className="ml-auto md:hidden"
+        >
+          {mobileOpen ? <ChevronLeft className="h-4 w-4" /> : <ChevronRight className="h-4 w-4" />}
+        </Button>
+        <Button
+          variant="ghost"
+          size="icon"
+          aria-label={collapsed ? 'Expand navigation' : 'Collapse navigation'}
           onClick={() => setCollapsed(!collapsed)}
-          className="ml-auto"
+          className="ml-auto hidden md:inline-flex"
         >
           {collapsed ? (
             <ChevronRight className="w-4 h-4" />
@@ -98,7 +140,7 @@ export function Sidebar() {
       </div>
 
       {/* Main Navigation */}
-      <nav className="flex-1 px-2 py-2 space-y-1 overflow-y-auto">
+      <nav id="primary-navigation" className="flex-1 px-2 py-2 space-y-1 overflow-y-auto">
         {navItems.map((item) => {
           const Icon = item.icon;
           const active = isActive(item.href);
@@ -108,30 +150,32 @@ export function Sidebar() {
           return (
             <button
               key={item.href}
-              onClick={() => router.push(item.href)}
+              onClick={() => { setMobileOpen(false); router.push(item.href); }}
+              aria-label={item.label}
               className={cn(
                 'w-full flex items-center gap-3 px-3 py-2 rounded-lg text-sm font-medium transition-colors',
                 active
                   ? 'bg-primary/20 text-primary'
                   : 'text-foreground hover:bg-muted',
-                collapsed && 'justify-center px-0'
+                !mobileOpen && 'max-md:justify-center max-md:px-0',
+                collapsed && 'md:justify-center md:px-0'
               )}
-              title={collapsed ? item.label : showOfflineIndicator ? 'AI is offline — check Settings' : undefined}
+              title={showOfflineIndicator ? 'AI is offline — check Settings' : collapsed || !mobileOpen ? item.label : undefined}
             >
               <div className="relative">
                 <Icon className="w-5 h-5 flex-shrink-0" />
                 {showOfflineIndicator && (
                   <span
                     className="absolute -top-0.5 -right-0.5 w-2.5 h-2.5 bg-red-500 rounded-full ring-2 ring-card"
-                    title={!collapsed ? 'AI is offline — check Settings' : undefined}
+                    title={expandedContentVisible ? 'AI is offline — check Settings' : undefined}
                   />
                 )}
               </div>
-              {!collapsed && (
-                <span className="truncate flex-1 text-left">{item.label}</span>
+              {expandedContentVisible && (
+                <span className={cn('truncate flex-1 text-left', expandedContentClass)}>{item.label}</span>
               )}
-              {!collapsed && showOfflineIndicator && (
-                <span className="text-[10px] text-red-500 font-medium">Offline</span>
+              {expandedContentVisible && showOfflineIndicator && (
+                <span className={cn('text-[10px] text-red-500 font-medium', expandedContentClass)}>Offline</span>
               )}
             </button>
           );
@@ -142,16 +186,18 @@ export function Sidebar() {
       <div className="px-2 py-2 space-y-1">
         {/* Upload Button */}
         <button
-          onClick={openUpload}
+          onClick={() => { setMobileOpen(false); openUpload(); }}
+          aria-label="Upload"
           className={cn(
             'w-full flex items-center gap-3 px-3 py-2 rounded-lg text-sm font-medium transition-colors',
             'text-primary border border-primary/30 hover:bg-primary/10',
-            collapsed && 'justify-center px-0'
+            !mobileOpen && 'max-md:justify-center max-md:px-0',
+            collapsed && 'md:justify-center md:px-0'
           )}
-          title={collapsed ? 'Upload' : undefined}
+          title={collapsed || !mobileOpen ? 'Upload' : undefined}
         >
           <Upload className="w-5 h-5 flex-shrink-0" />
-          {!collapsed && <span className="truncate">Upload</span>}
+          {expandedContentVisible && <span className={cn('truncate', expandedContentClass)}>Upload</span>}
         </button>
       </div>
 
@@ -163,22 +209,26 @@ export function Sidebar() {
           return (
             <button
               key={item.href}
-              onClick={() => router.push(item.href)}
+              onClick={() => { setMobileOpen(false); router.push(item.href); }}
+              aria-label={item.label}
               className={cn(
                 'w-full flex items-center gap-3 px-3 py-2 rounded-lg text-sm font-medium transition-colors',
                 active
                   ? 'bg-primary/20 text-primary'
                   : 'text-foreground hover:bg-muted',
-                collapsed && 'justify-center px-0'
+                !mobileOpen && 'max-md:justify-center max-md:px-0',
+                collapsed && 'md:justify-center md:px-0'
               )}
-              title={collapsed ? item.label : undefined}
+              title={collapsed || !mobileOpen ? item.label : undefined}
             >
               <Icon className="w-5 h-5 flex-shrink-0" />
-              {!collapsed && <span className="truncate">{item.label}</span>}
+              {expandedContentVisible && <span className={cn('truncate', expandedContentClass)}>{item.label}</span>}
             </button>
           );
         })}
       </div>
     </aside>
+    </div>
+    </>
   );
 }

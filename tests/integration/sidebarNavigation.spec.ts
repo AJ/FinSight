@@ -48,4 +48,22 @@ test.describe('Sidebar navigation', () => {
     await page.waitForURL(/\/chat/, { timeout: 10000 });
     await expect(page).toHaveURL(/\/chat/);
   });
+
+  test('narrow navigation overlays the page and closes after selection or Escape', async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto('/');
+    const sidebar = page.getByRole('complementary', { name: 'Main navigation' });
+    await expect(sidebar).toHaveCSS('width', '64px');
+    await page.getByRole('button', { name: 'Expand navigation' }).click();
+    await expect(sidebar).toHaveCSS('width', '224px');
+    await page.getByRole('button', { name: 'Transactions' }).click();
+    await expect(page).toHaveURL(/\/transactions/);
+    await expect(sidebar).toHaveCSS('width', '64px');
+    await page.getByRole('button', { name: 'Expand navigation' }).click();
+    await page.keyboard.press('Escape');
+    await expect(sidebar).toHaveCSS('width', '64px');
+    await page.getByRole('button', { name: 'Expand navigation' }).click();
+    await page.getByRole('button', { name: 'Close navigation' }).click({ position: { x: 380, y: 100 } });
+    await expect(sidebar).toHaveCSS('width', '64px');
+  });
 });
