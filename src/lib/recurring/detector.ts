@@ -1,5 +1,7 @@
 import { Transaction } from '@/types';
+import { hasRole } from '@/lib/analytics';
 import { v4 as uuidv4 } from 'uuid';
+import { addDays, addMonths, addYears } from 'date-fns';
 import {
   RecurringPayment,
   DetectionConfig,
@@ -10,46 +12,24 @@ import {
   ConfidenceResult,
 } from './types';
 
-// Common suffixes to remove when normalizing merchant names
-const MERCHANT_SUFFIXES = [
-  'pvt ltd', 'private limited', 'ltd', 'limited', 'inc', 'incorporated',
-  'corp', 'corporation', 'co', 'company', 'llc', 'llp', 'gmbh',
-  'subscription', 'payment', 'charge', 'billing', 'auto', 'recurring',
-];
-
-// Known subscription keywords to help identify recurring payments
-const SUBSCRIPTION_KEYWORDS = [
-  'netflix', 'spotify', 'amazon prime', 'youtube', 'google', 'apple',
-  'microsoft', 'adobe', 'dropbox', 'zoom', 'slack', 'notion', 'canva',
-  'gym', 'fitness', 'club', 'membership', 'subscription', 'monthly',
-  'annual', 'yearly', 'weekly', 'insurance', 'utility', 'electric',
-  'water', 'gas', 'internet', 'phone', 'mobile', 'broadband', 'dth',
-  'hosting', 'domain', 'cloud', 'saas', 'patreon', 'github', 'gitlab',
-];
-
-/**
- * Normalize a merchant name for grouping
- * - Lowercase
- * - Remove special characters
- * - Remove common suffixes
- * - Trim whitespace
- */
+// Keep trailing words. Dropping them can merge distinct services and
+// extend a user's Not Recurring decision to another merchant.
 export function normalizeMerchantName(name: string): string {
   if (!name) return '';
 
-  let normalized = name.toLowerCase().trim();
+  // Punctuation cleanup can expose a prefix on the second pass.
+  const cleaned = cleanMerchantLabel(name);
+  return cleaned === name ? cleaned : cleanMerchantLabel(cleaned);
+}
+
+function cleanMerchantLabel(name: string): string {
+  let normalized = name.normalize('NFC').toLowerCase().trim();
 
   // Remove common prefixes like "payment to", "purchase at", etc.
-  normalized = normalized.replace(/^(payment\s*(to|for)?|purchase\s*(at|from)?|bill\s*payment\s*(to)?|sub\s*)\s*/i, '');
+  normalized = normalized.replace(/^(?:payment(?:\s+(?:to|for))?|purchase(?:\s+(?:at|from))?|bill\s+payment(?:\s+to)?|sub)\b\s*/i, '');
 
-  // Remove special characters except spaces
-  normalized = normalized.replace(/[^a-z0-9\s]/g, ' ');
-
-  // Remove common suffixes
-  for (const suffix of MERCHANT_SUFFIXES) {
-    const suffixRegex = new RegExp(`\\s+${suffix}\\s*$`, 'i');
-    normalized = normalized.replace(suffixRegex, '');
-  }
+  // Preserve letters, marks, numbers and language joiners in every script.
+  normalized = normalized.replace(/[^\p{L}\p{M}\p{N}\s\u200c\u200d]/gu, ' ');
 
   // Collapse multiple spaces and trim
   normalized = normalized.replace(/\s+/g, ' ').trim();
@@ -66,27 +46,8 @@ export function merchantsMatch(name1: string, name2: string): boolean {
 
   if (!norm1 || !norm2) return false;
 
-  // Exact match
-  if (norm1 === norm2) return true;
-
-  // One contains the other (handles "NETFLIX.COM" vs "NETFLIX")
-  if (norm1.includes(norm2) || norm2.includes(norm1)) return true;
-
-  // Check if first significant word matches (handles slight variations)
-  const words1 = norm1.split(' ').filter(w => w.length > 2);
-  const words2 = norm2.split(' ').filter(w => w.length > 2);
-
-  if (words1.length > 0 && words2.length > 0) {
-    if (words1[0] === words2[0]) {
-      // First word matches - check if it's a significant word (not a common word)
-      const commonWords = ['the', 'and', 'for', 'inc', 'ltd'];
-      if (!commonWords.includes(words1[0])) {
-        return true;
-      }
-    }
-  }
-
-  return false;
+  // A shared brand or substring does not establish the same service.
+  return norm1 === norm2;
 }
 
 /**
@@ -96,7 +57,7 @@ export function groupTransactionsByMerchant(transactions: Transaction[]): Mercha
   const groups = new Map<string, MerchantGroup>();
 
   // Only consider expenses for recurring payments
-  const expenses = transactions.filter(t => t.isExpense);
+  const expenses = transactions.filter((t) => hasRole(t, 'spend'));
 
   for (const txn of expenses) {
     const merchantName = txn.merchant || txn.description;
@@ -104,17 +65,8 @@ export function groupTransactionsByMerchant(transactions: Transaction[]): Mercha
 
     if (!normalized) continue;
 
-    // Find existing group that matches
-    let matchedKey: string | null = null;
-    for (const key of groups.keys()) {
-      if (merchantsMatch(normalized, key)) {
-        matchedKey = key;
-        break;
-      }
-    }
-
-    if (matchedKey) {
-      const group = groups.get(matchedKey)!;
+    const group = groups.get(normalized);
+    if (group) {
       group.transactions.push(txn);
       if (!group.originalNames.includes(merchantName)) {
         group.originalNames.push(merchantName);
@@ -263,11 +215,6 @@ export function calculateConfidence(
   else if (intervalVariance < 0.3) score += 0.1;
   else score -= 0.1;
 
-  // Bonus for known subscription keywords
-  const merchantName = (transactions[0].merchant || transactions[0].description).toLowerCase();
-  const hasKeyword = SUBSCRIPTION_KEYWORDS.some(kw => merchantName.includes(kw));
-  if (hasKeyword) score += 0.1;
-
   // Clamp score between 0 and 1
   score = Math.max(0, Math.min(1, score));
 
@@ -316,24 +263,16 @@ export function predictNextDate(
   frequency: Frequency
 ): Date {
   const lastSeenDate = lastSeen instanceof Date ? lastSeen : new Date(lastSeen);
-  const nextDate = new Date(lastSeenDate);
-
   switch (frequency) {
     case 'weekly':
-      nextDate.setDate(nextDate.getDate() + 7);
-      break;
+      return addDays(lastSeenDate, 7);
     case 'monthly':
-      nextDate.setMonth(nextDate.getMonth() + 1);
-      break;
+      return addMonths(lastSeenDate, 1);
     case 'quarterly':
-      nextDate.setMonth(nextDate.getMonth() + 3);
-      break;
+      return addMonths(lastSeenDate, 3);
     case 'yearly':
-      nextDate.setFullYear(nextDate.getFullYear() + 1);
-      break;
+      return addYears(lastSeenDate, 1);
   }
-
-  return nextDate;
 }
 
 /**
@@ -368,7 +307,7 @@ export function detectRecurringPayments(
     const minRequired = config.minOccurrences;
 
     if (groupTxns.length < minRequired) {
-      // Special case: allow single transaction for yearly if it's a known subscription
+      // The yearly minimum can be lower, but one charge supplies no interval.
       if (groupTxns.length < config.minOccurrencesYearly) {
         continue;
       }
@@ -396,7 +335,11 @@ export function detectRecurringPayments(
 
     // Get amounts
     const amounts = groupTxns.map(t => Math.abs(t.amount));
-    const latestAmount = amounts[amounts.length - 1];
+    // Printed dates may have no time. ID is a stable tie-breaker, not evidence
+    // of an intraday ordering; reversing imports must not change the result.
+    const datedTransactions = [...groupTxns].sort((a, b) =>
+      new Date(a.date).getTime() - new Date(b.date).getTime() || a.id.localeCompare(b.id));
+    const latestAmount = Math.abs(datedTransactions[datedTransactions.length - 1].amount);
     const averageAmount = amounts.reduce((a, b) => a + b, 0) / amounts.length;
 
     // Get dates

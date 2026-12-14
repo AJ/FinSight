@@ -3,16 +3,10 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { useRecurringStore } from '@/lib/store/recurringStore';
 import { type RecurringPayment } from '@/lib/recurring/types';
 import { makeTransaction } from '@tests/unit/factories';
-import * as recurringModule from '@/lib/recurring';
 
 beforeEach(() => {
   vi.useFakeTimers({ now: new Date('2024-06-01') });
-  useRecurringStore.setState({
-    recurringPayments: [],
-    excludedMerchants: [],
-    lastScanned: null,
-    isScanning: false,
-  });
+  useRecurringStore.getState().clearAll();
 });
 
 afterEach(() => {
@@ -83,7 +77,7 @@ describe('recurringStore', () => {
 
     it('filters excluded merchants', () => {
       useRecurringStore.setState({
-        excludedMerchants: [{ normalizedName: 'netflix', excludedAt: new Date() }],
+        excludedMerchants: [{ normalizedName: 'netflix.com', excludedAt: new Date() }],
       });
       useRecurringStore.getState().scanTransactions([...makeNetflixTxns(), ...makeSpotifyTxns()]);
 
@@ -92,15 +86,40 @@ describe('recurringStore', () => {
       expect(payments[0].merchantName.toLowerCase()).toContain('spotify');
     });
 
-    it('catches errors and resets isScanning', () => {
-      vi.spyOn(recurringModule, 'detectRecurringPayments').mockImplementation(() => {
-        throw new Error('Scan exploded');
-      });
-
-      useRecurringStore.getState().scanTransactions([]);
-
+    it('withholds the previous total when reading a scan input fails and recovers on retry', () => {
+      const previous = makeRecurringPayment();
+      useRecurringStore.setState({ recurringPayments: [previous] });
+      // Preparing the scan key reads the merchant before detection starts.
+      const [unreadable] = makeNetflixTxns();
+      Object.defineProperty(unreadable, 'merchant', { get() { throw new Error('Unreadable input'); } });
+      useRecurringStore.getState().scanTransactions([unreadable]);
       expect(useRecurringStore.getState().isScanning).toBe(false);
-      expect(useRecurringStore.getState().recurringPayments).toHaveLength(0);
+      expect(useRecurringStore.getState().recurringPayments).toEqual([previous]);
+      expect(useRecurringStore.getState().lastScanned).toBeNull();
+      expect(useRecurringStore.getState().scanError).toContain('Rescan');
+      expect(useRecurringStore.getState().getTotalMonthlyRecurring()).toBeNaN();
+      useRecurringStore.getState().scanTransactions(makeNetflixTxns());
+      expect(useRecurringStore.getState().scanError).toBeNull();
+      expect(useRecurringStore.getState().getTotalMonthlyRecurring()).toBe(499);
+    });
+
+    it.each([
+      ['Acme Ltd Subscription', 'Acme'],
+      ['Acme', 'Acme Ltd Subscription'],
+    ])('excludes only %s when %s also qualifies', (first, later) => {
+      const series = (merchant: string) => makeNetflixTxns().map(row => row.cloneWith({ merchant, description: merchant }));
+      const store = useRecurringStore.getState();
+      store.scanTransactions(series(first));
+      const [payment] = useRecurringStore.getState().recurringPayments;
+      expect(payment.merchantName).toBe(first);
+      store.markAsNotRecurring(payment.id, payment.merchantName);
+      const changed = [...series(first), ...series(later).map(row => row.cloneWith({ id: 'other-' + row.id }))];
+      store.scanTransactions(changed, { force: true });
+      expect(useRecurringStore.getState().scanError).toBeNull();
+      expect(useRecurringStore.getState().recurringPayments.map(p => p.merchantName)).toEqual([later]);
+      store.clearExcludedMerchants();
+      store.scanTransactions(changed);
+      expect(useRecurringStore.getState().recurringPayments.map(p => p.merchantName).sort()).toEqual([first, later].sort());
     });
 
     it('sets lastScanned timestamp', () => {
@@ -167,6 +186,18 @@ describe('recurringStore', () => {
   });
 
   describe('clearExcludedMerchants', () => {
+    it('detects an excluded merchant again if exclusions are cleared before another scan', () => {
+      const rows = makeNetflixTxns();
+      const store = useRecurringStore.getState();
+      store.scanTransactions(rows);
+      const [payment] = useRecurringStore.getState().recurringPayments;
+      store.markAsNotRecurring(payment.id, payment.merchantName);
+      expect(useRecurringStore.getState().recurringPayments).toHaveLength(0);
+      store.clearExcludedMerchants();
+      store.scanTransactions(rows);
+      expect(store.getTotalMonthlyRecurring()).toBe(499);
+    });
+
     it('clears the excluded merchants list', () => {
       useRecurringStore.setState({
         excludedMerchants: [
@@ -178,30 +209,6 @@ describe('recurringStore', () => {
       useRecurringStore.getState().clearExcludedMerchants();
 
       expect(useRecurringStore.getState().excludedMerchants).toHaveLength(0);
-    });
-  });
-
-  describe('getActivePayments', () => {
-    it('returns only active payments', () => {
-      const active = makeRecurringPayment({ isActive: true });
-      const inactive = makeRecurringPayment({ id: 'rp-2', isActive: false });
-      useRecurringStore.setState({ recurringPayments: [active, inactive] });
-
-      const result = useRecurringStore.getState().getActivePayments();
-      expect(result).toHaveLength(1);
-      expect(result[0].id).toBe('rp-1');
-    });
-  });
-
-  describe('getInactivePayments', () => {
-    it('returns only inactive payments', () => {
-      const active = makeRecurringPayment({ isActive: true });
-      const inactive = makeRecurringPayment({ id: 'rp-2', isActive: false });
-      useRecurringStore.setState({ recurringPayments: [active, inactive] });
-
-      const result = useRecurringStore.getState().getInactivePayments();
-      expect(result).toHaveLength(1);
-      expect(result[0].id).toBe('rp-2');
     });
   });
 

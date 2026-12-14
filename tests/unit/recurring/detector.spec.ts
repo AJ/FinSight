@@ -22,12 +22,18 @@ describe('normalizeMerchantName', () => {
     expect(normalizeMerchantName('NETFLIX')).toBe('netflix');
   });
 
-  it('removes subscription suffix', () => {
-    expect(normalizeMerchantName('NETFLIX SUBSCRIPTION')).toBe('netflix');
+  it.each([
+    'pvt ltd', 'private limited', 'ltd', 'limited', 'inc', 'incorporated',
+    'corp', 'corporation', 'co', 'company', 'llc', 'llp', 'gmbh',
+    'subscription', 'payment', 'charge', 'billing', 'recurring',
+  ])('preserves a merchant name ending in %s', suffix => {
+    const name = 'Acme ' + suffix.toUpperCase();
+    expect(normalizeMerchantName(name)).toBe('acme ' + suffix);
+    expect(merchantsMatch(name, 'Acme')).toBe(false);
   });
 
-  it('removes pvt ltd suffix', () => {
-    expect(normalizeMerchantName('AMAZON INDIA PVT LTD')).toBe('amazon india');
+  it('preserves stacked suffixes after cleaning a payment prefix', () => {
+    expect(normalizeMerchantName('Payment to Acme Ltd. Subscription')).toBe('acme ltd subscription');
   });
 
   it('removes special chars', () => {
@@ -48,27 +54,26 @@ describe('merchantsMatch', () => {
     expect(merchantsMatch('netflix', 'netflix')).toBe(true);
   });
 
-  it('substring match', () => {
-    expect(merchantsMatch('netflix subscription', 'netflix')).toBe(true);
+  it('matches a subscription label only when both names include it', () => {
+    expect(merchantsMatch('netflix subscription', 'netflix')).toBe(false);
+    expect(merchantsMatch('netflix subscription', 'NETFLIX  SUBSCRIPTION')).toBe(true);
   });
 
-  it('first word match', () => {
-    expect(merchantsMatch('amazon in', 'amazon')).toBe(true);
+  it('does not infer equivalence from a substring', () => {
+    expect(merchantsMatch('amazon in', 'amazon')).toBe(false);
   });
 
   it('no match', () => {
     expect(merchantsMatch('netflix', 'spotify')).toBe(false);
   });
 
-  it('returns false when first significant word is a common word', () => {
-    // "the" is in the commonWords list — even though first significant word matches, should return false
+  it('keeps names with a shared article separate', () => {
     expect(merchantsMatch('The Something', 'The Other')).toBe(false);
   });
 
-  it('matches on first significant non-common word when neither contains the other', () => {
-    // 'netflix' and 'netflix' as first significant word — but neither string contains the other
-    // because they differ after the first word
-    expect(merchantsMatch('Netflix Premium Plan', 'Netflix Basic Plan')).toBe(true);
+  it('keeps different services with a shared first word separate', () => {
+    expect(merchantsMatch('Netflix Premium Plan', 'Netflix Basic Plan')).toBe(false);
+    expect(merchantsMatch('Google Cloud', 'Google Workspace')).toBe(false);
   });
 });
 
@@ -92,7 +97,7 @@ describe('calculateIntervals', () => {
 describe('detectFrequency', () => {
   it('detects monthly (~30 days ±7)', () => {
     const intervals = [31, 30, 31, 30, 31];
-    const config = { intervalTolerance: 7 } as DetectionConfig;
+    const config = { ...DEFAULT_DETECTION_CONFIG, intervalTolerance: 7 };
     const result = detectFrequency(intervals, config);
     expect(result.frequency).toBe('monthly');
     expect(result.intervalVariance).toBeLessThan(0.05);
@@ -100,34 +105,34 @@ describe('detectFrequency', () => {
 
   it('detects weekly (~7 days)', () => {
     const intervals = [7, 7, 7, 7];
-    const config = { intervalTolerance: 2 } as DetectionConfig;
+    const config = { ...DEFAULT_DETECTION_CONFIG, intervalTolerance: 2 };
     const result = detectFrequency(intervals, config);
     expect(result.frequency).toBe('weekly');
   });
 
   it('detects quarterly (~91 days)', () => {
     const intervals = [91, 90, 91];
-    const config = { intervalTolerance: 14 } as DetectionConfig;
+    const config = { ...DEFAULT_DETECTION_CONFIG, intervalTolerance: 14 };
     const result = detectFrequency(intervals, config);
     expect(result.frequency).toBe('quarterly');
   });
 
   it('detects yearly (~365 days)', () => {
     const intervals = [365, 365];
-    const config = { intervalTolerance: 30 } as DetectionConfig;
+    const config = { ...DEFAULT_DETECTION_CONFIG, intervalTolerance: 30 };
     const result = detectFrequency(intervals, config);
     expect(result.frequency).toBe('yearly');
   });
 
   it('returns null for irregular intervals', () => {
     const intervals = [3, 45, 12, 89];
-    const config = { intervalTolerance: 7 } as DetectionConfig;
+    const config = { ...DEFAULT_DETECTION_CONFIG, intervalTolerance: 7 };
     const result = detectFrequency(intervals, config);
     expect(result.frequency).toBeNull();
   });
 
   it('returns null for empty intervals', () => {
-    const config = { intervalTolerance: 7 } as DetectionConfig;
+    const config = { ...DEFAULT_DETECTION_CONFIG, intervalTolerance: 7 };
     const result = detectFrequency([], config);
     expect(result.frequency).toBeNull();
   });
@@ -139,13 +144,14 @@ describe('calculateConfidence', () => {
       makeTransaction({ id: `t${i}`, amount: 649, date: new Date(2024, i, 1) })
     );
     const result = calculateConfidence(txns, 'monthly', [31, 31, 30, 31, 30], {
+      ...DEFAULT_DETECTION_CONFIG,
       minOccurrences: 2,
       amountVariance: 0.10,
-    } as DetectionConfig);
+    });
     expect(result.score).toBeGreaterThanOrEqual(0.9);
   });
 
-  it('low confidence for variable amounts with excludeVariableAmounts', () => {
+  it('retains confidence for regular intervals when variable amounts are allowed', () => {
     const txns = [
       makeTransaction({ id: '1', amount: 100, date: new Date(2024, 0, 1) }),
       makeTransaction({ id: '2', amount: 200, date: new Date(2024, 1, 1) }),
@@ -155,11 +161,12 @@ describe('calculateConfidence', () => {
       makeTransaction({ id: '6', amount: 600, date: new Date(2024, 5, 1) }),
     ];
     const result = calculateConfidence(txns, 'monthly', [31, 28, 31, 30, 31], {
+      ...DEFAULT_DETECTION_CONFIG,
       minOccurrences: 2,
       amountVariance: 0.10,
-      excludeVariableAmounts: true,
-    } as DetectionConfig);
-    expect(result.score).toBe(0);
+      excludeVariableAmounts: false,
+    });
+    expect(result.score).toBeGreaterThanOrEqual(DEFAULT_DETECTION_CONFIG.confidenceThreshold);
   });
 
   it('zero confidence when excludeVariableAmounts is true and amounts vary', () => {
@@ -172,10 +179,11 @@ describe('calculateConfidence', () => {
       makeTransaction({ id: '6', amount: 600, date: new Date(2024, 5, 1) }),
     ];
     const result = calculateConfidence(txns, 'monthly', [31, 28, 31, 30, 31], {
+      ...DEFAULT_DETECTION_CONFIG,
       minOccurrences: 2,
       amountVariance: 0.10,
       excludeVariableAmounts: true,
-    } as DetectionConfig);
+    });
     expect(result.score).toBe(0);
   });
 });
@@ -183,20 +191,28 @@ describe('calculateConfidence', () => {
 describe('isActivePayment', () => {
   it('active if within grace period', () => {
     const lastSeen = new Date(Date.now() - 25 * 24 * 60 * 60 * 1000); // 25 days ago
-    expect(isActivePayment(lastSeen, 'monthly', { inactiveAfterMissed: 1 } as DetectionConfig)).toBe(true);
+    expect(isActivePayment(lastSeen, 'monthly', { ...DEFAULT_DETECTION_CONFIG, inactiveAfterMissed: 1 })).toBe(true);
   });
 
   it('inactive if past grace period', () => {
     const lastSeen = new Date(Date.now() - 90 * 24 * 60 * 60 * 1000); // 90 days ago
-    expect(isActivePayment(lastSeen, 'monthly', { inactiveAfterMissed: 1 } as DetectionConfig)).toBe(false);
+    expect(isActivePayment(lastSeen, 'monthly', { ...DEFAULT_DETECTION_CONFIG, inactiveAfterMissed: 1 })).toBe(false);
   });
 });
 
 describe('groupTransactionsByMerchant', () => {
+  it('keeps the domain, bare brand and subscription separate', () => {
+    const rows = ['NETFLIX.COM', 'Netflix', 'Netflix Subscription'].map((merchant, i) =>
+      makeTransaction({ id: String(i), merchant, description: merchant, transactionSubType: 'purchase' }));
+    expect(groupTransactionsByMerchant(rows).map(group => group.transactions.map(row => row.id)).sort())
+      .toEqual([['0'], ['1'], ['2']]);
+    expect(merchantsMatch('Netflix', 'NETFLIX.COM')).toBe(false);
+  });
+
   it('groups transactions by normalized merchant name', () => {
     const txns = [
-      makeTransaction({ id: '1', description: 'NETFLIX.COM' }),
-      makeTransaction({ id: '2', description: 'NETFLIX SUBSCRIPTION' }),
+      makeTransaction({ id: '1', description: 'NETFLIX' }),
+      makeTransaction({ id: '2', description: '  Netflix  ' }),
       makeTransaction({ id: '3', description: 'SPOTIFY' }),
     ];
     const groups = groupTransactionsByMerchant(txns);
@@ -378,7 +394,7 @@ describe('detectRecurringPayments', () => {
 
   it('only considers expense transactions for recurring detection', () => {
     // Same merchant, same amounts, but mix of expense (debit) and income (credit).
-    // groupTransactionsByMerchant filters to isExpense, so credit transactions
+    // groupTransactionsByMerchant filters to hasRole(t, 'spend'), so credit transactions
     // should not inflate the group or create a recurring payment from income.
     const txns = [
       ...Array.from({ length: 3 }, (_, i) =>
@@ -477,18 +493,16 @@ describe('predictNextDate', () => {
     expect(result).toEqual(new Date(2025, 5, 15)); // Jun 15 next year
   });
 
-  it('handles month-end overflow for Jan 31 + 1 month (leap year)', () => {
+  it('clamps Jan 31 to the last valid day of February in a leap year', () => {
     const lastSeen = new Date(2024, 0, 31); // Jan 31, 2024 (leap year)
     const result = predictNextDate(lastSeen, 'monthly');
-    // JS Date: Jan 31 + setMonth(1) = Mar 2 (Feb has 29 days in 2024)
-    expect(result).toEqual(new Date(2024, 2, 2));
+    expect(result).toEqual(new Date(2024, 1, 29));
   });
 
-  it('handles month-end overflow for Mar 31 + 1 month', () => {
+  it('clamps Mar 31 to April 30', () => {
     const lastSeen = new Date(2024, 2, 31); // Mar 31
     const result = predictNextDate(lastSeen, 'monthly');
-    // JS Date: Mar 31 + setMonth(3) = May 1 (Apr has 30 days)
-    expect(result).toEqual(new Date(2024, 4, 1));
+    expect(result).toEqual(new Date(2024, 3, 30));
   });
 
   it('handles year boundary Dec 31 + 1 month', () => {
@@ -500,8 +514,7 @@ describe('predictNextDate', () => {
   it('handles leap year Feb 29 + 1 year (non-leap result)', () => {
     const lastSeen = new Date(2024, 1, 29); // Feb 29, 2024 (leap year)
     const result = predictNextDate(lastSeen, 'yearly');
-    // JS Date: setFullYear(2025) on Feb 29 = Mar 1, 2025 (2025 not a leap year)
-    expect(result).toEqual(new Date(2025, 2, 1));
+    expect(result).toEqual(new Date(2025, 1, 28));
   });
 
   it('handles leap year Feb 29 + 1 month', () => {
@@ -520,8 +533,7 @@ describe('predictNextDate', () => {
   it('quarterly from Nov 30 rolls correctly', () => {
     const lastSeen = new Date(2024, 10, 30); // Nov 30, 2024
     const result = predictNextDate(lastSeen, 'quarterly');
-    // Nov 30 + 3 months = Feb 30 → Mar 2 (Feb has 28 days in 2025)
-    expect(result).toEqual(new Date(2025, 2, 2));
+    expect(result).toEqual(new Date(2025, 1, 28));
   });
 });
 
@@ -540,8 +552,7 @@ describe('chooseDisplayName via detectRecurringPayments', () => {
     expect(result[0].merchantName).toBe('ABC');
   });
 
-  it('picks shortest meaningful name (>3 chars) when multiple names exist', () => {
-    // Transactions with varying descriptions that normalize to the same merchant
+  it('does not guess that an abbreviation and a full merchant are the same commitment', () => {
     const txns = [
       ...Array.from({ length: 3 }, (_, i) =>
         makeTransaction({
@@ -561,10 +572,9 @@ describe('chooseDisplayName via detectRecurringPayments', () => {
       ),
     ];
     const result = detectRecurringPayments(txns);
-    expect(result.length).toBeGreaterThan(0);
-    // Should pick the shortest meaningful name (>3 chars)
-    // Both "NFLX" (4 chars) and "NETFLIX.COM" should be available
-    expect(result[0].merchantName).toBeTruthy();
+    expect(result).toHaveLength(2);
+    expect(result.map(payment => [payment.merchantName, payment.occurrenceCount]).sort())
+      .toEqual([['NETFLIX.COM', 3], ['NFLX', 3]]);
   });
 });
 

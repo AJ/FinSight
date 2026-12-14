@@ -1,18 +1,129 @@
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { useTransactionStore } from '@/lib/store/transactionStore';
-import { Category, CategorizedBy, SourceType, type Transaction } from '@/types';
+import { CategorizedBy, SourceType, type Transaction } from '@/types';
 import { makeTransaction as _makeTransaction, makeCategory } from '@tests/unit/factories';
+import { rolesOf } from '@/lib/analytics/routing';
+import { useSettingsStore } from '@/lib/store/settingsStore';
+import type { BankStatementSummary } from '@/models/BankStatementSummary';
 
 function makeTransaction(id: string = 'txn-1', amount: number = 1299, description: string = 'Test Transaction') {
   return _makeTransaction({ id, amount, description });
 }
 
 describe('useTransactionStore', () => {
+  it('07F retains effective closing-date ordering through persistence regardless of import order', async () => {
+    const base: BankStatementSummary = { id: 'november', bankName: null, accountNumber: null,
+      statementDate: '2025-12-05', statementPeriodStart: '2025-11-01', statementPeriodEnd: '2025-11-30',
+      openingBalance: null, closingBalance: 1000 };
+    useTransactionStore.setState({ bankSummaries: [] });
+    useTransactionStore.getState().addBankSummary(base);
+    useTransactionStore.getState().addBankSummary({ ...base, id: 'october', statementDate: '2025-12-10',
+      statementPeriodStart: '2025-10-01', statementPeriodEnd: '2025-10-31', closingBalance: 800 });
+    await useTransactionStore.persist.rehydrate();
+    expect(useTransactionStore.getState().getMostRecentBalance()).toEqual({ closing: 1000, date: new Date(2025, 10, 30) });
+    expect(useTransactionStore.getState().bankSummaries.map(s => s.statementDate)).toEqual(['2025-12-05', '2025-12-10']);
+    useTransactionStore.setState(state => ({ bankSummaries: [...state.bankSummaries].reverse() }));
+    expect(useTransactionStore.getState().getMostRecentBalance()?.closing).toBe(1000);
+  });
+  it('loads persisted USD settings before transaction restoration on a fresh module load', async () => {
+    const settings = localStorage.getItem('settings-storage');
+    const usd = { code: 'USD', symbol: '$', name: 'US Dollar' };
+    const explicit = makeTransaction('cold-explicit').toJSON();
+    try {
+      localStorage.setItem('settings-storage', JSON.stringify({ version: 0, state: { currency: usd } }));
+      localStorage.setItem('transaction-storage', JSON.stringify({ version: 4, state: {
+        transactions: [{ ...explicit, id: 'cold-missing', localCurrency: undefined }, explicit], bankSummaries: [],
+      } }));
+      vi.resetModules();
+      const { useTransactionStore: freshStore } = await import('@/lib/store/transactionStore');
+      const [missing, recorded] = freshStore.getState().transactions;
+      expect(missing.localCurrency).toEqual(usd);
+      expect(missing.toJSON()).toEqual({ ...explicit, id: 'cold-missing', localCurrency: usd });
+      expect(recorded.toJSON()).toEqual(explicit);
+    } finally {
+      if (settings) localStorage.setItem('settings-storage', settings);
+      else useSettingsStore.getState().setCurrency(useSettingsStore.getState().currency);
+      vi.resetModules();
+    }
+  });
+  it('restores currency-less transactions using hydrated USD settings without replacing explicit INR', async () => {
+    const originalSetting = useSettingsStore.getState().currency;
+    const usd = { code: 'USD', symbol: '$', name: 'US Dollar' };
+    try {
+      const settings = JSON.parse(localStorage.getItem('settings-storage') ?? '{"state":{},"version":0}');
+      localStorage.setItem('settings-storage', JSON.stringify({ ...settings, state: { ...settings.state, currency: usd } }));
+      await useSettingsStore.persist.rehydrate();
+      expect(useSettingsStore.getState().currency).toEqual(usd);
+      const explicit = makeTransaction('explicit').toJSON();
+      localStorage.setItem('transaction-storage', JSON.stringify({ version: 4, state: {
+        transactions: [{ ...explicit, id: 'missing', localCurrency: undefined }, explicit], bankSummaries: [],
+      } }));
+      await useTransactionStore.persist.rehydrate();
+      const [missing, recorded] = useTransactionStore.getState().transactions;
+      expect(missing.localCurrency).toEqual(usd);
+      expect(missing.toJSON()).toEqual({ ...explicit, id: 'missing', localCurrency: usd });
+      expect(recorded.toJSON()).toEqual(explicit);
+    } finally {
+      useSettingsStore.setState({ currency: originalSetting });
+    }
+  });
   beforeEach(() => {
     useTransactionStore.getState().clearAll();
   });
 
+  it('restores current-version debt_payment data without rerunning category migration', async () => {
+    const transaction = _makeTransaction({
+      id: 'old-stored-debt', description: 'Credit Card Payment', amount: 800,
+      category: makeCategory('groceries'), transactionSubType: 'purchase', sourceType: SourceType.Bank,
+      reviewReasons: ['invalid_subtype_category'], categorizedBy: CategorizedBy.Manual,
+    }).toJSON();
+    localStorage.setItem('transaction-storage', JSON.stringify({
+      state: { transactions: [{ ...transaction, transactionSubType: 'debt_payment' }], bankSummaries: [] }, version: 4,
+    }));
+    await useTransactionStore.persist.rehydrate();
+    const restored = useTransactionStore.getState().transactions[0];
+    expect(restored.toJSON()).toEqual({ ...transaction, transactionSubType: 'debt',
+      legacyClassification: { subtype: 'debt_payment', category: 'groceries', unresolved: true },
+      reviewReasons: ['invalid_subtype_category', 'classification_unresolved'],
+      classificationIssue: { kind: 'unresolved', message: 'The older saved classification could not be recovered safely. Review its subtype and category.' },
+    });
+    // Persist again through a normal store update; restored debt must remain stable.
+    useTransactionStore.getState().setSelectedIds([]);
+    await useTransactionStore.persist.rehydrate();
+    expect(useTransactionStore.getState().transactions[0].toJSON()).toEqual(restored.toJSON());
+  });
+
   describe('addTransactions', () => {
+    it.each([undefined, null, '', 'Bank', 'unknown', 0])('rejects source %s atomically, including with dedup bypassed', (source) => {
+      const existing = makeTransaction('existing', 10, 'Already stored');
+      useTransactionStore.getState().addTransactions([existing]);
+      const malformed = makeTransaction('malformed', 30, 'Invalid incoming source').cloneWith({
+        sourceType: source as SourceType,
+      });
+      const valid = makeTransaction('valid', 20, 'Valid incoming source');
+      const before = useTransactionStore.getState();
+      const persistedBefore = localStorage.getItem('transaction-storage');
+
+      for (const skipDedup of [false, true]) {
+        expect(() => before.addTransactions([valid, malformed], { skipDedup })).toThrow('Transaction source must be "bank" or "credit_card"');
+        expect(useTransactionStore.getState()).toBe(before);
+        expect(localStorage.getItem('transaction-storage')).toBe(persistedBefore);
+      }
+    });
+
+    it('preserves valid bank/card sources through edits and store reload', async () => {
+      const transactions = [
+        _makeTransaction({ id: 'bank-source', description: 'Bank receipt', sourceType: SourceType.Bank }),
+        _makeTransaction({ id: 'card-source', description: 'Card purchase', sourceType: SourceType.CreditCard }),
+      ];
+      useTransactionStore.getState().addTransactions(transactions);
+      useTransactionStore.getState().updateTransaction('card-source', { description: 'Reviewed card purchase' });
+      const expected = useTransactionStore.getState().transactions.map(t => t.toJSON());
+      await useTransactionStore.persist.rehydrate();
+      expect(useTransactionStore.getState().transactions.map(t => t.toJSON())).toEqual(expected);
+      expect(expected.map(t => t.sourceType)).toEqual([SourceType.Bank, SourceType.CreditCard]);
+    });
+
     it('adds transactions', () => {
       const txns = [
         makeTransaction('txn-a', 100, 'Add test 1'),
@@ -52,6 +163,37 @@ describe('useTransactionStore', () => {
   });
 
   describe('updateTransaction', () => {
+    it.each([undefined, null, '', 'unknown'])('rejects an explicit invalid source replacement %s without applying other edits', (source) => {
+      useTransactionStore.getState().addTransactions([makeTransaction('source-edit')]);
+      const before = useTransactionStore.getState();
+      const persistedBefore = localStorage.getItem('transaction-storage');
+      expect(() => before.updateTransaction('source-edit', {
+        sourceType: source as SourceType, description: 'Must not be applied',
+      })).toThrow('Transaction source must be "bank" or "credit_card"');
+      expect(useTransactionStore.getState()).toBe(before);
+      expect(localStorage.getItem('transaction-storage')).toBe(persistedBefore);
+    });
+
+    it('accepts an explicit valid source replacement', () => {
+      useTransactionStore.getState().addTransactions([makeTransaction('valid-source-edit')]);
+      const original = useTransactionStore.getState().transactions[0].toJSON();
+      useTransactionStore.getState().updateTransaction('valid-source-edit', { sourceType: SourceType.CreditCard });
+      expect(useTransactionStore.getState().transactions[0].toJSON()).toEqual({ ...original, sourceType: SourceType.CreditCard });
+    });
+
+    it('loads legacy source-less rows without rewriting or assigning bank roles, and permits unrelated edits', async () => {
+      const legacy = makeTransaction('legacy-source').cloneWith({ sourceType: undefined }).toJSON();
+      const persisted = JSON.stringify({ state: { transactions: [legacy], bankSummaries: [] }, version: 4 });
+      localStorage.setItem('transaction-storage', persisted);
+      await useTransactionStore.persist.rehydrate();
+      const restored = useTransactionStore.getState().transactions[0];
+      expect(restored.sourceType).toBeUndefined();
+      expect(rolesOf(restored)).toEqual([]);
+      expect(localStorage.getItem('transaction-storage')).toBe(persisted);
+      useTransactionStore.getState().updateTransaction('legacy-source', { description: 'Legacy correction' });
+      expect(useTransactionStore.getState().transactions[0].sourceType).toBeUndefined();
+    });
+
     it('updates description on matching transaction', () => {
       useTransactionStore.getState().addTransactions([makeTransaction('upd-1')]);
       useTransactionStore.getState().updateTransaction('upd-1', { description: 'Updated' });
@@ -179,141 +321,6 @@ describe('useTransactionStore', () => {
     });
   });
 
-  describe('getTransactionsByDateRange', () => {
-    it('filters within range', () => {
-      const txn = _makeTransaction({ id: 'date-1', date: new Date('2024-06-15'), description: 'Date filter', amount: 500, category: makeCategory('dining') });
-      useTransactionStore.getState().addTransactions([txn]);
-      const filtered = useTransactionStore.getState().getTransactionsByDateRange(
-        new Date('2024-06-01'),
-        new Date('2024-06-30'),
-      );
-      expect(filtered.some(t => t.id === 'date-1')).toBe(true);
-    });
-
-    it('excludes transactions outside range', () => {
-      useTransactionStore.getState().addTransactions([
-        _makeTransaction({ id: 'date-in', date: new Date('2024-06-15') }),
-        _makeTransaction({ id: 'date-out', date: new Date('2024-07-15') }),
-      ]);
-      const filtered = useTransactionStore.getState().getTransactionsByDateRange(
-        new Date('2024-06-01'),
-        new Date('2024-06-30'),
-      );
-      expect(filtered).toHaveLength(1);
-      expect(filtered[0].id).toBe('date-in');
-    });
-
-    it('includes boundary dates', () => {
-      useTransactionStore.getState().addTransactions([
-        _makeTransaction({ id: 'date-start', date: new Date('2024-06-01') }),
-        _makeTransaction({ id: 'date-end', date: new Date('2024-06-30') }),
-      ]);
-      const filtered = useTransactionStore.getState().getTransactionsByDateRange(
-        new Date('2024-06-01'),
-        new Date('2024-06-30'),
-      );
-      expect(filtered).toHaveLength(2);
-    });
-
-    it('returns empty for no matches', () => {
-      useTransactionStore.getState().addTransactions([
-        _makeTransaction({ id: 'date-other', date: new Date('2024-03-15') }),
-      ]);
-      const filtered = useTransactionStore.getState().getTransactionsByDateRange(
-        new Date('2024-06-01'),
-        new Date('2024-06-30'),
-      );
-      expect(filtered).toHaveLength(0);
-    });
-  });
-
-  describe('getTransactionsByCategory', () => {
-    it('returns transactions matching category id', () => {
-      useTransactionStore.getState().addTransactions([
-        _makeTransaction({ id: 'cat-1', category: makeCategory('dining') }),
-        _makeTransaction({ id: 'cat-2', category: makeCategory('groceries') }),
-      ]);
-      const result = useTransactionStore.getState().getTransactionsByCategory('dining');
-      expect(result).toHaveLength(1);
-      expect(result[0].id).toBe('cat-1');
-    });
-
-    it('returns empty for no match', () => {
-      useTransactionStore.getState().addTransactions([_makeTransaction({ id: 'cat-3', category: makeCategory('dining') })]);
-      expect(useTransactionStore.getState().getTransactionsByCategory('travel')).toHaveLength(0);
-    });
-  });
-
-  describe('getTotalIncome', () => {
-    it('sums income without date range', () => {
-      const txn = _makeTransaction({ id: 'inc-1', date: new Date('2024-01-15'), description: 'Income test', amount: 50000, type: 'credit', category: makeCategory('income', false) });
-      useTransactionStore.getState().addTransactions([txn]);
-      expect(useTransactionStore.getState().getTotalIncome()).toBe(50000);
-    });
-
-    it('filters by date range', () => {
-      useTransactionStore.getState().addTransactions([
-        _makeTransaction({ id: 'inc-2', date: new Date('2024-01-15'), amount: 10000, type: 'credit', category: makeCategory('income', false) }),
-        _makeTransaction({ id: 'inc-3', date: new Date('2024-06-15'), amount: 20000, type: 'credit', category: makeCategory('income', false) }),
-      ]);
-      const total = useTransactionStore.getState().getTotalIncome(
-        new Date('2024-06-01'),
-        new Date('2024-06-30'),
-      );
-      expect(total).toBe(20000);
-    });
-
-    it('excludes expense transactions from income total', () => {
-      useTransactionStore.getState().addTransactions([
-        _makeTransaction({ id: 'inc-4', amount: 50000, type: 'credit', category: makeCategory('income', false) }),
-        _makeTransaction({ id: 'inc-5', amount: 3000, type: 'debit', category: makeCategory('shopping') }),
-      ]);
-      expect(useTransactionStore.getState().getTotalIncome()).toBe(50000);
-    });
-
-    it('returns 0 when no income exists', () => {
-      useTransactionStore.getState().addTransactions([
-        _makeTransaction({ id: 'inc-6', amount: 3000, type: 'debit', category: makeCategory('shopping') }),
-      ]);
-      expect(useTransactionStore.getState().getTotalIncome()).toBe(0);
-    });
-  });
-
-  describe('getTotalExpenses', () => {
-    it('sums expenses without date range', () => {
-      const txn = makeTransaction('exp-1', 400, 'Expense test');
-      useTransactionStore.getState().addTransactions([txn]);
-      expect(useTransactionStore.getState().getTotalExpenses()).toBe(400);
-    });
-
-    it('filters by date range', () => {
-      useTransactionStore.getState().addTransactions([
-        _makeTransaction({ id: 'exp-2', date: new Date('2024-01-15'), amount: 5000 }),
-        _makeTransaction({ id: 'exp-3', date: new Date('2024-06-15'), amount: 3000 }),
-      ]);
-      const total = useTransactionStore.getState().getTotalExpenses(
-        new Date('2024-06-01'),
-        new Date('2024-06-30'),
-      );
-      expect(total).toBe(3000);
-    });
-
-    it('excludes income transactions from expense total', () => {
-      useTransactionStore.getState().addTransactions([
-        _makeTransaction({ id: 'exp-4', amount: 5000, type: 'debit', category: makeCategory('shopping') }),
-        _makeTransaction({ id: 'exp-5', amount: 10000, type: 'credit', category: makeCategory('income', false) }),
-      ]);
-      expect(useTransactionStore.getState().getTotalExpenses()).toBe(5000);
-    });
-
-    it('returns 0 when no expenses exist', () => {
-      useTransactionStore.getState().addTransactions([
-        _makeTransaction({ id: 'exp-6', amount: 10000, type: 'credit', category: makeCategory('income', false) }),
-      ]);
-      expect(useTransactionStore.getState().getTotalExpenses()).toBe(0);
-    });
-  });
-
   describe('selection actions', () => {
     it('toggleSelection adds id when not selected', () => {
       useTransactionStore.getState().addTransactions([makeTransaction('sel-1')]);
@@ -386,12 +393,23 @@ describe('useTransactionStore', () => {
   describe('getTransactionsNeedingReview', () => {
     it('returns transactions that carry review reasons', () => {
       useTransactionStore.getState().addTransactions([
-        _makeTransaction({ id: 'rev-1', reviewReasons: ['fingerprint_collision'] }),
+        _makeTransaction({ id: 'rev-1', reviewReasons: ['low_confidence'] }),
         _makeTransaction({ id: 'rev-2', reviewReasons: [] }),
       ]);
       const result = useTransactionStore.getState().getTransactionsNeedingReview();
       expect(result).toHaveLength(1);
       expect(result[0].id).toBe('rev-1');
+    });
+
+    it('does not carry an import-only duplicate warning into saved transactions', () => {
+      useTransactionStore.getState().addTransactions([
+        _makeTransaction({ id: 'import-duplicate', reviewReasons: ['fingerprint_collision'] })
+          .cloneWith({ dismissedReviewReasons: ['low_confidence'] }),
+      ]);
+      const saved = useTransactionStore.getState().transactions[0];
+      expect(saved.reviewReasons).toEqual([]);
+      expect(saved.dismissedReviewReasons).toEqual(['low_confidence']);
+      expect(useTransactionStore.getState().getTransactionsNeedingReview()).toEqual([]);
     });
 
     it('returns empty when no transactions need review', () => {
@@ -404,45 +422,29 @@ describe('useTransactionStore', () => {
 
   describe('anomaly actions', () => {
     it('dismissAnomaly sets flag', () => {
-      useTransactionStore.getState().addTransactions([makeTransaction('anom-1')]);
+      useTransactionStore.getState().addTransactions([_makeTransaction({ id: 'anom-1', isAnomaly: true })]);
       useTransactionStore.getState().dismissAnomaly('anom-1');
       expect(useTransactionStore.getState().transactions.find(t => t.id === 'anom-1')?.anomalyDismissed).toBe(true);
     });
 
     it('restoreAnomaly clears flag', () => {
-      useTransactionStore.getState().addTransactions([makeTransaction('anom-2')]);
+      useTransactionStore.getState().addTransactions([_makeTransaction({ id: 'anom-2', isAnomaly: true })]);
       useTransactionStore.getState().dismissAnomaly('anom-2');
       useTransactionStore.getState().restoreAnomaly('anom-2');
       expect(useTransactionStore.getState().transactions.find(t => t.id === 'anom-2')?.anomalyDismissed).toBe(false);
     });
 
-    it('getActiveAnomalies returns anomalous non-dismissed transactions', () => {
-      useTransactionStore.getState().addTransactions([
-        _makeTransaction({ id: 'act-1', isAnomaly: true, anomalyDismissed: false }),
-        _makeTransaction({ id: 'act-2', isAnomaly: true, anomalyDismissed: true }),
-        _makeTransaction({ id: 'act-3', isAnomaly: false }),
-      ]);
-      const result = useTransactionStore.getState().getActiveAnomalies();
-      expect(result).toHaveLength(1);
-      expect(result[0].id).toBe('act-1');
-    });
-
-    it('dismissAnomaly is a no-op for non-matching id', () => {
+    it('dismissAnomaly rejects a missing row and preserves existing state', () => {
       useTransactionStore.getState().addTransactions([makeTransaction('anom-noop')]);
       const before = useTransactionStore.getState().transactions[0].anomalyDismissed;
-      useTransactionStore.getState().dismissAnomaly('nonexistent');
+      expect(() => useTransactionStore.getState().dismissAnomaly('nonexistent')).toThrow('no longer present');
       expect(useTransactionStore.getState().transactions[0].anomalyDismissed).toBe(before);
     });
 
-    it('restoreAnomaly is a no-op for non-matching id', () => {
+    it('restoreAnomaly rejects a missing row and preserves existing state', () => {
       useTransactionStore.getState().addTransactions([makeTransaction('anom-restore-noop')]);
-      useTransactionStore.getState().restoreAnomaly('nonexistent');
+      expect(() => useTransactionStore.getState().restoreAnomaly('nonexistent')).toThrow('no longer present');
       expect(useTransactionStore.getState().transactions).toHaveLength(1);
-    });
-
-    it('getActiveAnomalies returns empty when no anomalies exist', () => {
-      useTransactionStore.getState().addTransactions([makeTransaction('anom-none')]);
-      expect(useTransactionStore.getState().getActiveAnomalies()).toHaveLength(0);
     });
   });
 
@@ -515,7 +517,7 @@ describe('useTransactionStore', () => {
       localStorage.removeItem('transaction-storage');
     });
 
-    it('defaults to Category.DEFAULT_ID when category is not a string in persisted JSON', async () => {
+    it('preserves a legacy category object identity during persisted restoration', async () => {
       // Simulate a persisted transaction where category is an object (not a string ID)
       const json = {
         id: 'rehydrate-nocat',
@@ -536,8 +538,7 @@ describe('useTransactionStore', () => {
       const transactions = freshStore.getState().transactions;
 
       expect(transactions).toHaveLength(1);
-      // category is not a string → falls to Category.DEFAULT_ID
-      expect(transactions[0].category.id).toBe(Category.DEFAULT_ID);
+      expect(transactions[0].category.id).toBe('shopping');
 
       localStorage.removeItem('transaction-storage');
     });
@@ -583,11 +584,8 @@ describe('useTransactionStore', () => {
   });
 
   describe('persist migration (v2/v3/v4)', () => {
-    // The store upgrades old saved data on load. The migration helpers
-    // themselves (migrateTransactionCategories, restoreCorruptedCategory) are
-    // unit-tested in analytics/migration.spec.ts. These tests cover the store's
-    // part: which step runs for which saved version, and that the result lands
-    // on the loaded transactions.
+    // Every version reaches the shared model restoration. Versioned migration
+    // still adds missing bank-summary storage without guessing classifications.
 
     it('v3 step: adds an empty bankSummaries list when one is missing (saved version < 3)', async () => {
       localStorage.setItem('transaction-storage', JSON.stringify({
@@ -601,8 +599,7 @@ describe('useTransactionStore', () => {
       localStorage.removeItem('transaction-storage');
     });
 
-    it('v2 step: migrates an old category/subType (saved version < 2)', async () => {
-      // 'bills' + 'bill_payment' + a CC-payment description → cc_bill_payment / debt_payment.
+    it('old subtype conversion preserves an ambiguous saved category rather than classifying by narration', async () => {
       localStorage.setItem('transaction-storage', JSON.stringify({
         state: {
           transactions: [{
@@ -615,14 +612,15 @@ describe('useTransactionStore', () => {
 
       const { useTransactionStore: freshStore } = await import('@/lib/store/transactionStore?' + Date.now());
       const txn = freshStore.getState().transactions[0];
-      expect(txn.category.id).toBe('cc_bill_payment');
-      expect(txn.transactionSubType).toBe('debt_payment');
+      expect(txn.category.id).toBe('bills');
+      expect(txn.transactionSubType).toBe('debt');
+      expect(txn.reviewReasons).toContain('classification_unresolved');
 
       localStorage.removeItem('transaction-storage');
     });
 
     it('v4 step: restores a category the buggy v3 migration wiped empty (saved version < 4)', async () => {
-      // Empty category + a salary description is inferred back to 'salary'.
+      // The explicit Income subtype establishes its one permitted category.
       localStorage.setItem('transaction-storage', JSON.stringify({
         state: {
           transactions: [{
@@ -640,10 +638,7 @@ describe('useTransactionStore', () => {
       localStorage.removeItem('transaction-storage');
     });
 
-    it('version gating: the v4 restore does not run for already-current (version 4) data', async () => {
-      // Same empty-category input as the v4 test, but saved at version 4. The
-      // restore step (saved version < 4) is skipped, so the empty category is
-      // not inferred — fromJSON defaults it to 'other'.
+    it('current-version deficient typed data uses the same evidence-based restoration', async () => {
       localStorage.setItem('transaction-storage', JSON.stringify({
         state: {
           transactions: [{
@@ -656,12 +651,12 @@ describe('useTransactionStore', () => {
       }));
 
       const { useTransactionStore: freshStore } = await import('@/lib/store/transactionStore?' + Date.now());
-      expect(freshStore.getState().transactions[0].category.id).toBe(Category.DEFAULT_ID);
+      expect(freshStore.getState().transactions[0].category.id).toBe('income');
 
       localStorage.removeItem('transaction-storage');
     });
 
-    it('version 0 data runs every step: category migrated and bankSummaries added', async () => {
+    it('version 0 adds bankSummaries but does not invent a loan category from description', async () => {
       localStorage.setItem('transaction-storage', JSON.stringify({
         state: {
           transactions: [{
@@ -674,8 +669,9 @@ describe('useTransactionStore', () => {
 
       const { useTransactionStore: freshStore } = await import('@/lib/store/transactionStore?' + Date.now());
       const txn = freshStore.getState().transactions[0];
-      expect(txn.category.id).toBe('loans');
-      expect(txn.transactionSubType).toBe('debt_payment');
+      expect(txn.category.id).toBe('bills');
+      expect(txn.transactionSubType).toBe('debt');
+      expect(txn.reviewReasons).toContain('classification_unresolved');
       expect(freshStore.getState().bankSummaries).toEqual([]);
 
       localStorage.removeItem('transaction-storage');
