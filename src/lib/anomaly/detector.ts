@@ -9,86 +9,58 @@
 
 import { Transaction, FrequencyPeriod, AnomalyType } from '@/types';
 import { AnomalyDetail, CategoryStats, ANOMALY_CONFIG } from './types';
+import { hasRole } from '@/lib/analytics';
+import { createCurrencyDecimalFormatter } from '@/lib/currencyPrecision';
+import { billedCurrency, categoryKey, calculateCategoryStats } from './categoryStats';
 
 /**
- * Calculate per-category statistics for amount anomaly detection
+ * Exact distance up to the supplied limit; larger distances return limit + 1.
+ * Only two rows are retained. A bounded diagonal and row minimum allow duplicate
+ * checks to stop once the required similarity is impossible.
  */
-export function calculateCategoryStats(
-  transactions: Transaction[]
-): Record<string, CategoryStats> {
-  const byCategory: Record<string, number[]> = {};
-
-  // Group amounts by category (expenses only for meaningful stats)
-  for (const txn of transactions) {
-    if (!txn.isExpense) continue;
-    const categoryId = txn.category?.id || 'uncategorized';
-    if (!byCategory[categoryId]) {
-      byCategory[categoryId] = [];
+function editDistance(left: string, right: string, limit: number): number {
+  if (left.length > right.length) [left, right] = [right, left];
+  if (right.length - left.length > limit) return limit + 1;
+  let previous = Array.from({ length: left.length + 1 }, (_, index) => index <= limit ? index : Infinity);
+  let current = new Array<number>(left.length + 1).fill(Infinity);
+  for (let row = 1; row <= right.length; row++) {
+    const start = Math.max(1, row - limit);
+    const end = Math.min(left.length, row + limit);
+    current[0] = row <= limit ? row : Infinity;
+    if (start > 1) current[start - 1] = Infinity;
+    let minimum = current[0];
+    for (let column = start; column <= end; column++) {
+      current[column] = Math.min(previous[column] + 1, current[column - 1] + 1,
+        previous[column - 1] + (left[column - 1] === right[row - 1] ? 0 : 1));
+      minimum = Math.min(minimum, current[column]);
     }
-    byCategory[categoryId].push(Math.abs(txn.amount));
+    if (end < left.length) current[end + 1] = Infinity;
+    if (minimum > limit) return limit + 1;
+    [previous, current] = [current, previous];
   }
-
-  // Calculate stats for each category
-  const stats: Record<string, CategoryStats> = {};
-  for (const [category, amounts] of Object.entries(byCategory)) {
-    if (amounts.length < ANOMALY_CONFIG.minTransactionsForStats) continue;
-
-    const mean = amounts.reduce((a, b) => a + b, 0) / amounts.length;
-    const variance =
-      amounts.reduce((sum, a) => sum + Math.pow(a - mean, 2), 0) / amounts.length;
-    const stdDev = Math.sqrt(variance);
-
-    // Skip categories with zero std dev (all same amount)
-    if (stdDev === 0) continue;
-
-    stats[category] = { count: amounts.length, mean, stdDev };
-  }
-
-  return stats;
+  return previous[left.length];
 }
 
-/**
- * Calculate Levenshtein-based string similarity (0-1)
- */
-export function stringSimilarity(a: string, b: string): number {
-  const s1 = a.toLowerCase().trim();
-  const s2 = b.toLowerCase().trim();
-
-  if (s1 === s2) return 1;
-  if (s1.length === 0 || s2.length === 0) return 0;
-
-  const matrix: number[][] = [];
-  for (let i = 0; i <= s1.length; i++) {
-    matrix[i] = [i];
+function descriptionsMatch(left: string, right: string, cache: Map<string, boolean>): boolean {
+  if (left === right) return true;
+  const length = Math.max(left.length, right.length);
+  const threshold = ANOMALY_CONFIG.duplicateMerchantSimilarity;
+  if (1 - Math.abs(left.length - right.length) / length < threshold) return false;
+  const key = JSON.stringify(left < right ? [left, right] : [right, left]);
+  const cached = cache.get(key);
+  if (cached !== undefined) return cached;
+  // Ceil avoids rejecting exact boundaries due to floating-point subtraction.
+  // The final comparison retains the original score/threshold calculation.
+  const limit = Math.ceil((1 - threshold) * length);
+  const matches = 1 - editDistance(left, right, limit) / length >= threshold;
+  // This scan-local FIFO bounds retained description pairs, not candidates.
+  // Eviction only causes recomputation; it cannot suppress a duplicate.
+  if (cache.size >= 1024) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
   }
-  for (let j = 0; j <= s2.length; j++) {
-    matrix[0][j] = j;
-  }
-
-  for (let i = 1; i <= s1.length; i++) {
-    for (let j = 1; j <= s2.length; j++) {
-      const cost = s1[i - 1] === s2[j - 1] ? 0 : 1;
-      matrix[i][j] = Math.min(
-        matrix[i - 1][j] + 1,
-        matrix[i][j - 1] + 1,
-        matrix[i - 1][j - 1] + cost
-      );
-    }
-  }
-
-  const distance = matrix[s1.length][s2.length];
-  const maxLen = Math.max(s1.length, s2.length);
-  return 1 - distance / maxLen;
-}
-
-/**
- * Calculate hours between two dates
- */
-function hoursBetween(d1: Date | string, d2: Date | string): number {
-  const date1 = d1 instanceof Date ? d1 : new Date(d1);
-  const date2 = d2 instanceof Date ? d2 : new Date(d2);
-  const msPerHour = 60 * 60 * 1000;
-  return Math.abs(date1.getTime() - date2.getTime()) / msPerHour;
+  cache.set(key, matches);
+  return matches;
 }
 
 interface FrequencyCounts {
@@ -96,92 +68,159 @@ interface FrequencyCounts {
   within7d: number;
 }
 
+interface FrequencyEntry {
+  id: string;
+  time: number;
+}
+
+interface DuplicateEntry {
+  transaction: Transaction;
+  time: number;
+  order: number;
+  description: string;
+}
+
+const DUPLICATE_WINDOW_MS = ANOMALY_CONFIG.duplicateWindowHours * 60 * 60 * 1000;
+
 interface PrecomputedIndexes {
-  amountBuckets: Map<number, Transaction[]>;
+  amountBuckets: Map<string, Map<number, DuplicateEntry[]>>;
+  duplicateSimilarityCache: Map<string, boolean>;
   frequencyCountsByTxnId: Map<string, FrequencyCounts>;
 }
 
-function toAmountBucketKey(amount: number): number {
-  return Math.round(Math.abs(amount) * 100);
+const formatters = new Map<string, (amount: number) => string>();
+
+// Compare the billed values at display precision. Subtracting floating-point
+// amounts makes even a one-paisa difference depend on the price.
+function billedAmountKey(txn: Transaction): string | undefined {
+  const code = billedCurrency(txn);
+  if (!Number.isFinite(txn.amount) || !/^[A-Z]{3}$/.test(code)) return undefined;
+  let format = formatters.get(code);
+  if (!format) {
+    format = createCurrencyDecimalFormatter(code);
+    formatters.set(code, format);
+  }
+  return code + ':' + format(Math.abs(txn.amount));
 }
 
 function computeWindowCountsById(
-  entries: Array<{ id: string; time: number }>,
+  entries: readonly FrequencyEntry[],
   windowMs: number
 ): Map<string, number> {
   const counts = new Map<string, number>();
-  if (entries.length === 0) return counts;
-
-  let left = 0;
-  let right = -1;
-
-  for (let i = 0; i < entries.length; i++) {
-    const currentTime = entries[i].time;
-
-    if (right < i) right = i;
-
-    while (left < entries.length && currentTime - entries[left].time > windowMs) {
-      left++;
-    }
-
+  const windowEnds: number[] = [];
+  let right = 0;
+  // Entries are sorted. Each start defines one genuine, inclusive window.
+  for (let start = 0; start < entries.length; start++) {
     while (
       right + 1 < entries.length &&
-      entries[right + 1].time - currentTime <= windowMs
+      entries[right + 1].time - entries[start].time <= windowMs
     ) {
       right++;
     }
+    windowEnds.push(right);
+  }
 
-    counts.set(entries[i].id, right - left + 1);
+  // For every member, find the largest actual window containing it. A deque
+  // keeps only undominated starts; overlapping windows are never joined.
+  // A later start expires no earlier, so it supersedes smaller/equal counts.
+  const candidates: number[] = [];
+  let head = 0;
+  for (let index = 0; index < entries.length; index++) {
+    while (head < candidates.length && windowEnds[candidates[head]] < index) head++;
+    const count = windowEnds[index] - index + 1;
+    while (candidates.length > head) {
+      const last = candidates[candidates.length - 1];
+      if (windowEnds[last] - last + 1 > count) break;
+      candidates.pop();
+    }
+    candidates.push(index);
+    const largest = candidates[head];
+    counts.set(entries[index].id, windowEnds[largest] - largest + 1);
   }
 
   return counts;
 }
 
-function buildIndexes(transactions: Transaction[]): PrecomputedIndexes {
-  const expenses = transactions.filter((t) => t.isExpense);
+function computeFrequencyCountsById(entries: FrequencyEntry[]): Map<string, FrequencyCounts> {
+  entries.sort((a, b) => a.time - b.time);
+  const dayMs = 24 * 60 * 60 * 1000;
+  const counts24h = computeWindowCountsById(entries, dayMs);
+  const counts7d = computeWindowCountsById(entries, 7 * dayMs);
+  return new Map(entries.map(entry => [entry.id, {
+    within24h: counts24h.get(entry.id) ?? 1,
+    within7d: counts7d.get(entry.id) ?? 1,
+  }]));
+}
 
-  const amountBuckets = new Map<number, Transaction[]>();
-  for (const txn of expenses) {
-    const key = toAmountBucketKey(txn.amount);
-    const bucket = amountBuckets.get(key);
-    if (bucket) bucket.push(txn);
-    else amountBuckets.set(key, [txn]);
+function buildIndexes(transactions: Transaction[]): PrecomputedIndexes {
+  const expenses = transactions.filter((t) => hasRole(t, 'spend'));
+
+  const amountBuckets: PrecomputedIndexes['amountBuckets'] = new Map();
+  for (const [order, txn] of expenses.entries()) {
+    const time = txn.date.getTime();
+    if (!Number.isFinite(time)) continue;
+    const key = billedAmountKey(txn);
+    if (!key) continue;
+    let byTime = amountBuckets.get(key);
+    if (!byTime) {
+      byTime = new Map();
+      amountBuckets.set(key, byTime);
+    }
+    const timeKey = Math.floor(time / DUPLICATE_WINDOW_MS);
+    const entry = { transaction: txn, time, order, description: txn.description.toLowerCase().trim() };
+    const bucket = byTime.get(timeKey);
+    if (bucket) bucket.push(entry);
+    else byTime.set(timeKey, [entry]);
   }
 
-  const byMerchant = new Map<string, Array<{ id: string; time: number }>>();
+  const byMerchant = new Map<string, FrequencyEntry[]>();
   for (const txn of expenses) {
     const merchant = extractMerchant(txn.description);
-    const time =
-      (txn.date instanceof Date ? txn.date : new Date(txn.date)).getTime();
+    const time = txn.date.getTime();
+    if (!Number.isFinite(time)) continue;
     const list = byMerchant.get(merchant);
     if (list) list.push({ id: txn.id, time });
     else byMerchant.set(merchant, [{ id: txn.id, time }]);
   }
 
   const frequencyCountsByTxnId = new Map<string, FrequencyCounts>();
-  const dayMs = 24 * 60 * 60 * 1000;
-
   for (const merchantEntries of byMerchant.values()) {
-    merchantEntries.sort((a, b) => a.time - b.time);
-    const counts24h = computeWindowCountsById(merchantEntries, dayMs);
-    const counts7d = computeWindowCountsById(merchantEntries, 7 * dayMs);
-
-    for (const entry of merchantEntries) {
-      frequencyCountsByTxnId.set(entry.id, {
-        within24h: counts24h.get(entry.id) ?? 1,
-        within7d: counts7d.get(entry.id) ?? 1,
-      });
+    for (const [id, counts] of computeFrequencyCountsById(merchantEntries)) {
+      frequencyCountsByTxnId.set(id, counts);
     }
   }
 
-  return { amountBuckets, frequencyCountsByTxnId };
+  return { amountBuckets, duplicateSimilarityCache: new Map(), frequencyCountsByTxnId };
+}
+
+/** Merge the few intersecting time partitions in original input order. */
+function* indexedDuplicateCandidates(key: string, time: number, indexes: PrecomputedIndexes): Generator<DuplicateEntry> {
+  const byTime = indexes.amountBuckets.get(key);
+  if (!byTime) return;
+  const first = Math.floor((time - DUPLICATE_WINDOW_MS) / DUPLICATE_WINDOW_MS);
+  const last = Math.floor((time + DUPLICATE_WINDOW_MS) / DUPLICATE_WINDOW_MS);
+  const partitions: Array<{ entries: DuplicateEntry[]; next: number }> = [];
+  for (let timeKey = first; timeKey <= last; timeKey++) {
+    const entries = byTime.get(timeKey);
+    if (entries) partitions.push({ entries, next: 0 });
+  }
+  while (true) {
+    let selected: typeof partitions[number] | undefined;
+    for (const partition of partitions) {
+      if (partition.next < partition.entries.length && (!selected ||
+        partition.entries[partition.next].order < selected.entries[selected.next].order)) selected = partition;
+    }
+    if (!selected) break;
+    yield selected.entries[selected.next++];
+  }
 }
 
 /**
  * Extract merchant name from description (simplified)
  * Takes first few words, removes common prefixes
  */
-export function extractMerchant(description: string): string {
+function extractMerchant(description: string): string {
   return description
     .replace(/^[A-Z]{2,4}\s*\*\s*/i, '') // Remove codes like "AMZN *", "GOOG *"
     .replace(/^\d+\s+/, '') // Remove leading numbers
@@ -194,13 +233,13 @@ export function extractMerchant(description: string): string {
 /**
  * Detect amount anomaly for a single transaction
  */
-export function detectAmountAnomaly(
+function detectAmountAnomaly(
   txn: Transaction,
   categoryStats: Record<string, CategoryStats>
 ): AnomalyDetail | null {
-  if (!txn.isExpense) return null;
+  if (!hasRole(txn, 'spend')) return null;
 
-  const stats = categoryStats[txn.category?.id || 'uncategorized'];
+  const stats = categoryStats[categoryKey(txn)];
   if (!stats || stats.stdDev === 0) return null;
 
   const amount = Math.abs(txn.amount);
@@ -217,126 +256,203 @@ export function detectAmountAnomaly(
   return null;
 }
 
-/**
- * Detect duplicate transaction
- */
-export function detectDuplicate(
+/** Candidates already share the same billed currency and rounded amount. */
+function isDuplicateMatch(
   txn: Transaction,
-  allTransactions: Transaction[],
-  indexes?: PrecomputedIndexes
-): AnomalyDetail | null {
-  if (!txn.isExpense) return null;
+  other: Transaction,
+  time: number,
+  description: string,
+  otherTime: number,
+  otherDescription: string,
+  cache: Map<string, boolean>,
+): boolean {
+  return other.id !== txn.id && hasRole(other, 'spend') && Number.isFinite(otherTime) &&
+    Math.abs(otherTime - time) <= DUPLICATE_WINDOW_MS &&
+    descriptionsMatch(description, otherDescription, cache);
+}
 
-  const txnDate = txn.date instanceof Date ? txn.date : new Date(txn.date);
-  const amountKey = toAmountBucketKey(txn.amount);
+/** All currently saved rows that satisfy the detector's duplicate rule. */
+export function findDuplicateMatches(txn: Transaction, allTransactions: Transaction[]): Transaction[] {
+  if (!hasRole(txn, 'spend')) return [];
+  const time = txn.date.getTime();
+  const key = billedAmountKey(txn);
+  if (!key || !Number.isFinite(time)) return [];
+  const description = txn.description.toLowerCase().trim();
+  const cache = new Map<string, boolean>();
+  return allTransactions.filter(other => billedAmountKey(other) === key && isDuplicateMatch(txn, other, time, description,
+    other.date.getTime(), other.description.toLowerCase().trim(), cache));
+}
 
-  const candidatePool = indexes
-    ? [
-        ...(indexes.amountBuckets.get(amountKey - 1) ?? []),
-        ...(indexes.amountBuckets.get(amountKey) ?? []),
-        ...(indexes.amountBuckets.get(amountKey + 1) ?? []),
-      ]
-    : allTransactions.filter((t) => t.isExpense);
+/** Detect one counterpart for the saved anomaly detail. */
+function detectDuplicate(txn: Transaction, indexes: PrecomputedIndexes): AnomalyDetail | null {
+  if (!hasRole(txn, 'spend')) return null;
 
-  const candidates = candidatePool.filter((t) => {
-    if (t.id === txn.id) return false;
-
-    // Exact amount match (±$0.01)
-    if (Math.abs(Math.abs(t.amount) - Math.abs(txn.amount)) > 0.01) return false;
-
-    // Within time window
-    const hours = hoursBetween(t.date, txnDate);
-    if (hours > ANOMALY_CONFIG.duplicateWindowHours) return false;
-
-    // Similar merchant/description
-    const similarity = stringSimilarity(t.description, txn.description);
-    return similarity >= ANOMALY_CONFIG.duplicateMerchantSimilarity;
-  });
-
-  if (candidates.length > 0) {
-    return { type: 'duplicate', duplicateOf: candidates[0].id };
+  const time = txn.date.getTime();
+  const key = billedAmountKey(txn);
+  if (!key || !Number.isFinite(time)) return null;
+  const description = txn.description.toLowerCase().trim();
+  for (const candidate of indexedDuplicateCandidates(key, time, indexes)) {
+    const other = candidate.transaction;
+    if (isDuplicateMatch(txn, other, time, description, candidate.time, candidate.description,
+      indexes.duplicateSimilarityCache)) {
+      return { type: 'duplicate', duplicateOf: other.id };
+    }
   }
-
   return null;
 }
 
 /**
  * Detect frequency anomaly (multiple charges to same merchant)
  */
-export function detectFrequencyAnomaly(
-  txn: Transaction,
-  allTransactions: Transaction[],
-  indexes?: PrecomputedIndexes
-): AnomalyDetail | null {
-  if (!txn.isExpense) return null;
+function detectFrequencyAnomaly(txn: Transaction, indexes: PrecomputedIndexes): AnomalyDetail | null {
+  const counts = indexes.frequencyCountsByTxnId.get(txn.id);
+  if (!counts) return null;
 
-  if (indexes) {
-    const counts = indexes.frequencyCountsByTxnId.get(txn.id);
-    if (!counts) return null;
-
-    if (counts.within24h >= ANOMALY_CONFIG.frequencyThreshold24h) {
-      return {
-        type: 'unusual_frequency',
-        frequencyCount: counts.within24h,
-        frequencyPeriod: FrequencyPeriod.TwentyFourHours,
-      };
-    }
-
-    if (counts.within7d >= ANOMALY_CONFIG.frequencyThreshold7d) {
-      return {
-        type: 'unusual_frequency',
-        frequencyCount: counts.within7d,
-        frequencyPeriod: FrequencyPeriod.SevenDays,
-      };
-    }
-
-    return null;
-  }
-
-  const txnDate = txn.date instanceof Date ? txn.date : new Date(txn.date);
-  const merchant = extractMerchant(txn.description);
-
-  // Count transactions in 24h window
-  const count24h = allTransactions.filter((t) => {
-    if (t.id === txn.id || !t.isExpense) return false;
-    const hours = hoursBetween(t.date, txnDate);
-    if (hours > 24) return false;
-    return extractMerchant(t.description) === merchant;
-  }).length;
-
-  if (count24h + 1 >= ANOMALY_CONFIG.frequencyThreshold24h) {
+  if (counts.within24h >= ANOMALY_CONFIG.frequencyThreshold24h) {
     return {
       type: 'unusual_frequency',
-      frequencyCount: count24h + 1,
+      frequencyCount: counts.within24h,
       frequencyPeriod: FrequencyPeriod.TwentyFourHours,
     };
   }
 
-  // Count transactions in 7d window
-  const count7d = allTransactions.filter((t) => {
-    if (t.id === txn.id || !t.isExpense) return false;
-    const hours = hoursBetween(t.date, txnDate);
-    if (hours > 24 * 7) return false;
-    return extractMerchant(t.description) === merchant;
-  }).length;
-
-  if (count7d + 1 >= ANOMALY_CONFIG.frequencyThreshold7d) {
+  if (counts.within7d >= ANOMALY_CONFIG.frequencyThreshold7d) {
     return {
       type: 'unusual_frequency',
-      frequencyCount: count7d + 1,
+      frequencyCount: counts.within7d,
       frequencyPeriod: FrequencyPeriod.SevenDays,
     };
   }
 
   return null;
 }
-/**
- * Run full anomaly detection on all transactions
- * Returns updated transactions with anomaly flags
- */
-export function detectAnomalies(transactions: Transaction[]): Transaction[] {
+/** Source facts used by duplicate/frequency detection, independent of flag metadata. */
+function samePatternInputs(left: Transaction, right: Transaction): boolean {
+  return left.id === right.id && left.date.getTime() === right.date.getTime() &&
+    left.amount === right.amount && billedCurrency(left) === billedCurrency(right) &&
+    left.description === right.description &&
+    hasRole(left, 'spend') === hasRole(right, 'spend');
+}
+
+/** Frequency depends on merchant, date and spending role, not every narration edit. */
+function sameFrequencyMembership(left: Transaction, right: Transaction): boolean {
+  const leftSpends = hasRole(left, 'spend');
+  return left.date.getTime() === right.date.getTime() && leftSpends === hasRole(right, 'spend') &&
+    (!leftSpends || extractMerchant(left.description) === extractMerchant(right.description));
+}
+
+/** Metadata-only writes must not run a new ledger scan. Row order affects duplicate targets. */
+export function anomalyInputsEqual(previous: readonly Transaction[], next: readonly Transaction[]): boolean {
+  return previous.length === next.length && previous.every((row, index) =>
+    samePatternInputs(row, next[index]) && row.category.id === next[index].category.id);
+}
+
+function changedAnomalyContext(previous: readonly Transaction[], next: readonly Transaction[]) {
+  const before = new Map(previous.map(row => [row.id, row]));
+  const after = new Map(next.map(row => [row.id, row]));
+  const patternIds = new Set<string>();
+  const amountCategories = new Set<string>();
+  const frequencyTimes = new Map<string, number[]>();
+  for (const id of new Set([...before.keys(), ...after.keys()])) {
+    const old = before.get(id);
+    const current = after.get(id);
+    const changedPattern = !old || !current || !samePatternInputs(old, current);
+    if (changedPattern) patternIds.add(id);
+    if (!old || !current || !sameFrequencyMembership(old, current)) {
+      for (const row of [old, current]) {
+        if (!row || !hasRole(row, 'spend')) continue;
+        const key = extractMerchant(row.description);
+        const time = row.date.getTime();
+        const times = frequencyTimes.get(key);
+        if (times) times.push(time);
+        else frequencyTimes.set(key, [time]);
+      }
+    }
+    if (!old || !current || old.amount !== current.amount || categoryKey(old) !== categoryKey(current) ||
+      hasRole(old, 'spend') !== hasRole(current, 'spend')) {
+      if (old && hasRole(old, 'spend')) amountCategories.add(categoryKey(old));
+      if (current && hasRole(current, 'spend')) amountCategories.add(categoryKey(current));
+    }
+  }
+  for (const times of frequencyTimes.values()) times.sort((a, b) => a - b);
+  return { before, patternIds, amountCategories, frequencyTimes };
+}
+
+function changedFrequencyWindow(times: readonly number[], time: number, duration: number): boolean {
+  let low = 0;
+  let high = times.length;
+  while (low < high) {
+    const middle = Math.floor((low + high) / 2);
+    if (times[middle] < time - duration) low = middle + 1;
+    else high = middle;
+  }
+  return low < times.length && times[low] <= time + duration;
+}
+
+function preserveAnomalyDismissal(
+  transaction: Transaction,
+  types: Transaction['anomalyTypes'],
+  details: NonNullable<Transaction['anomalyDetails']>,
+  context: ReturnType<typeof changedAnomalyContext>,
+): boolean {
+  const previous = context.before.get(transaction.id);
+  if (!previous?.isAnomaly || !previous.anomalyDismissed || context.patternIds.has(transaction.id)) return false;
+  if ([...(previous.anomalyTypes ?? [])].sort().join('|') !== [...(types ?? [])].sort().join('|')) return false;
+  if (previous.anomalyDetails?.duplicateOf !== details.duplicateOf ||
+    previous.anomalyDetails?.frequencyCount !== details.frequencyCount ||
+    previous.anomalyDetails?.frequencyPeriod !== details.frequencyPeriod ||
+    previous.anomalyDetails?.amountDeviation !== details.amountDeviation) return false;
+  if (details.duplicateOf && context.patternIds.has(details.duplicateOf)) return false;
+  if (types?.some(type => type === AnomalyType.HighAmount || type === AnomalyType.LowAmount) &&
+    context.amountCategories.has(categoryKey(transaction))) return false;
+  if (details.frequencyPeriod) {
+    const duration = (details.frequencyPeriod === FrequencyPeriod.TwentyFourHours ? 1 : 7) * 24 * 60 * 60 * 1000;
+    if (changedFrequencyWindow(context.frequencyTimes.get(extractMerchant(transaction.description)) ?? [],
+      transaction.date.getTime(), duration)) return false;
+  }
+  return true;
+}
+
+function preservedDismissedAnomalyTypes(
+  transaction: Transaction,
+  types: NonNullable<Transaction['anomalyTypes']>,
+  details: NonNullable<Transaction['anomalyDetails']>,
+  context: ReturnType<typeof changedAnomalyContext>,
+): NonNullable<Transaction['dismissedAnomalyTypes']> {
+  const previous = context.before.get(transaction.id);
+  if (!previous) return [];
+  // Old saved rows may have only the transaction-wide dismissal. Retain each
+  // surviving finding independently when another finding on the row changes.
+  const previouslyDismissed = previous.anomalyDismissed
+    ? previous.anomalyTypes ?? [] : previous.dismissedAnomalyTypes;
+  if (!previouslyDismissed.length) return [];
+  return types.filter(type => {
+    if (!previouslyDismissed.includes(type) || !previous.anomalyTypes?.includes(type)) return false;
+    if (type === AnomalyType.Duplicate) {
+      return !context.patternIds.has(transaction.id) &&
+        previous.anomalyDetails?.duplicateOf === details.duplicateOf &&
+        !context.patternIds.has(details.duplicateOf ?? '');
+    }
+    if (type === AnomalyType.HighAmount || type === AnomalyType.LowAmount) {
+      return previous.amount === transaction.amount && previous.category.id === transaction.category.id &&
+        hasRole(previous, 'spend') === hasRole(transaction, 'spend') &&
+        previous.anomalyDetails?.amountDeviation === details.amountDeviation &&
+        !context.amountCategories.has(categoryKey(transaction));
+    }
+    if (!sameFrequencyMembership(previous, transaction)) return false;
+    if (previous.anomalyDetails?.frequencyCount !== details.frequencyCount ||
+      previous.anomalyDetails?.frequencyPeriod !== details.frequencyPeriod) return false;
+    const duration = (details.frequencyPeriod === FrequencyPeriod.TwentyFourHours ? 1 : 7) * 24 * 60 * 60 * 1000;
+    return !changedFrequencyWindow(context.frequencyTimes.get(extractMerchant(transaction.description)) ?? [],
+      transaction.date.getTime(), duration);
+  });
+}
+
+/** Recompute the ledger, retaining dismissals only for unchanged supporting facts. */
+export function detectAnomalies(transactions: Transaction[], previousTransactions: Transaction[] = transactions): Transaction[] {
   const categoryStats = calculateCategoryStats(transactions);
   const indexes = buildIndexes(transactions);
+  const changedContext = changedAnomalyContext(previousTransactions, transactions);
 
   return transactions.map((txn) => {
     const anomalies: AnomalyDetail[] = [];
@@ -346,19 +462,21 @@ export function detectAnomalies(transactions: Transaction[]): Transaction[] {
     if (amountAnomaly) anomalies.push(amountAnomaly);
 
     // Check for duplicate
-    const duplicateAnomaly = detectDuplicate(txn, transactions, indexes);
+    const duplicateAnomaly = detectDuplicate(txn, indexes);
     if (duplicateAnomaly) anomalies.push(duplicateAnomaly);
 
     // Check for frequency anomaly
-    const frequencyAnomaly = detectFrequencyAnomaly(txn, transactions, indexes);
+    const frequencyAnomaly = detectFrequencyAnomaly(txn, indexes);
     if (frequencyAnomaly) anomalies.push(frequencyAnomaly);
 
-    // No anomalies detected - clear flags but preserve dismissal status
+    // An obsolete dismissal must not suppress a future, newly detected warning.
     if (anomalies.length === 0) {
       return txn.cloneWith({
         isAnomaly: undefined,
         anomalyTypes: undefined,
         anomalyDetails: undefined,
+        anomalyDismissed: undefined,
+        dismissedAnomalyTypes: [],
       });
     }
 
@@ -383,7 +501,8 @@ export function detectAnomalies(transactions: Transaction[]): Transaction[] {
       isAnomaly: true,
       anomalyTypes,
       anomalyDetails,
-      anomalyDismissed: txn.anomalyDismissed ?? false,
+      anomalyDismissed: preserveAnomalyDismissal(txn, anomalyTypes, anomalyDetails, changedContext),
+      dismissedAnomalyTypes: preservedDismissedAnomalyTypes(txn, anomalyTypes, anomalyDetails, changedContext),
     });
   });
 }
