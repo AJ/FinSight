@@ -5,6 +5,8 @@ export const dynamic = "force-dynamic";
 
 import { useState, useMemo, useCallback, useEffect, Suspense } from "react";
 import { useSearchParams } from "next/navigation";
+import { needsSavedClassification } from "@/lib/review/savedClassification";
+import { usePersistHydrated } from "@/lib/store/usePersistHydrated";
 import { useTransactionStore } from "@/lib/store/transactionStore";
 import { useSettingsStore } from "@/lib/store/settingsStore";
 import { debugError } from '@/lib/utils/debug';
@@ -71,7 +73,21 @@ const SORTED_CATEGORY_FILTERS = (() => {
 
 function TransactionsPageContent() {
   const searchParams = useSearchParams();
+  const hydrated = usePersistHydrated(useTransactionStore);
   const transactions = useTransactionStore((state) => state.transactions);
+  const classificationCount = useMemo(() => transactions.filter(needsSavedClassification).length, [transactions]);
+  const classificationRequested = searchParams.get('classification') === 'needed';
+  const classificationOnly = classificationRequested && classificationCount > 0;
+  // Keep the Dashboard link reloadable, but never restore a cleared filter.
+  const clearClassification = useCallback(() => {
+    const url = new URL(window.location.href);
+    if (url.searchParams.get('classification') !== 'needed') return;
+    url.searchParams.delete('classification');
+    window.history.replaceState(null, '', url);
+  }, []);
+  useEffect(() => {
+    if (hydrated && classificationRequested && !classificationCount) clearClassification();
+  }, [hydrated, classificationRequested, classificationCount, clearClassification]);
   const selectedIds = useTransactionStore((state) => state.selectedIds);
   const toggleSelection = useTransactionStore((state) => state.toggleSelection);
   const clearSelection = useTransactionStore((state) => state.clearSelection);
@@ -110,8 +126,9 @@ function TransactionsPageContent() {
       source: filterSource as FilterState["source"],
       anomalyOnly: filterAnomaly,
       needsReviewOnly: filterNeedsReview,
+      classificationOnly,
     }),
-    [searchTerm, filterCategory, filterType, filterSource, filterAnomaly, filterNeedsReview],
+    [searchTerm, filterCategory, filterType, filterSource, filterAnomaly, filterNeedsReview, classificationOnly],
   );
 
   const filteredTransactions = useMemo(
@@ -131,10 +148,11 @@ function TransactionsPageContent() {
       setFilterSource('all');
       setFilterAnomaly(false);
       setFilterNeedsReview(false);
+      clearClassification();
       toast.info('Filters cleared to show the matching transaction.');
     }
     setMatchRequest({ id });
-  }, [transactions, filteredTransactions]);
+  }, [transactions, filteredTransactions, clearClassification]);
 
   useEffect(() => {
     if (!matchRequest) return;
@@ -222,6 +240,7 @@ function TransactionsPageContent() {
     setFilterSource("all");
     setFilterAnomaly(false);
     setFilterNeedsReview(false);
+    clearClassification();
   };
 
   return (
@@ -353,8 +372,14 @@ function TransactionsPageContent() {
             </Button>
           )}
 
-          {/* Needs Review filter */}
-          {needsReviewCount > 0 && (
+          {/* Dashboard links show the narrower set until the filter is cleared. */}
+          {classificationOnly ? (
+            <Button variant="outline" size="sm" onClick={clearClassification}
+              className="h-9 border-amber-500/50 bg-amber-500/10 text-amber-400"
+              title="Remove the classification filter">
+              Needs classification ({classificationCount}) <X aria-hidden="true" />
+            </Button>
+          ) : needsReviewCount > 0 && (
             <Button
               variant={filterNeedsReview ? "default" : "outline"}
               size="sm"

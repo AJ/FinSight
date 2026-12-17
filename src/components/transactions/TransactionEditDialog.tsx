@@ -24,6 +24,7 @@ import { format } from "date-fns";
 import "@/lib/categorization/categories";
 import { categoriesFor } from "@/lib/classification/subtypeCategories";
 import { accountingTreatment } from "@/lib/classification/accountingTreatment";
+import { classificationGuidance, needsSavedClassification } from '@/lib/review/savedClassification';
 import { classificationReviewFindings, computeDialogHardReasons, editableTransactionFieldErrors, HARD_REASONS, REVIEW_REASONS, requiresClassificationReview, reviewFlagsAfterEdit, sortedForDisplay } from "@/lib/review/reviewReasons";
 import {
   parseFormDate,
@@ -85,10 +86,17 @@ export function TransactionEditDialog(props: TransactionEditDialogProps) {
   const classificationNeedsReview = requiresClassificationReview(transaction.reviewReasons);
   const forceClassify = props.mode !== 'saved' && classificationNeedsReview;
 
-  // M:N cascade (spec §3.2): offer only categories valid under the subtype.
+  // A saved subtype can be valid on its own but conflict with the category.
+  // Show it for correction without reinstating it in accounting. Never guess
+  // a replacement for an unknown label or preselect an already valid pair.
+  const evidence = transaction.legacyClassification;
+  const conflictingSubtype = props.mode === 'saved' && evidence?.unresolved && !transaction.transactionSubType
+    ? subtypes.find(subtype => subtype === evidence.subtype &&
+      !categoriesFor(subtype, currentType, transaction.sourceType).some(category => category.id === transaction.category.id))
+    : undefined;
   const currentSubType = get(
     "transactionSubType",
-    forceClassify ? undefined : transaction.transactionSubType,
+    forceClassify ? undefined : transaction.transactionSubType ?? conflictingSubtype,
   );
   const allowedCategories = currentSubType ? categoriesFor(currentSubType, currentType, transaction.sourceType) : [];
   const currentCategoryRaw = get("category", forceClassify ? "" : transaction.category.id);
@@ -258,7 +266,9 @@ export function TransactionEditDialog(props: TransactionEditDialogProps) {
         )}
         {props.mode === 'saved' && classificationNeedsReview && (
           <p className="text-sm text-muted-foreground">
-              The saved classification needs review. Correct it here if needed, or dismiss its Review flag from the transaction list if it is already correct.
+            {needsSavedClassification(transaction)
+              ? classificationGuidance(transaction)
+              : 'The saved classification needs review. Correct it here if needed, or dismiss its Review flag from the transaction list if it is already correct.'}
           </p>
         )}
         {props.mode !== 'saved' && confidenceLine && (

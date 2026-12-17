@@ -75,7 +75,7 @@ describe('useTransactionStore', () => {
     useTransactionStore.getState().clearAll();
   });
 
-  it('restores current-version debt_payment data without rerunning category migration', async () => {
+  it('keeps contradictory debt_payment evidence without counting groceries as a debt payment', async () => {
     const transaction = _makeTransaction({
       id: 'old-stored-debt', description: 'Credit Card Payment', amount: 800,
       category: makeCategory('groceries'), transactionSubType: 'purchase', sourceType: SourceType.Bank,
@@ -86,7 +86,8 @@ describe('useTransactionStore', () => {
     }));
     await useTransactionStore.persist.rehydrate();
     const restored = useTransactionStore.getState().transactions[0];
-    expect(restored.toJSON()).toEqual({ ...transaction, transactionSubType: 'debt',
+    expect(rolesOf(restored)).toEqual(['outflow']);
+    expect(restored.toJSON()).toEqual({ ...transaction, transactionSubType: undefined,
       legacyClassification: { subtype: 'debt_payment', category: 'groceries', unresolved: true },
       reviewReasons: ['invalid_subtype_category', 'classification_unresolved'],
       classificationIssue: { kind: 'unresolved', message: 'The older saved classification could not be recovered safely. Review its subtype and category.' },
@@ -95,6 +96,28 @@ describe('useTransactionStore', () => {
     useTransactionStore.getState().setSelectedIds([]);
     await useTransactionStore.persist.rehydrate();
     expect(useTransactionStore.getState().transactions[0].toJSON()).toEqual(restored.toJSON());
+  });
+
+  it('keeps bank movement but excludes conflicting purposes and unknown card spending through reload', async () => {
+    const base = makeTransaction().toJSON();
+    const rows = [
+      { id: 'unknown', sourceType: 'credit_card', type: 'debit', transactionSubType: 'emi', category: 'other' },
+      { id: 'missing', sourceType: 'credit_card', type: 'debit', transactionSubType: undefined, category: 'other' },
+      { id: 'credit', sourceType: 'bank', type: 'credit', transactionSubType: 'purchase', category: 'groceries' },
+      { id: 'debit', sourceType: 'bank', type: 'debit', transactionSubType: 'purchase', category: 'investment' },
+      { id: 'conflict', sourceType: 'bank', type: 'credit', transactionSubType: 'interest', category: 'salary' },
+    ].map(row => ({ ...base, ...row, reviewReasons: [], dismissedReviewReasons: ['classification_unresolved'] }));
+    localStorage.setItem('transaction-storage', JSON.stringify({ state: { transactions: rows }, version: 4 }));
+    await useTransactionStore.persist.rehydrate();
+    const restored = useTransactionStore.getState().transactions;
+    expect(restored.map(rolesOf)).toEqual([[], [], ['inflow'], ['outflow'], ['inflow']]);
+    for (const row of restored) {
+      expect(row.reviewReasons).toContain('classification_unresolved');
+      expect(row.dismissedReviewReasons).not.toContain('classification_unresolved');
+    }
+    useTransactionStore.getState().setSelectedIds([]);
+    await useTransactionStore.persist.rehydrate();
+    expect(useTransactionStore.getState().transactions.map(t => t.toJSON())).toEqual(restored.map(t => t.toJSON()));
   });
 
   describe('addTransactions', () => {
@@ -481,7 +504,9 @@ describe('useTransactionStore', () => {
       const { useTransactionStore: freshStore } = await import('@/lib/store/transactionStore?' + Date.now());
       const txn = freshStore.getState().transactions[0];
       expect(txn.category.id).toBe('bills');
-      expect(txn.transactionSubType).toBe('debt');
+      expect(txn.transactionSubType).toBeUndefined();
+      expect(txn.legacyClassification).toEqual({ subtype: 'bill_payment', category: 'bills', unresolved: true });
+      expect(rolesOf(txn)).toEqual([]);
       expect(txn.reviewReasons).toContain('classification_unresolved');
 
       localStorage.removeItem('transaction-storage');
@@ -538,7 +563,9 @@ describe('useTransactionStore', () => {
       const { useTransactionStore: freshStore } = await import('@/lib/store/transactionStore?' + Date.now());
       const txn = freshStore.getState().transactions[0];
       expect(txn.category.id).toBe('bills');
-      expect(txn.transactionSubType).toBe('debt');
+      expect(txn.transactionSubType).toBeUndefined();
+      expect(txn.legacyClassification).toEqual({ subtype: 'bill_payment', category: 'bills', unresolved: true });
+      expect(rolesOf(txn)).toEqual([]);
       expect(txn.reviewReasons).toContain('classification_unresolved');
       expect(freshStore.getState().bankSummaries).toEqual([]);
 

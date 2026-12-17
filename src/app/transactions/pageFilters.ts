@@ -6,6 +6,7 @@
 import type { Transaction } from "@/types";
 import { hasActiveAnomaly, needsAttention } from "@/lib/review/reviewReasons";
 import { hasRole } from "@/lib/analytics";
+import { needsSavedClassification } from "@/lib/review/savedClassification";
 
 export type TypeFilter = "all" | "income" | "expense" | "transfer";
 export type SourceFilter = "all" | "bank" | "credit_card";
@@ -17,6 +18,7 @@ export interface FilterState {
   source: SourceFilter;
   anomalyOnly: boolean;
   needsReviewOnly: boolean;
+  classificationOnly?: boolean;
 }
 
 /**
@@ -52,7 +54,8 @@ export function applyFilters(
         matchesType &&
         matchesSource &&
         matchesAnomaly &&
-        matchesNeedsReview
+        matchesNeedsReview &&
+        (!filters.classificationOnly || needsSavedClassification(t))
       );
     })
     .sort((a, b) => {
@@ -75,7 +78,8 @@ export function hasFilters(filters: FilterState): boolean {
     filters.type !== "all" ||
     filters.source !== "all" ||
     filters.anomalyOnly ||
-    filters.needsReviewOnly
+    filters.needsReviewOnly ||
+    Boolean(filters.classificationOnly)
   );
 }
 

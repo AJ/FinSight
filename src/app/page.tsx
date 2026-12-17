@@ -1,71 +1,90 @@
 'use client';
 
 import { useMemo, useEffect, useState } from 'react';
+import Link from 'next/link';
+import { Button } from '@/components/ui/button';
+import { needsSavedClassification } from '@/lib/review/savedClassification';
 import { useTransactionStore } from '@/lib/store/transactionStore';
 import { useBudgetStore } from '@/lib/store/budgetStore';
-import { useCategoryStore } from '@/lib/store/categoryStore';
 import { useSettingsStore } from '@/lib/store/settingsStore';
 import { useCreditCardStore } from '@/lib/store/creditCardStore';
 import { Card, CardContent } from '@/components/ui/card';
-import { StatCard } from '@/components/dashboard/StatCard';
 import { CategoryPieChart } from '@/components/dashboard/CategoryPieChart';
 import { TrendLineChart } from '@/components/dashboard/TrendLineChart';
 import { FinancialHealthCard } from '@/components/dashboard/FinancialHealthCard';
 import { AnomalySummaryCard } from '@/components/dashboard/AnomalySummaryCard';
 import { InsightsPanel } from '@/components/insights/InsightsPanel';
 import { RecurringPaymentsSummary } from '@/components/recurring/RecurringPaymentsSummary';
-import { TrueBalanceWidget, CreditUtilizationCard, DueDatesList } from '@/components/creditCard';
+import { NetPositionWidget, CreditUtilizationCard, DueDatesList } from '@/components/creditCard';
 import {
-  TrendingUp,
-  TrendingDown,
-  Wallet,
   CreditCard as CreditCardIcon,
+  AlertTriangle,
+  ArrowRight,
+  Wallet,
   Upload,
   BarChart3,
   Sparkles,
   PiggyBank,
+  TrendingUp,
+  Info,
 } from 'lucide-react';
 import { format } from 'date-fns';
 import { useUpload } from '@/components/layout/UploadContext';
+import { computeFlowMetrics, type FlowMetrics, type MetricRole } from '@/lib/analytics';
+import { SourceType } from '@/models/SourceType';
+import { monetaryRows, transactionMoney, formatCheckedMoney, BANK_FLOW_ROLES } from '@/lib/analytics/monetaryPresentation';
+import { MonetaryNotice } from '@/components/shared/MonetaryNotice';
 import { toast } from 'sonner';
 import { checkLLMConnection } from '@/lib/store/llmConnectionStore';
 import { useOnboardingStore } from '@/lib/store/onboardingStore';
 import { BudgetNotificationBanner } from '@/components/budget/BudgetNotificationBanner';
 import { usePersistHydrated } from '@/lib/store/usePersistHydrated';
+import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
 
-// Currency symbol icon component
-function CurrencySymbol({ symbol }: { symbol: string }) {
-  return (
-    <span className="w-5 h-5 flex items-center justify-center text-lg font-bold">
-      {symbol}
-    </span>
-  );
+function MetricInfo({ label, explanation }: { label: string; explanation: string }) {
+  const [open, setOpen] = useState(false);
+  return <TooltipProvider><Tooltip open={open} onOpenChange={setOpen}>
+    <TooltipTrigger asChild><button type="button" aria-label={`About ${label}`} onClick={() => setOpen(value => !value)}
+      className="inline-flex size-6 shrink-0 items-center justify-center rounded text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
+      <Info className="size-4" aria-hidden="true" />
+    </button></TooltipTrigger>
+    <TooltipContent className="whitespace-pre-line">{explanation}</TooltipContent>
+  </Tooltip></TooltipProvider>;
 }
 
 export default function DashboardPage() {
   const isTransactionStoreHydrated = usePersistHydrated(useTransactionStore);
   const isBudgetStoreHydrated = usePersistHydrated(useBudgetStore);
-  const isCategoryStoreHydrated = usePersistHydrated(useCategoryStore);
   const isSettingsStoreHydrated = usePersistHydrated(useSettingsStore);
   const isCreditCardStoreHydrated = usePersistHydrated(useCreditCardStore);
   const isOnboardingStoreHydrated = usePersistHydrated(useOnboardingStore);
 
   const transactions = useTransactionStore((state) => state.transactions);
-  const categories = useCategoryStore((state) => state.categories);
+  const classificationCount = useMemo(() => transactions.filter(needsSavedClassification).length, [transactions]);
+  const bankSummaries = useTransactionStore((state) => state.bankSummaries);
+  // Presence is independent of accounting contributions: transfers can legitimately yield zero.
+  const hasBankTransactions = transactions.some(transaction => transaction.sourceType === SourceType.Bank);
   const currency = useSettingsStore((state) => state.currency);
-  const initializeDefaultCategories = useCategoryStore((state) => state.initializeDefaultCategories);
+  const bankMoney = useMemo(() => {
+    const measure = (roles: readonly MetricRole[], field: keyof FlowMetrics) => {
+      const rows = monetaryRows(transactions, roles, SourceType.Bank);
+      const readiness = transactionMoney(rows, currency);
+      const times = rows.map(row => row.date.getTime());
+      const value = readiness.status === 'blocked' ? null : !rows.length ? 0
+        : computeFlowMetrics(rows, { start: new Date(times.reduce((a, b) => Math.min(a, b))), end: new Date(times.reduce((a, b) => Math.max(a, b))) }, 'bank')[field];
+      return { readiness, value, text: value === null ? 'Not available' : formatCheckedMoney(value, readiness, currency) };
+    };
+    return { ncf: measure(BANK_FLOW_ROLES, 'ncf'), inflow: measure(['inflow'], 'inflow'),
+      outflow: measure(['outflow'], 'outflow'), investment: measure(['investment'], 'investment'),
+      debt: measure(['debtPayment'], 'debtPayments') };
+  }, [transactions, currency]);
 
   // Credit card store
-  const getAllUniqueCards = useCreditCardStore((state) => state.getAllUniqueCards);
-  const hasCCData = getAllUniqueCards().length > 0;
+  const hasCCData = useCreditCardStore((state) => state.getAllUniqueCards().length > 0);
+  const hasBalanceData = bankSummaries.length > 0 || hasCCData;
 
   // Upload context
   const { openUpload } = useUpload();
-
-  useEffect(() => {
-    if (!isCategoryStoreHydrated) return;
-    initializeDefaultCategories();
-  }, [initializeDefaultCategories, isCategoryStoreHydrated]);
 
   // Check LLM connection and show toast if offline (only once)
   const [hasCheckedLLM, setHasCheckedLLM] = useState(false);
@@ -105,38 +124,44 @@ export default function DashboardPage() {
 
   // Calculate stats
   const stats = useMemo(() => {
-    if (transactions.length === 0) {
-      return { income: 0, expenses: 0, balance: 0, savingsRate: '0', period: 'No data' };
+    // Match the central dated-calculation boundary without manufacturing dates for bad rows.
+    const validTransactions = transactions.filter((t) => {
+      const d = t.date instanceof Date ? t.date : new Date(t.date);
+      return !isNaN(d.getTime());
+    });
+    if (validTransactions.length === 0) {
+      return { inflow: 0, outflow: 0, investments: 0, debtPayments: 0, netCashFlow: 0, netCashRate: null, period: 'No dated data' };
     }
 
-    const income = transactions
-      .filter((t) => t.isIncome)
-      .reduce((sum, t) => sum + t.amount, 0);
-
-    const expenses = transactions
-      .filter((t) => t.isExpense)
-      .reduce((sum, t) => sum + Math.abs(t.amount), 0);
-
-    const balance = income - expenses;
-    const savingsRate = income > 0 ? ((balance / income) * 100).toFixed(1) : '0';
-
-    const dates = transactions
+    const dates = validTransactions
       .map(t => (t.date instanceof Date ? t.date : new Date(t.date)))
-      .filter(d => !isNaN(d.getTime()))
       .sort((a, b) => a.getTime() - b.getTime());
     const firstDate = dates[0];
     const lastDate = dates[dates.length - 1];
+
+    // Investments and debt payments are included components of full bank outflow, not extra deductions.
+    const usable = monetaryRows(validTransactions, BANK_FLOW_ROLES, SourceType.Bank);
+    const readiness = transactionMoney(usable, currency);
+    const metrics = readiness.status === 'blocked' ? null : computeFlowMetrics(validTransactions, { start: firstDate, end: lastDate }, 'bank');
+    if (!metrics) return { inflow: 0, outflow: 0, investments: 0, debtPayments: 0, netCashFlow: 0,
+      netCashRate: null, period: `${format(firstDate, 'MMM yyyy')} - ${format(lastDate, 'MMM yyyy')}` };
+    const inflow = metrics.inflow;
+    const outflow = metrics.outflow;
+    const investments = metrics.investment;
+    const debtPayments = metrics.debtPayments;
+    const netCashFlow = metrics.ncf;
+    const netCashRate = metrics.inflow > 0 ? (metrics.ncf / metrics.inflow) * 100 : null;
+
     const period = firstDate && lastDate
       ? `${format(firstDate, 'MMM yyyy')} - ${format(lastDate, 'MMM yyyy')}`
       : 'All time';
 
-    return { income, expenses, balance, savingsRate, period };
-  }, [transactions]);
+    return { inflow, outflow, investments, debtPayments, netCashFlow, netCashRate, period };
+  }, [transactions, currency]);
 
   const isReady =
     isTransactionStoreHydrated &&
     isBudgetStoreHydrated &&
-    isCategoryStoreHydrated &&
     isSettingsStoreHydrated &&
     isCreditCardStoreHydrated &&
     isOnboardingStoreHydrated;
@@ -201,7 +226,7 @@ export default function DashboardPage() {
 
   // Dashboard with data
   return (
-    <div className="flex-1 overflow-y-auto">
+    <div className="min-w-0 flex-1 overflow-y-auto">
       {/* Page Header */}
       <div className="border-b border-border bg-card">
         <div className="px-6 py-4">
@@ -213,66 +238,129 @@ export default function DashboardPage() {
       </div>
 
       {/* Main Content */}
-      <div className="p-6 space-y-6">
+      <div className="@container space-y-6 p-6">
+        {classificationCount > 0 && (
+          <section aria-labelledby="classification-heading"
+            className="grid grid-cols-[auto_1fr] items-start gap-3 rounded-lg border border-amber-500/35 bg-amber-500/10 p-4 @min-[44rem]:grid-cols-[auto_1fr_auto]">
+            <AlertTriangle className="mt-0.5 size-5 text-amber-400" aria-hidden="true" />
+            <div>
+              <h2 id="classification-heading" className="font-semibold text-amber-400">
+                {classificationCount === 1 ? '1 saved transaction needs classification' : `${classificationCount} saved transactions need classification`}
+              </h2>
+              <p className="mt-1 text-sm">
+                {classificationCount === 1 ? 'This transaction is' : 'These transactions are'} excluded from spending and income totals. Bank deposits and payments still count toward cash flow.
+              </p>
+            </div>
+            <Button asChild className="col-start-2 justify-self-start self-center @min-[44rem]:col-start-3">
+              <Link href="/transactions?classification=needed">View transactions <ArrowRight aria-hidden="true" /></Link>
+            </Button>
+          </section>
+        )}
         {/* Budget Notification Banner */}
         <BudgetNotificationBanner />
 
-        {/* Financial Health Card */}
-        <FinancialHealthCard />
+        {/* Keep the health and cash-flow cards readable beside narrow navigation. */}
+        {hasBankTransactions ? (
+        <div className="grid min-w-0 grid-cols-1 gap-4 @min-[48rem]:grid-cols-[30%_1fr]">
+          {/* Health Score — left column, ~30% */}
+          <FinancialHealthCard />
 
-        {/* Stats Cards */}
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-          <StatCard
-            title="Total Income"
-            value={stats.income}
-            icon={<TrendingUp className="w-5 h-5" />}
-            trend="positive"
-          />
-          <StatCard
-            title="Total Expenses"
-            value={stats.expenses}
-            icon={<TrendingDown className="w-5 h-5" />}
-            trend="negative"
-          />
-          <StatCard
-            title="Net Balance"
-            value={stats.balance}
-            icon={<Wallet className="w-5 h-5" />}
-            trend={stats.balance >= 0 ? 'positive' : 'negative'}
-          />
-          <StatCard
-            title="Savings Rate"
-            value={`${stats.savingsRate}%`}
-            icon={<CurrencySymbol symbol={currency.symbol} />}
-            trend="neutral"
-            isPercentage
-          />
+          {/* Hero cards — right column, ~70% */}
+          <div className="@container flex min-w-0 flex-col gap-2.5 h-full">
+            {/* Net Cash Flow — full width of right column */}
+            <div className="bg-card rounded-lg border border-border p-5">
+              <div className="flex items-center gap-2 mb-1">
+                <span className="text-xs text-muted-foreground uppercase tracking-wider">Net Cash Flow</span>
+                <MetricInfo label="Net Cash Flow" explanation="Bank net cash flow = Inflow − Outflow. Investments and debt payments are already included in Outflow; they are not subtracted again. Own-account transfers are excluded." />
+              </div>
+              <div className="flex min-w-0 flex-wrap items-baseline gap-4">
+                <span className="max-w-full break-all text-3xl font-bold text-foreground">{bankMoney.ncf.text}</span>
+                <span className="text-sm font-semibold text-primary">{stats.netCashRate === null ? 'Net cash rate unavailable' : `${stats.netCashRate.toFixed(1)}% net cash rate`}</span>
+                {stats.netCashRate === null && <MetricInfo label="Net cash rate" explanation="Net cash rate is bank net cash flow divided by bank inflow. It requires positive bank inflow and compatible, valid billed amounts." />}
+              </div>
+              <MonetaryNotice readiness={bankMoney.ncf.readiness} />
+            </div>
+            {/* Inflow | Outflow */}
+            <div className="grid grid-cols-1 gap-2.5 @min-[28rem]:grid-cols-2">
+              <div className="bg-card rounded-lg border border-border p-4">
+                <div className="flex items-center gap-2 mb-1.5">
+                  <span className="text-xs text-muted-foreground uppercase tracking-wider">Inflow</span>
+                  <MetricInfo label="Inflow" explanation={'Bank receipts include earnings, borrowing, refunds, cashback and investment proceeds. Own-account transfers and card credits are excluded.\n\nIncome includes bank transactions classified as earnings, interest received or dividends. Borrowing, refunds, cashback and whole investment or lending repayments are not income. Gains or interest bundled into those repayments are not calculated separately.'} />
+                </div>
+                <span className="text-2xl font-bold text-emerald-500">{bankMoney.inflow.text}</span>
+                <MonetaryNotice readiness={bankMoney.inflow.readiness} />
+              </div>
+              <div className="bg-card rounded-lg border border-border p-4">
+                <div className="flex items-center gap-2 mb-1.5">
+                  <span className="text-xs text-muted-foreground uppercase tracking-wider">Outflow</span>
+                  <MetricInfo label="Outflow" explanation="All included bank payments, including purchases, charges, ATM withdrawals, investments and debt payments. Refunds and bank cashback are receipts, not deductions from Outflow. Own-account transfers and card activity are excluded." />
+                </div>
+                <span className="text-2xl font-bold text-red-500">{bankMoney.outflow.text}</span>
+                <MonetaryNotice readiness={bankMoney.outflow.readiness} />
+              </div>
+            </div>
+            {/* Investments | Debt Payments — flex-1 to fill remaining height */}
+            <div className="grid flex-1 grid-cols-1 gap-2.5 @min-[28rem]:grid-cols-2">
+              <div className="bg-card rounded-lg border border-border p-4">
+                <div className="flex items-center gap-2 mb-1.5">
+                  <span className="text-xs text-muted-foreground uppercase tracking-wider">Investments</span>
+                  <MetricInfo label="Investments" explanation="Bank payments classified as investments. Included in Outflow, not an additional deduction from net cash flow. Returned investment capital is a bank receipt." />
+                </div>
+                <span className="text-2xl font-bold text-blue-500">{bankMoney.investment.text}</span>
+                <MonetaryNotice readiness={bankMoney.investment.readiness} />
+                <p className="text-sm text-muted-foreground">Included in Outflow</p>
+              </div>
+              <div className="bg-card rounded-lg border border-border p-4">
+                <div className="flex items-center gap-2 mb-1.5">
+                  <span className="text-xs text-muted-foreground uppercase tracking-wider">Debt Payments</span>
+                  <MetricInfo label="Debt Payments" explanation="Bank repayments of borrowing and credit-card bills. Included in Outflow, not an additional deduction from net cash flow or new card spending." />
+                </div>
+                <span className="text-2xl font-bold text-amber-500">{bankMoney.debt.text}</span>
+                <MonetaryNotice readiness={bankMoney.debt.readiness} />
+                <p className="text-sm text-muted-foreground">Included in Outflow</p>
+              </div>
+            </div>
+          </div>
         </div>
+        ) : (
+          <section aria-label="Bank cash flow" className="flex flex-wrap items-center justify-between gap-4 rounded-lg border border-border bg-card px-5 py-4">
+            <div>
+              <h2 className="text-base font-semibold">Bank cash flow</h2>
+              <p className="text-sm text-muted-foreground">Import a bank statement to see bank cash flow.</p>
+            </div>
+            <button type="button" onClick={openUpload}
+              className="inline-flex min-h-11 items-center gap-2 rounded-md border border-border px-4 py-2 text-sm font-medium hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
+              <Upload className="size-4" aria-hidden="true" />Import bank statement
+            </button>
+          </section>
+        )}
 
         {/* Charts */}
-        <div className="grid lg:grid-cols-2 gap-6">
+        <div className={hasBankTransactions ? 'grid lg:grid-cols-2 gap-6' : 'grid gap-6'}>
           <CategoryPieChart
             transactions={transactions}
-            categories={categories}
           />
-          <TrendLineChart transactions={transactions} />
+          {hasBankTransactions && <TrendLineChart transactions={transactions} />}
         </div>
 
-        {/* Credit Card Widgets */}
-        <div>
-          <h2 className="text-lg font-semibold flex items-center gap-2 mb-4">
-            <CreditCardIcon className="w-5 h-5" />
-            Credit Cards
+        {/* Recorded balances and credit widgets */}
+        <section aria-labelledby="balances-and-credit-heading" className="@container">
+          <h2 id="balances-and-credit-heading" className="text-lg font-semibold flex items-center gap-2 mb-4">
+            <Wallet className="w-5 h-5" aria-hidden="true" />
+            Balances &amp; Credit
           </h2>
 
-          {hasCCData ? (
-            <div className="grid md:grid-cols-3 gap-4">
-              <TrueBalanceWidget />
-              <CreditUtilizationCard />
-              <DueDatesList />
-            </div>
-          ) : (
-            <Card className="border-dashed border-border">
+          {/* Reserve 20rem per widget plus the gaps using the width beside the sidebar. */}
+          <div className={hasBalanceData ? 'grid grid-cols-1 gap-4 @min-[41rem]:grid-cols-2 @min-[62rem]:grid-cols-3' : 'grid grid-cols-1 gap-4'}>
+            {/* The widget handles missing/unknown bank balances; card data is not its prerequisite. */}
+            {hasBalanceData && <NetPositionWidget />}
+            {hasCCData ? (
+              <>
+                <CreditUtilizationCard />
+                <DueDatesList />
+              </>
+            ) : (
+            <Card className={`border-dashed border-border${hasBalanceData ? ' @min-[62rem]:col-span-2' : ''}`}>
               <CardContent className="py-8 text-center">
                 <CreditCardIcon className="w-10 h-10 mx-auto mb-3 text-muted-foreground" />
                 <p className="text-muted-foreground mb-4">
@@ -287,8 +375,9 @@ export default function DashboardPage() {
                 </button>
               </CardContent>
             </Card>
-          )}
-        </div>
+            )}
+          </div>
+        </section>
 
         {/* Recurring Payments Summary */}
         <RecurringPaymentsSummary />

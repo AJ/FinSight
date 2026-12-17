@@ -516,6 +516,15 @@ test('incompatible saved category is shown as invalid rather than hidden or acce
   await expect(page.getByRole('button', { name: 'Save', exact: true })).toBeDisabled();
   await page.locator('#edit-category').selectOption('other');
   await expect(page.getByRole('button', { name: 'Save', exact: true })).toBeEnabled();
+  await page.getByRole('button', { name: 'Save', exact: true }).click();
+  await page.reload();
+  await page.getByRole('button', { name: 'Edit Invalid saved category', exact: true }).click();
+  await expect(page.locator('#edit-subtype')).toHaveValue('purchase');
+  await expect(page.locator('#edit-category')).toHaveValue('other');
+  expect(await getTransactionsFromStorage(page)).toMatchObject([{
+    transactionSubType: 'purchase', category: 'other', categorizedBy: 'manual', reviewReasons: [],
+    legacyClassification: { subtype: 'purchase', category: 'cc_bill_payment', unresolved: false },
+  }]);
 });
 
 test('storage failure cannot silently dismiss either kind of flag', async ({ page, context }) => {

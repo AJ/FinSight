@@ -17,6 +17,7 @@ import { toast } from 'sonner';
 import { formatDate } from '@/lib/dateFormatter';
 import { formatCurrency } from '@/lib/currencyFormatter';
 import { findDuplicateMatches } from '@/lib/anomaly/detector';
+import { classificationExplanation, classificationGuidance, needsSavedClassification } from '@/lib/review/savedClassification';
 
 interface TransactionFlagsProps {
   transaction: Transaction;
@@ -30,7 +31,8 @@ const notificationStyle = {
 };
 
 /** Identical hierarchy, state label and contextual footer actions for both flags. */
-function FlagDetails({ label, dismissed, requiresEdit = false, onAction, onEdit, error, actionLabel, explanation: customExplanation, onCloseAutoFocus, children }: {
+function FlagDetails({ label, heading, dismissed, requiresEdit = false, onAction, onEdit, error, actionLabel, explanation: customExplanation, onCloseAutoFocus, children }: {
+  heading?: string;
   onCloseAutoFocus?: (event: Event) => void;
   label: string; dismissed: boolean; requiresEdit?: boolean; onAction: () => void; onEdit: () => void;
   error: string | null; actionLabel?: string; explanation?: string; children: ReactNode;
@@ -43,7 +45,7 @@ function FlagDetails({ label, dismissed, requiresEdit = false, onAction, onEdit,
     <PopoverContent onCloseAutoFocus={onCloseAutoFocus} align="end" className="w-80 max-w-[calc(100vw-2rem)] max-h-[var(--radix-popover-content-available-height)] overflow-y-auto space-y-3 whitespace-normal text-sm"
       aria-label={`${label} details`}>
       <div className="flex items-center justify-between gap-3">
-        <h3 className="font-semibold">{label}</h3>
+        <h3 className={cn("font-semibold", heading && 'text-amber-400')}>{heading ?? label}</h3>
         <span className="text-xs text-muted-foreground">{dismissed ? 'Dismissed' : 'Active'}</span>
       </div>
       <p className="text-muted-foreground">{explanation}</p>
@@ -73,6 +75,8 @@ export function ReviewFlag({ transaction, onEdit, onChange, children, context = 
   const dismissed = !reasons.some(reason => transaction.reviewReasons.includes(reason));
   if (!reasons.length) return null;
   const requiresEdit = reviewFlagDismissalError(transaction, context) !== null;
+  const classification = context === 'saved' && needsSavedClassification(transaction);
+  const details = classification ? reasons.filter(reason => reason !== 'classification_unresolved') : reasons;
   return (
     <Popover open={open} onOpenChange={next => { setOpen(next); setError(null); }}>
       <PopoverTrigger asChild>
@@ -87,15 +91,18 @@ export function ReviewFlag({ transaction, onEdit, onChange, children, context = 
         </Badge>
       </PopoverTrigger>
       <FlagDetails label="Review" dismissed={dismissed} requiresEdit={!dismissed && requiresEdit} error={error}
+        heading={classification ? 'Classification needed' : undefined}
+        explanation={classification ? classificationExplanation(transaction) : undefined}
         onEdit={() => { setOpen(false); onEdit(); }} onAction={() => {
           if (!dismissed && requiresEdit) { setOpen(false); onEdit(); return; }
           try { onChange(!dismissed, transaction); setError(null); }
           catch (cause) { setError(cause instanceof Error ? cause.message : 'The flag could not be updated.'); }
         }}>
-        {transaction.classificationIssue && <p className="break-words text-muted-foreground">{transaction.classificationIssue.message}</p>}
+        {classification ? <p>{classificationGuidance(transaction)}</p>
+          : transaction.classificationIssue && <p className="break-words text-muted-foreground">{transaction.classificationIssue.message}</p>}
         {children}
-        <ul className="list-disc space-y-2 pl-4">
-          {reasons.map(reason => <li key={reason}>
+        {details.length > 0 && <ul className="list-disc space-y-2 pl-4">
+          {details.map(reason => <li key={reason}>
             <p className="font-medium">{REVIEW_REASONS[reason].label}</p>
             <p className="mt-1 text-muted-foreground">{reviewReasonHint(reason)}</p>
             {reason === 'date_interpretation_uncertain' && <dl className="mt-2 space-y-1 text-muted-foreground">
@@ -104,7 +111,7 @@ export function ReviewFlag({ transaction, onEdit, onChange, children, context = 
               <div><dt className="inline">Date check: </dt><dd className="inline">Inconclusive</dd></div>
             </dl>}
           </li>)}
-        </ul>
+        </ul>}
       </FlagDetails>
     </Popover>
   );
