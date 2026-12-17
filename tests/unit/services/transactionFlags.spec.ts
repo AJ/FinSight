@@ -1,4 +1,6 @@
 import { beforeEach, expect, it } from 'vitest';
+import { savedEditOf } from '@tests/unit/savedEditOf';
+import { detectAnomalies } from '@/lib/anomaly/detector';
 import { makeTransaction } from '@tests/unit/factories';
 import { activeAnomalyTypes, buildReviewFlagChange, clearImportDuplicateFinding, duplicateConcernIsActive, hasActiveAnomaly } from '@/lib/review/reviewReasons';
 import { useTransactionStore } from '@/lib/store/transactionStore';
@@ -141,11 +143,13 @@ it('saved Review and other Anomaly controls leave the duplicate concern alone', 
 });
 
 it('editing a saved row retains its duplicate acknowledgement', () => {
-  const original = row().cloneWith({ reviewReasons: [],
-    anomalyTypes: [AnomalyType.Duplicate], anomalyDetails: { duplicateOf: 'peer' } });
-  useTransactionStore.setState({ transactions: [original] });
-  useTransactionStore.getState().setDuplicateConcernDismissed(original.id, true, original);
-  useTransactionStore.getState().updateTransaction(original.id, { merchant: 'Corrected merchant' });
+  const first = row().cloneWith({ reviewReasons: [] });
+  const pair = detectAnomalies([first, first.cloneWith({ id: 'peer' })]);
+  useTransactionStore.setState({ transactions: pair });
+  useTransactionStore.getState().setDuplicateConcernDismissed(first.id, true, pair[0]);
+  const acknowledged = useTransactionStore.getState().transactions[0];
+  useTransactionStore.getState().editTransaction(acknowledged, { ...savedEditOf(acknowledged), category: 'shopping' });
+  expect(useTransactionStore.getState().transactions[0].category.id).toBe('shopping');
   const edited = useTransactionStore.getState().transactions[0];
   expect(edited.dismissedAnomalyTypes).toEqual([AnomalyType.Duplicate]);
   expect(edited.dismissedReviewReasons).not.toContain('fingerprint_collision');

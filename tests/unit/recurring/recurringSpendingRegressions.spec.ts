@@ -4,7 +4,7 @@ import { spendingEvents } from '../analytics/spendingEventFixture';
 import { useRecurringStore } from '@/lib/store/recurringStore';
 import { makeTransaction } from '../factories';
 import { useTransactionStore } from '@/lib/store/transactionStore';
-import { savedEditOf } from '@/lib/services/transactionEdit';
+import { savedEditOf } from '@tests/unit/savedEditOf';
 
 beforeEach(() => {
   vi.useFakeTimers({ now: new Date(2026, 9, 26, 12) });

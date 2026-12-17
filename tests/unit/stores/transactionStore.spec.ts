@@ -1,6 +1,8 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { useTransactionStore } from '@/lib/store/transactionStore';
-import { CategorizedBy, SourceType, type Transaction } from '@/types';
+import { savedEditOf } from '@tests/unit/savedEditOf';
+import { selectBankBalance } from '@/lib/statements/statementDates';
+import { CategorizedBy, SourceType } from '@/types';
 import { makeTransaction as _makeTransaction, makeCategory } from '@tests/unit/factories';
 import { rolesOf } from '@/lib/analytics/routing';
 import { useSettingsStore } from '@/lib/store/settingsStore';
@@ -20,10 +22,12 @@ describe('useTransactionStore', () => {
     useTransactionStore.getState().addBankSummary({ ...base, id: 'october', statementDate: '2025-12-10',
       statementPeriodStart: '2025-10-01', statementPeriodEnd: '2025-10-31', closingBalance: 800 });
     await useTransactionStore.persist.rehydrate();
-    expect(useTransactionStore.getState().getMostRecentBalance()).toEqual({ closing: 1000, date: new Date(2025, 10, 30) });
+    const selected = selectBankBalance(useTransactionStore.getState().bankSummaries);
+    expect(selected.statement?.closingBalance).toBe(1000);
+    expect(selected.evidence.date).toEqual(new Date(2025, 10, 30));
     expect(useTransactionStore.getState().bankSummaries.map(s => s.statementDate)).toEqual(['2025-12-05', '2025-12-10']);
     useTransactionStore.setState(state => ({ bankSummaries: [...state.bankSummaries].reverse() }));
-    expect(useTransactionStore.getState().getMostRecentBalance()?.closing).toBe(1000);
+    expect(selectBankBalance(useTransactionStore.getState().bankSummaries).statement?.closingBalance).toBe(1000);
   });
   it('loads persisted USD settings before transaction restoration on a fresh module load', async () => {
     const settings = localStorage.getItem('settings-storage');
@@ -117,7 +121,9 @@ describe('useTransactionStore', () => {
         _makeTransaction({ id: 'card-source', description: 'Card purchase', sourceType: SourceType.CreditCard }),
       ];
       useTransactionStore.getState().addTransactions(transactions);
-      useTransactionStore.getState().updateTransaction('card-source', { description: 'Reviewed card purchase' });
+      const card = useTransactionStore.getState().transactions[1];
+      useTransactionStore.getState().editTransaction(card, { ...savedEditOf(card), description: 'Reviewed card purchase' });
+      expect(useTransactionStore.getState().transactions[1].description).toBe('Reviewed card purchase');
       const expected = useTransactionStore.getState().transactions.map(t => t.toJSON());
       await useTransactionStore.persist.rehydrate();
       expect(useTransactionStore.getState().transactions.map(t => t.toJSON())).toEqual(expected);
@@ -162,26 +168,33 @@ describe('useTransactionStore', () => {
     });
   });
 
-  describe('updateTransaction', () => {
-    it.each([undefined, null, '', 'unknown'])('rejects an explicit invalid source replacement %s without applying other edits', (source) => {
-      useTransactionStore.getState().addTransactions([makeTransaction('source-edit')]);
-      const before = useTransactionStore.getState();
-      const persistedBefore = localStorage.getItem('transaction-storage');
-      expect(() => before.updateTransaction('source-edit', {
-        sourceType: source as SourceType, description: 'Must not be applied',
-      })).toThrow('Transaction source must be "bank" or "credit_card"');
-      expect(useTransactionStore.getState()).toBe(before);
-      expect(localStorage.getItem('transaction-storage')).toBe(persistedBefore);
+  describe('saved edits', () => {
+    it('persists corrected fields while retaining source, merchant, balance, advisories and unrelated rows', async () => {
+      const first = makeTransaction('keep', 100, 'Keep');
+      const second = _makeTransaction({ id: 'change', transactionSubType: 'purchase',
+        description: 'Original', merchant: 'Store', reviewReasons: ['low_confidence'] }).cloneWith({ balance: 50000 });
+      useTransactionStore.getState().addTransactions([first, second]);
+      const [other, saved] = useTransactionStore.getState().transactions;
+      const before = other.toJSON();
+      const date = new Date('2025-03-20T10:00:00Z');
+      const draft = { ...savedEditOf(saved), amount: 7500, description: 'Changed', date,
+        sourceType: SourceType.CreditCard, merchant: 'Ignored', balance: 1 };
+      useTransactionStore.getState().editTransaction(saved, draft);
+      await useTransactionStore.persist.rehydrate();
+      const [unchanged, edited] = useTransactionStore.getState().transactions;
+      expect(unchanged.toJSON()).toEqual(before);
+      expect(edited.toJSON()).toMatchObject({ amount: 7500, description: 'Changed', date: date.toISOString(),
+        sourceType: SourceType.Bank, balance: 50000, merchant: 'Store', reviewReasons: ['low_confidence'] });
     });
 
-    it('accepts an explicit valid source replacement', () => {
-      useTransactionStore.getState().addTransactions([makeTransaction('valid-source-edit')]);
-      const original = useTransactionStore.getState().transactions[0].toJSON();
-      useTransactionStore.getState().updateTransaction('valid-source-edit', { sourceType: SourceType.CreditCard });
-      expect(useTransactionStore.getState().transactions[0].toJSON()).toEqual({ ...original, sourceType: SourceType.CreditCard });
+    it('rejects a save after deletion without recreating the missing row', () => {
+      const missing = makeTransaction('missing');
+      expect(() => useTransactionStore.getState().editTransaction(missing,
+        { ...savedEditOf(missing), category: 'dining' })).toThrow(/no longer exists/);
+      expect(useTransactionStore.getState().transactions).toEqual([]);
     });
 
-    it('loads legacy source-less rows without rewriting or assigning bank roles, and permits unrelated edits', async () => {
+    it('loads legacy source-less rows without rewriting or assigning bank roles, and rejects edits until a source is known', async () => {
       const legacy = makeTransaction('legacy-source').cloneWith({ sourceType: undefined }).toJSON();
       const persisted = JSON.stringify({ state: { transactions: [legacy], bankSummaries: [] }, version: 4 });
       localStorage.setItem('transaction-storage', persisted);
@@ -190,106 +203,9 @@ describe('useTransactionStore', () => {
       expect(restored.sourceType).toBeUndefined();
       expect(rolesOf(restored)).toEqual([]);
       expect(localStorage.getItem('transaction-storage')).toBe(persisted);
-      useTransactionStore.getState().updateTransaction('legacy-source', { description: 'Legacy correction' });
-      expect(useTransactionStore.getState().transactions[0].sourceType).toBeUndefined();
-    });
-
-    it('updates description on matching transaction', () => {
-      useTransactionStore.getState().addTransactions([makeTransaction('upd-1')]);
-      useTransactionStore.getState().updateTransaction('upd-1', { description: 'Updated' });
-      expect(useTransactionStore.getState().transactions[0].description).toBe('Updated');
-    });
-
-    it('resolves category from string ID', () => {
-      useTransactionStore.getState().addTransactions([makeTransaction('upd-2')]);
-      // Production code resolves string category IDs via typeof check at runtime
-      useTransactionStore.getState().updateTransaction('upd-2', { category: 'dining' } as unknown as Partial<Transaction>);
-      expect(useTransactionStore.getState().transactions[0].category.id).toBe('dining');
-    });
-
-    it('resolves category from Category instance', () => {
-      useTransactionStore.getState().addTransactions([makeTransaction('upd-3')]);
-      useTransactionStore.getState().updateTransaction('upd-3', { category: makeCategory('groceries') });
-      expect(useTransactionStore.getState().transactions[0].category.id).toBe('groceries');
-    });
-
-    it('preserves fields not in updates', () => {
-      useTransactionStore.getState().addTransactions([makeTransaction('upd-4', 500, 'Original')]);
-      useTransactionStore.getState().updateTransaction('upd-4', { description: 'Changed' });
-      const txn = useTransactionStore.getState().transactions[0];
-      expect(txn.amount).toBe(500);
-      expect(txn.description).toBe('Changed');
-    });
-
-    it('leaves non-matching transactions unchanged', () => {
-      useTransactionStore.getState().addTransactions([
-        makeTransaction('upd-5', 100, 'Keep'),
-        makeTransaction('upd-6', 200, 'Change'),
-      ]);
-      useTransactionStore.getState().updateTransaction('upd-6', { amount: 999 });
-      expect(useTransactionStore.getState().transactions[0].amount).toBe(100);
-    });
-
-    it('updates amount', () => {
-      useTransactionStore.getState().addTransactions([makeTransaction('upd-amt')]);
-      useTransactionStore.getState().updateTransaction('upd-amt', { amount: 7500 });
-      expect(useTransactionStore.getState().transactions[0].amount).toBe(7500);
-    });
-
-    it('updates date', () => {
-      useTransactionStore.getState().addTransactions([makeTransaction('upd-date')]);
-      const newDate = new Date('2025-03-20');
-      useTransactionStore.getState().updateTransaction('upd-date', { date: newDate });
-      expect(useTransactionStore.getState().transactions[0].date.getFullYear()).toBe(2025);
-    });
-
-    it('updates balance', () => {
-      useTransactionStore.getState().addTransactions([makeTransaction('upd-bal')]);
-      useTransactionStore.getState().updateTransaction('upd-bal', { balance: 50000 });
-      expect(useTransactionStore.getState().transactions[0].balance).toBe(50000);
-    });
-
-    it('updates merchant', () => {
-      useTransactionStore.getState().addTransactions([makeTransaction('upd-merch')]);
-      useTransactionStore.getState().updateTransaction('upd-merch', { merchant: 'AMAZON' });
-      expect(useTransactionStore.getState().transactions[0].merchant).toBe('AMAZON');
-    });
-
-    it('updates anomaly fields', () => {
-      useTransactionStore.getState().addTransactions([makeTransaction('upd-anom')]);
-      useTransactionStore.getState().updateTransaction('upd-anom', {
-        isAnomaly: true,
-        anomalyDismissed: true,
-      } as Partial<Transaction>);
-      const txn = useTransactionStore.getState().transactions[0];
-      expect(txn.isAnomaly).toBe(true);
-      expect(txn.anomalyDismissed).toBe(true);
-    });
-
-    it('updates categoryConfidence', () => {
-      useTransactionStore.getState().addTransactions([makeTransaction('upd-conf')]);
-      useTransactionStore.getState().updateTransaction('upd-conf', {
-        categoryConfidence: 0.95,
-      });
-      const txn = useTransactionStore.getState().transactions[0];
-      expect(txn.categoryConfidence).toBe(0.95);
-    });
-
-    it('persists reviewReasons when passed in the patch', () => {
-      // Reprocess re-categorization computes new review reasons (self_transfer_unresolved,
-      // invalid_subtype_category) and must be able to land them via updateTransaction.
-      useTransactionStore.getState().addTransactions([makeTransaction('upd-reasons')]);
-      useTransactionStore.getState().updateTransaction('upd-reasons', {
-        reviewReasons: ['invalid_subtype_category'],
-      });
-      expect(useTransactionStore.getState().transactions[0].reviewReasons).toContain('invalid_subtype_category');
-    });
-
-    it('preserves existing reviewReasons when the patch omits them', () => {
-      const seeded = _makeTransaction({ id: 'upd-keep-reasons', reviewReasons: ['low_confidence'] });
-      useTransactionStore.getState().addTransactions([seeded]);
-      useTransactionStore.getState().updateTransaction('upd-keep-reasons', { description: 'Changed' });
-      expect(useTransactionStore.getState().transactions[0].reviewReasons).toEqual(['low_confidence']);
+      expect(() => useTransactionStore.getState().editTransaction(restored,
+        { ...savedEditOf(restored), description: 'Legacy correction' })).toThrow(/source/);
+      expect(localStorage.getItem('transaction-storage')).toBe(persisted);
     });
   });
 
@@ -335,13 +251,11 @@ describe('useTransactionStore', () => {
       expect(useTransactionStore.getState().selectedIds).not.toContain('sel-2');
     });
 
-    it('selectAll selects all transaction ids', () => {
-      useTransactionStore.getState().addTransactions([
-        makeTransaction('sel-3'),
-        makeTransaction('sel-4'),
-      ]);
-      useTransactionStore.getState().selectAll();
-      expect(useTransactionStore.getState().selectedIds).toEqual(['sel-3', 'sel-4']);
+    it('selects only the supplied visible IDs and replaces a previous selection', () => {
+      useTransactionStore.getState().addTransactions([makeTransaction('a'), makeTransaction('b', 20)]);
+      useTransactionStore.getState().setSelectedIds(['a']);
+      useTransactionStore.getState().setSelectedIds(['b']);
+      expect(useTransactionStore.getState().selectedIds).toEqual(['b']);
     });
 
     it('clearSelection empties selectedIds', () => {
@@ -354,40 +268,6 @@ describe('useTransactionStore', () => {
       useTransactionStore.getState().setSelectedIds(['x', 'y']);
       expect(useTransactionStore.getState().selectedIds).toEqual(['x', 'y']);
     });
-  });
-
-  describe('updateCategory', () => {
-    it('updates category on matching transaction', () => {
-      useTransactionStore.getState().addTransactions([makeTransaction('uc-1')]);
-      useTransactionStore.getState().updateCategory('uc-1', 'dining');
-      expect(useTransactionStore.getState().transactions[0].category.id).toBe('dining');
-    });
-
-    it('is a no-op for nonexistent id', () => {
-      useTransactionStore.getState().addTransactions([makeTransaction('uc-2')]);
-      useTransactionStore.getState().updateCategory('nonexistent', 'dining');
-      expect(useTransactionStore.getState().transactions[0].category.id).toBe('shopping');
-    });
-
-    it('sets categorizedBy to Manual by default', () => {
-      useTransactionStore.getState().addTransactions([makeTransaction('uc-3')]);
-      useTransactionStore.getState().updateCategory('uc-3', 'dining');
-      expect(useTransactionStore.getState().transactions[0].categorizedBy).toBe(CategorizedBy.Manual);
-    });
-
-    it('sets categorizedBy to Rule when specified', () => {
-      useTransactionStore.getState().addTransactions([makeTransaction('uc-4')]);
-      useTransactionStore.getState().updateCategory('uc-4', 'groceries', CategorizedBy.Rule);
-      expect(useTransactionStore.getState().transactions[0].categorizedBy).toBe(CategorizedBy.Rule);
-      expect(useTransactionStore.getState().transactions[0].category.id).toBe('groceries');
-    });
-
-    it('sets categorizedBy to AI when specified', () => {
-      useTransactionStore.getState().addTransactions([makeTransaction('uc-5')]);
-      useTransactionStore.getState().updateCategory('uc-5', 'travel', CategorizedBy.AI);
-      expect(useTransactionStore.getState().transactions[0].categorizedBy).toBe(CategorizedBy.AI);
-    });
-
   });
 
   describe('getTransactionsNeedingReview', () => {
@@ -541,18 +421,6 @@ describe('useTransactionStore', () => {
       expect(transactions[0].category.id).toBe('shopping');
 
       localStorage.removeItem('transaction-storage');
-    });
-  });
-
-  describe('updateTransaction category resolution', () => {
-    it('falls back to existing category when update category is neither string nor Category', () => {
-      useTransactionStore.getState().addTransactions([makeTransaction('cat-fb')]);
-      const originalCategory = useTransactionStore.getState().transactions[0].category;
-
-      // Pass a number as category — neither string nor Category instance
-      useTransactionStore.getState().updateTransaction('cat-fb', { category: 42 } as unknown as Partial<Transaction>);
-
-      expect(useTransactionStore.getState().transactions[0].category.id).toBe(originalCategory.id);
     });
   });
 

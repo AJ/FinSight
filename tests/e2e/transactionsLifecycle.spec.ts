@@ -29,7 +29,7 @@ test.describe('Transactions lifecycle E2E', () => {
 
     const editHeading = page.getByRole('heading', { name: 'Edit Transaction' });
     const rowCount = await page.locator('tbody tr').count();
-    expect(rowCount).toBeGreaterThan(0);
+    expect(rowCount).toBe(10);
 
     // Resolve each row: open its edit dialog (the first button is the review marker),
     // confirm the forced subtype + category pick, save. Picks are direction-based.
@@ -52,13 +52,13 @@ test.describe('Transactions lifecycle E2E', () => {
     // All hard reasons resolved -> gate opens.
     await expect(confirmBtn).toBeEnabled({ timeout: 5000 });
     await confirmBtn.click();
-    await page.waitForURL('**/dashboard', { timeout: 15000 });
+    await expect(page).toHaveURL(/\/$/);
 
     // Committed rows are visible on the transactions page.
     await page.goto('/transactions');
-    await expect(page.locator('tbody tr').first()).toBeVisible({ timeout: 10000 });
-    const rows = await page.locator('tbody tr').count();
-    expect(rows).toBeGreaterThan(0);
+    // The loading/empty placeholder is also a visible table row. Wait for the
+    // actual imported rows rather than sampling before store hydration finishes.
+    await expect(page.locator('tbody tr')).toHaveCount(10);
   });
 
   test('search filters on transactions page', async ({ context, page }) => {
@@ -66,8 +66,8 @@ test.describe('Transactions lifecycle E2E', () => {
       window.localStorage.setItem('transaction-storage', JSON.stringify({
         state: {
           transactions: [
-            { id: 't1', date: '2025-01-05', description: 'Salary Credit', amount: 50000, type: 'credit', category: 'income', merchant: 'Employer', localCurrency: { code: 'INR', symbol: '₹', name: 'Indian Rupee' }, sourceType: 'bank' },
-            { id: 't2', date: '2025-01-10', description: 'Amazon Purchase', amount: -2500, type: 'debit', category: 'shopping', merchant: 'Amazon', localCurrency: { code: 'INR', symbol: '₹', name: 'Indian Rupee' }, sourceType: 'bank' },
+            { id: 't1', date: '2025-01-05', description: 'Salary Credit', amount: 50000, type: 'credit', transactionSubType: 'income', category: 'income', merchant: 'Employer', localCurrency: { code: 'INR', symbol: '₹', name: 'Indian Rupee' }, sourceType: 'bank' },
+            { id: 't2', date: '2025-01-10', description: 'Amazon Purchase', amount: 2500, type: 'debit', transactionSubType: 'purchase', category: 'shopping', merchant: 'Amazon', localCurrency: { code: 'INR', symbol: '₹', name: 'Indian Rupee' }, sourceType: 'bank' },
           ],
         },
         version: 0,
@@ -85,13 +85,13 @@ test.describe('Transactions lifecycle E2E', () => {
   });
 });
 
-test.describe('Inline Category Editing', () => {
+test.describe('Saved transaction editing', () => {
   test.beforeEach(async ({ context }) => {
     await setupTestContext(context);
     await mockCategorizationAPI(context);
   });
 
-  test('inline category editor changes category', async ({ context, page }) => {
+  test('shared transaction editor changes category', async ({ context, page }) => {
     await context.addInitScript(() => {
       window.localStorage.setItem('transaction-storage', JSON.stringify({
         state: {
@@ -100,8 +100,8 @@ test.describe('Inline Category Editing', () => {
               id: 't-cat-1',
               date: '2025-01-05',
               description: 'BigBasket Grocery',
-              amount: -1500,
-              type: 'debit',
+              amount: 1500,
+              type: 'debit', transactionSubType: 'purchase',
               category: 'other',
               merchant: 'BigBasket',              localCurrency: { code: 'INR', symbol: '₹', name: 'Indian Rupee' },
               sourceType: 'bank',
@@ -115,21 +115,12 @@ test.describe('Inline Category Editing', () => {
     await page.goto('/transactions');
     await expect(page.getByText('BigBasket Grocery')).toBeVisible({ timeout: 10000 });
 
-    // The InlineCategoryEditor renders a button containing the category name
-    const categoryButton = page.getByRole('button', { name: /Other/i });
-    await expect(categoryButton).toBeVisible({ timeout: 5000 });
-    await categoryButton.click();
-
-    // Popover opens with category options — select 'Groceries'
-    const groceriesOption = page.getByRole('button', { name: /^Groceries$/i });
-    await expect(groceriesOption).toBeVisible({ timeout: 5000 });
-    await groceriesOption.click();
-
-    // Wait for popover to close, then verify the table's category button shows 'Groceries'
-    const tableCategoryButton = page.getByRole('table').getByRole('button', { name: /Groceries/i });
-    await expect(tableCategoryButton).toBeVisible({ timeout: 5000 });
-    // The old 'Other' button should no longer be present in the table
-    await expect(page.getByRole('table').getByRole('button', { name: /^Other$/i })).not.toBeVisible({ timeout: 5000 });
+    await page.getByRole('button', { name: 'Edit BigBasket Grocery', exact: true }).click();
+    await page.locator('#edit-category').selectOption('groceries');
+    await page.getByRole('button', { name: 'Save', exact: true }).click();
+    await expect(page.getByRole('dialog')).toBeHidden();
+    await expect(page.getByRole('table').getByText('Groceries', { exact: true })).toBeVisible();
+    await expect(page.getByRole('table').getByText('Other', { exact: true })).toHaveCount(0);
   });
 
   test('category change persists after reload', async ({ context, page }) => {
@@ -144,8 +135,8 @@ test.describe('Inline Category Editing', () => {
                 id: 't-cat-1',
                 date: '2025-01-05',
                 description: 'BigBasket Grocery',
-                amount: -1500,
-                type: 'debit',
+                amount: 1500,
+                type: 'debit', transactionSubType: 'purchase',
                 category: 'other',
                 merchant: 'BigBasket',                localCurrency: { code: 'INR', symbol: '₹', name: 'Indian Rupee' },
                 sourceType: 'bank',
@@ -160,22 +151,15 @@ test.describe('Inline Category Editing', () => {
     await page.goto('/transactions');
     await expect(page.getByText('BigBasket Grocery')).toBeVisible({ timeout: 10000 });
 
-    // Change category from 'Other' to 'Groceries'
-    const categoryButton = page.getByRole('button', { name: /Other/i });
-    await expect(categoryButton).toBeVisible({ timeout: 5000 });
-    await categoryButton.click();
-
-    const groceriesOption = page.getByRole('button', { name: /^Groceries$/i });
-    await expect(groceriesOption).toBeVisible({ timeout: 5000 });
-    await groceriesOption.click();
-
-    // Wait for the table's category button to reflect the change
-    const tableCategoryButton = page.getByRole('table').getByRole('button', { name: /Groceries/i });
-    await expect(tableCategoryButton).toBeVisible({ timeout: 5000 });
+    await page.getByRole('button', { name: 'Edit BigBasket Grocery', exact: true }).click();
+    await page.locator('#edit-category').selectOption('groceries');
+    await page.getByRole('button', { name: 'Save', exact: true }).click();
+    await expect(page.getByRole('dialog')).toBeHidden();
+    await expect(page.getByRole('table').getByText('Groceries', { exact: true })).toBeVisible();
 
     // Reload and verify persistence
     await page.reload();
     await expect(page.getByText('BigBasket Grocery')).toBeVisible({ timeout: 10000 });
-    await expect(page.getByRole('table').getByRole('button', { name: /Groceries/i })).toBeVisible({ timeout: 5000 });
+    await expect(page.getByRole('table').getByText('Groceries', { exact: true })).toBeVisible({ timeout: 5000 });
   });
 });

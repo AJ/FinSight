@@ -1,12 +1,16 @@
 import { describe, it, expect } from 'vitest';
-import { computeDialogHardReasons, MIN_DATE, maxAllowedDate, type DialogFormState } from '@/components/review/reviewEditDialogCompanion';
+import { computeDialogHardReasons, type DialogFormState } from '@/lib/review/reviewReasons';
+import { MIN_DATE, maxAllowedDate } from '@/lib/validation/transactionEditDates';
 import '@/lib/categorization/categories';
+import { SourceType } from '@/models/SourceType';
 
 // A clean, fully-valid debit purchase. Every test spreads this and mutates one field
 // so the assertions isolate the exact condition under test.
 const clean = (): DialogFormState => ({
   type: 'debit',
+  sourceType: SourceType.Bank,
   amount: 100,
+  description: 'Merchant',
   date: new Date('2026-01-15'),
   transactionSubType: 'purchase',
   categoryId: 'groceries',
@@ -16,7 +20,39 @@ const clean = (): DialogFormState => ({
   hasSelfTransferUnresolved: false,
 });
 
+describe('unresolved purpose Save gate', () => {
+  it('blocks until both explicit selections are valid', () => {
+    const unresolved = { ...clean(), hasClassificationUnresolved: true, isForcedSelection: true, transactionSubType: undefined, categoryId: '' };
+    expect(computeDialogHardReasons(unresolved)).toEqual(['classification_unresolved']);
+    expect(computeDialogHardReasons({ ...unresolved, transactionSubType: 'purchase' })).toEqual(['classification_unresolved']);
+    expect(computeDialogHardReasons({ ...unresolved, transactionSubType: 'purchase', categoryId: 'groceries' })).toEqual([]);
+    expect(computeDialogHardReasons({ ...unresolved, transactionSubType: 'purchase', categoryId: 'income' })).toContain('invalid_subtype_category');
+  });
+});
+
 describe('computeDialogHardReasons (validate-before-save, spec §6.3)', () => {
+  it.each([
+    [SourceType.Bank, 'debit', 'debt', 'cc_bill_payment', true],
+    [SourceType.Bank, 'credit', 'debt', 'cc_bill_payment', false],
+    [SourceType.CreditCard, 'credit', 'debt', 'cc_bill_payment', true],
+    [SourceType.CreditCard, 'debit', 'debt', 'cc_bill_payment', false],
+    [SourceType.Bank, 'credit', 'income', 'income', true],
+    [SourceType.CreditCard, 'credit', 'income', 'income', false],
+    [undefined, 'debit', 'purchase', 'shopping', false],
+  ] as const)('validates %s/%s/%s/%s without changing direction', (sourceType, type, transactionSubType, categoryId, valid) => {
+    expect(computeDialogHardReasons({ ...clean(), sourceType, type, transactionSubType, categoryId, llmConfidence: 0 }))
+      .toEqual(valid ? [] : ['invalid_subtype_category']);
+  });
+  it('accepts Investment dividends only as credits', () => {
+    const dividend = { ...clean(), transactionSubType: 'investment' as const, categoryId: 'dividends' };
+    expect(computeDialogHardReasons({ ...dividend, type: 'credit' })).toEqual([]);
+    expect(computeDialogHardReasons(dividend)).toEqual(['invalid_subtype_category']);
+  });
+
+  it.each(['credit', 'debit'] as const)('accepts Investment/Loans under %s', type => {
+    expect(computeDialogHardReasons({ ...clean(), type, transactionSubType: 'investment', categoryId: 'loans' })).toEqual([]);
+  });
+
   it('a clean, consistent row has no hard reasons', () => {
     expect(computeDialogHardReasons(clean())).toEqual([]);
   });
@@ -70,11 +106,11 @@ describe('computeDialogHardReasons (validate-before-save, spec §6.3)', () => {
     ]);
   });
 
-  it('does NOT flag invalid_subtype_category for an inferred subtype (llmConfidence 0)', () => {
+  it('validates selected categories independently of extraction confidence', () => {
     // An inferred subtype paired with a category is the inference's fault, not a combo
     // error — and the dialog's cascade only offers valid categories anyway.
     const out = computeDialogHardReasons({ ...clean(), llmConfidence: 0, categoryId: 'fees' });
-    expect(out).not.toContain('invalid_subtype_category');
+    expect(out).toContain('invalid_subtype_category');
   });
 
   // --- Classification-decision reasons (cleared by forced selection) ---
@@ -101,6 +137,10 @@ describe('computeDialogHardReasons (validate-before-save, spec §6.3)', () => {
   // --- A normal row whose field the user cleared ---
   it('flags missing_or_invalid_field when a non-forced row has its category cleared', () => {
     expect(computeDialogHardReasons({ ...clean(), categoryId: '' })).toEqual(['missing_or_invalid_field']);
+  });
+
+  it.each([{ description: '  ' }, { amount: -1 }])('blocks invalid source fields %o even with valid classification', edit => {
+    expect(computeDialogHardReasons({ ...clean(), ...edit })).toEqual(['missing_or_invalid_field']);
   });
 
   // --- Collect-all: multiple hard reasons coexist ---

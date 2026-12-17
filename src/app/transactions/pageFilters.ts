@@ -1,11 +1,11 @@
 // Pure filter / count / selection helpers for the Transactions page.
 //
-// Extracted verbatim from the page component so the filter logic can be unit-tested as
-// pure functions (no React, no store, no mocks). The component maps its state onto
-// FilterState and calls these; behavior is unchanged.
+// The component maps its state onto FilterState and calls these pure functions.
+// Income means identified earnings, not every receipt that affects bank cash flow.
 
 import type { Transaction } from "@/types";
-import { needsAttention } from "@/lib/review/reviewReasons";
+import { hasActiveAnomaly, needsAttention } from "@/lib/review/reviewReasons";
+import { hasRole } from "@/lib/analytics";
 
 export type TypeFilter = "all" | "income" | "expense" | "transfer";
 export type SourceFilter = "all" | "bank" | "credit_card";
@@ -36,13 +36,13 @@ export function applyFilters(
         filters.category === "all" || t.category.id === filters.category;
       const matchesType =
         filters.type === "all" ||
-        (filters.type === "income" && t.isIncome) ||
-        (filters.type === "expense" && t.isExpense) ||
-        (filters.type === "transfer" && t.isExcluded);
+        (filters.type === "income" && hasRole(t, "income")) ||
+        (filters.type === "expense" && hasRole(t, "spend")) ||
+        (filters.type === "transfer" && t.transactionSubType === "self_transfer");
       const matchesSource =
         filters.source === "all" || t.sourceType === filters.source;
       const matchesAnomaly =
-        !filters.anomalyOnly || (t.isAnomaly && !t.anomalyDismissed);
+        !filters.anomalyOnly || hasActiveAnomaly(t);
       const matchesNeedsReview =
         !filters.needsReviewOnly || needsAttention(t.reviewReasons);
 
@@ -64,7 +64,7 @@ export function applyFilters(
 
 /** Active (non-dismissed) anomalies — drives the anomaly filter button visibility and count. */
 export function activeAnomalyCount(transactions: Transaction[]): number {
-  return transactions.filter((t) => t.isAnomaly && !t.anomalyDismissed).length;
+  return transactions.filter(hasActiveAnomaly).length;
 }
 
 /** True when any filter is off its default — drives the "Clear" button visibility. */
@@ -88,13 +88,3 @@ export function isAllSelected(
     filtered.length > 0 && filtered.every((t) => selectedIds.includes(t.id))
   );
 }
-
-/** The default filter state — no filters active. */
-export const NO_FILTERS: FilterState = {
-  search: "",
-  category: "all",
-  type: "all",
-  source: "all",
-  anomalyOnly: false,
-  needsReviewOnly: false,
-};

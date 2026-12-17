@@ -6,27 +6,20 @@ import {
   TableCell,
   TableRow,
 } from "@/components/ui/table";
-import { Edit2, Trash2, TriangleAlert } from "lucide-react";
+import { Edit2, Trash2 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
 import { Transaction } from "@/types";
 import { formatSubType } from "@/models/Transaction";
 import { Currency } from "@/types";
-import { formatCurrency } from "@/lib/currencyFormatter";
+import { formatBilledAmount } from "@/lib/currencyFormatter";
 import { formatDate } from "@/lib/dateFormatter";
 import { CategoryBadge } from "@/components/transactions/CategoryBadge";
-import {
-  Tooltip,
-  TooltipContent,
-  TooltipProvider,
-  TooltipTrigger,
-} from "@/components/ui/tooltip";
+import { InternationalTransactionIndicator } from "@/components/transactions/InternationalTransactionIndicator";
+import { ReviewFlag } from '@/components/transactions/TransactionFlags';
 import {
   hasHardReason,
-  HARD_REASONS,
-  REVIEW_REASONS,
-  sortedForDisplay,
-  type ReviewReason,
+  shouldHideReviewClassification,
 } from "@/lib/review/reviewReasons";
 
 // All confidence fields on Transaction are 0-1. Show as a rounded percent.
@@ -50,62 +43,37 @@ interface ReviewTransactionRowProps {
   currency: Currency;
   onEdit: (id: string) => void;
   onDelete: (id: string) => void;
+  onReviewFlagChange: (dismiss: boolean, expected: Transaction) => void;
 }
 
 // Hard reasons that concern the subtype or category. When a row carries any of them,
 // both the subtype and category cells are blanked — the values are untrustworthy
 // (a guess or a conflict) and the user must re-pick them in the edit dialog. Blanked
 // uniformly, not per-reason: which specific cell is wrong isn't worth tracking.
-const SUBTYPE_CATEGORY_REASONS: ReadonlySet<ReviewReason> = new Set([
-  "subtype_direction_mismatch",
-  "subtype_inferred",
-  "invalid_subtype_category",
-  "self_transfer_unresolved",
-]);
-
 function ReviewTransactionRowInner({
   transaction,
   currency,
   onEdit,
   onDelete,
+  onReviewFlagChange,
 }: ReviewTransactionRowProps) {
-  const hasIssues = transaction.reviewReasons.length > 0;
   const hasHard = hasHardReason(transaction.reviewReasons);
-  const blankCells = transaction.reviewReasons.some((r) =>
-    SUBTYPE_CATEGORY_REASONS.has(r),
-  );
+  const blankCells = shouldHideReviewClassification(transaction.reviewReasons);
 
-  // The status indicator (Actions column) carries every reason in its tooltip.
-  const sortedReasons = sortedForDisplay(transaction.reviewReasons);
 
-  // Confidence readout for the tooltip header. Category confidence is suppressed when the row
-  // is classification-blocked (blankCells): those reasons blank the subtype/category as
-  // untrustworthy, so advertising "Category 99%" while forcing the user to re-pick it is
-  // contradictory. Verification confidence is about extraction matching, not classification,
-  // so it stays — and is now always present for scored rows (rejected rows keep their low
-  // score), so the tooltip shows the verification failure that flagged the row.
-  const verificationPct = confidencePct(transaction.verificationConfidence);
   const categoryPct = !blankCells ? confidencePct(transaction.categoryConfidence) : null;
-  const hasConfidence = !!verificationPct || !!categoryPct;
 
   return (
     <TableRow
       className={cn(
         "border-b-2",
         hasHard && "bg-amber-500/10 dark:bg-amber-500/10 border-amber-500/50",
-        // Verification-confidence grading, same scale as the tooltip (confidenceColor).
-        // Only on non-hard rows — hard reasons already get the amber background above.
-        !hasHard && transaction.verificationConfidence !== undefined &&
-          transaction.verificationConfidence < 0.5 &&
-          "border-red-400 border-dashed",
-        !hasHard && transaction.verificationConfidence !== undefined &&
-          transaction.verificationConfidence >= 0.5 &&
-          transaction.verificationConfidence < 0.85 &&
-          "border-amber-400 border-dashed",
       )}
     >
       {/* Date */}
-      <TableCell className="font-mono text-center">
+      <TableCell className={cn('font-mono text-center', transaction.reviewReasons.some(
+        reason => reason === 'date_interpretation_uncertain' || reason === 'date_unchecked',
+      ) && 'text-amber-600 dark:text-amber-400')}>
         {formatDate(transaction.date)}
       </TableCell>
 
@@ -120,6 +88,7 @@ function ReviewTransactionRowInner({
               {transaction.description}
             </div>
           )}
+          <InternationalTransactionIndicator transaction={transaction} />
         </div>
       </TableCell>
 
@@ -132,7 +101,7 @@ function ReviewTransactionRowInner({
               : "text-rose-600 dark:text-rose-400"
           }`}
         >
-          {formatCurrency(transaction.signedAmount, currency)}
+          {formatBilledAmount(transaction.signedAmount, transaction.localCurrency, currency)}
         </span>
       </TableCell>
 
@@ -185,56 +154,15 @@ function ReviewTransactionRowInner({
 
       {/* Actions */}
       <TableCell>
-        <div className="flex items-center gap-2">
-          {hasIssues && (
-            <TooltipProvider delayDuration={200}>
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <span
-                    role="img"
-                    aria-label={`Review issues — ${sortedReasons.map((r) => REVIEW_REASONS[r].label).join("; ")}`}
-                    className={hasHard ? "text-red-500" : "text-amber-500"}
-                  >
-                    <TriangleAlert className="w-[18px] h-[18px]" strokeWidth={2.25} />
-                  </span>
-                </TooltipTrigger>
-                <TooltipContent>
-                  {hasConfidence && (
-                    <div className="mb-1 flex gap-3 font-medium">
-                      {verificationPct && (
-                        <span className={confidenceColor(transaction.verificationConfidence)}>
-                          Verification {verificationPct}
-                        </span>
-                      )}
-                      {categoryPct && (
-                        <span className={confidenceColor(transaction.categoryConfidence)}>
-                          Category {categoryPct}
-                        </span>
-                      )}
-                    </div>
-                  )}
-                  <ul className="space-y-1">
-                    {sortedReasons.map((r) => (
-                      <li key={r} className="flex gap-1.5">
-                        <span
-                          className={cn(
-                            "mt-0.5",
-                            HARD_REASONS.has(r) ? "text-red-500" : "text-amber-500",
-                          )}
-                        >
-                          ●
-                        </span>
-                        <span className="min-w-0 break-words">
-                          <span className="font-medium">{REVIEW_REASONS[r].label}</span>
-                          <span className="opacity-70"> — {REVIEW_REASONS[r].hint}</span>
-                        </span>
-                      </li>
-                    ))}
-                  </ul>
-                </TooltipContent>
-              </Tooltip>
-            </TooltipProvider>
-          )}
+        <div className="mx-auto grid w-max grid-cols-[4.5rem_2.25rem_2.25rem] items-center gap-2">
+          <div className="flex justify-center">
+            <ReviewFlag transaction={transaction} onEdit={() => onEdit(transaction.id)}
+              context="import" onChange={onReviewFlagChange}>
+              {categoryPct && <div className="flex gap-3 font-medium">
+                <span className={confidenceColor(transaction.categoryConfidence)}>Category {categoryPct}</span>
+              </div>}
+            </ReviewFlag>
+          </div>
           <Button
             variant="ghost"
             size="icon"

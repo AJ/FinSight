@@ -31,12 +31,6 @@ export interface SavedTransactionEdit {
   international?: InternationalTransactionEdit;
 }
 
-export function savedEditOf(transaction: Transaction): SavedTransactionEdit {
-  return { date: transaction.date, description: transaction.description, amount: transaction.amount,
-    type: transaction.type, transactionSubType: transaction.transactionSubType, category: transaction.category.id,
-    dismissedReviewReasons: [...transaction.dismissedReviewReasons] };
-}
-
 export function validateSavedEdit(transaction: Transaction, edit: SavedTransactionEdit): string | null {
   const fieldError = validateRecordedTransactionSource(transaction.sourceType)
     ?? validateEditableTransactionFields(edit);

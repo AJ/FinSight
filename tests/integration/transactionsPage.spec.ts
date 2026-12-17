@@ -18,12 +18,12 @@ const INR = { code: 'INR', symbol: '₹', name: 'Indian Rupee' };
 // (bank/card), categories, an active anomaly, a dismissed anomaly, and a needs-review row.
 function baseTransactions() {
   return [
-    { id: 't1', date: '2024-01-10T00:00:00.000Z', description: 'Big Basket', amount: 2500, type: 'debit', category: 'groceries', localCurrency: INR, sourceType: 'bank' },
-    { id: 't2', date: '2024-01-05T00:00:00.000Z', description: 'Acme Salary', amount: 50000, type: 'credit', category: 'income', localCurrency: INR, sourceType: 'bank' },
+    { id: 't1', date: '2024-01-10T00:00:00.000Z', description: 'Big Basket', amount: 2500, type: 'debit', transactionSubType: 'purchase', category: 'groceries', localCurrency: INR, sourceType: 'bank' },
+    { id: 't2', date: '2024-01-05T00:00:00.000Z', description: 'Acme Salary', amount: 50000, type: 'credit', transactionSubType: 'income', category: 'income', localCurrency: INR, sourceType: 'bank' },
     { id: 't3', date: '2024-01-08T00:00:00.000Z', description: 'Transfer To Savings', amount: 1000, type: 'debit', transactionSubType: 'self_transfer', category: 'transfer', localCurrency: INR, sourceType: 'bank' },
-    { id: 't4', date: '2024-01-15T00:00:00.000Z', description: 'Amazon Card Purchase', amount: 1299, type: 'debit', category: 'shopping', localCurrency: INR, sourceType: 'credit_card', isAnomaly: true },
-    { id: 't5', date: '2024-01-12T00:00:00.000Z', description: 'Starbucks Coffee', amount: 250, type: 'debit', category: 'dining', localCurrency: INR, sourceType: 'bank', isAnomaly: true, anomalyDismissed: true },
-    { id: 't6', date: '2024-01-20T00:00:00.000Z', description: 'Netflix Subscription', amount: 649, type: 'debit', category: 'entertainment', localCurrency: INR, sourceType: 'bank', reviewReasons: ['low_confidence'] },
+    { id: 't4', date: '2024-01-15T00:00:00.000Z', description: 'Amazon Card Purchase', amount: 1299, type: 'debit', transactionSubType: 'purchase', category: 'shopping', localCurrency: INR, sourceType: 'credit_card', isAnomaly: true },
+    { id: 't5', date: '2024-01-12T00:00:00.000Z', description: 'Starbucks Coffee', amount: 250, type: 'debit', transactionSubType: 'purchase', category: 'dining', localCurrency: INR, sourceType: 'bank', isAnomaly: true, anomalyDismissed: true },
+    { id: 't6', date: '2024-01-20T00:00:00.000Z', description: 'Netflix Subscription', amount: 649, type: 'debit', transactionSubType: 'purchase', category: 'entertainment', localCurrency: INR, sourceType: 'bank', reviewReasons: ['low_confidence'] },
   ];
 }
 
@@ -76,6 +76,65 @@ test.describe('Transactions page', () => {
     await expect(page.getByText(/Showing 6 of 6/)).toBeVisible();
   });
 
+  test('saved duplicate links to its match and preserves other warnings after acknowledgement', async ({ page }) => {
+    const primary = { ...baseTransactions()[0], id: 'duplicate-primary', description: 'Roastery Purchase A',
+      amount: 340, reviewReasons: ['fingerprint_collision', 'low_confidence'],
+      isAnomaly: true, anomalyTypes: ['duplicate', 'high_amount'],
+      anomalyDetails: { duplicateOf: 'duplicate-peer', amountDeviation: 4 } };
+    const peer = { ...baseTransactions()[0], id: 'duplicate-peer', description: 'Roastery Purchase B', amount: 340 };
+    const legacy = { ...baseTransactions()[0], id: 'import-only', description: 'Old import finding',
+      reviewReasons: ['fingerprint_collision'] };
+    const payload = JSON.stringify({ state: { transactions: [primary, peer, legacy], selectedIds: [] }, version: 0 });
+    await page.goto('/transactions');
+    await page.evaluate(data => localStorage.setItem('transaction-storage', data), payload);
+    await page.reload();
+    const flagged = row(page, 'Roastery Purchase A');
+    await expect(flagged.getByRole('button', { name: 'Potential duplicate for Roastery Purchase A' })).toBeVisible();
+    await expect(flagged.getByRole('button', { name: 'Review flags for Roastery Purchase A' })).toBeVisible();
+    await expect(flagged.getByRole('button', { name: 'Anomaly flags for Roastery Purchase A' })).toBeVisible();
+    await expect(row(page, 'Old import finding').getByRole('button', { name: /Potential duplicate|Review flags/ })).toHaveCount(0);
+    await page.getByPlaceholder(SEARCH_PLACEHOLDER).fill('Roastery Purchase A');
+    await expect(row(page, 'Roastery Purchase B')).toHaveCount(0);
+    await flagged.getByRole('button', { name: 'Potential duplicate for Roastery Purchase A' }).click();
+    const details = page.getByLabel('Potential duplicate details');
+    await expect(details).not.toContainText('Import check');
+    await expect(details).toContainText('Roastery Purchase B');
+    await details.getByRole('button', { name: 'Show matching transaction' }).click();
+    await expect(page.getByPlaceholder(SEARCH_PLACEHOLDER)).toHaveValue('');
+    await expect(row(page, 'Roastery Purchase B')).toBeVisible();
+    await expect.poll(() => page.evaluate(() => document.activeElement?.getAttribute('data-transaction-id')))
+      .toBe('duplicate-peer');
+    const search = page.getByPlaceholder(SEARCH_PLACEHOLDER);
+    await search.click();
+    // Type real keystrokes so focus theft cannot be masked by a single fill.
+    await page.keyboard.type('Roastery');
+    await expect(search).toHaveValue('Roastery');
+    await expect(search).toBeFocused();
+    await flagged.getByRole('button', { name: 'Potential duplicate for Roastery Purchase A' }).click();
+    await details.getByRole('button', { name: 'Show matching transaction' }).click();
+    await expect(details).toBeHidden();
+    await expect(row(page, 'Roastery Purchase B')).toBeFocused();
+    await expect(search).toHaveValue('Roastery');
+    await flagged.getByRole('button', { name: 'Potential duplicate for Roastery Purchase A' }).click();
+    await details.getByRole('button', { name: "I've checked this" }).click();
+    const saved = await page.evaluate(() => {
+      const state = JSON.parse(localStorage.getItem('transaction-storage')!).state;
+      return state.transactions.find((transaction: { id: string }) => transaction.id === 'duplicate-primary');
+    });
+    expect(saved.reviewReasons).toEqual(['low_confidence']);
+    expect(saved.dismissedReviewReasons ?? []).not.toContain('fingerprint_collision');
+    expect(saved.dismissedAnomalyTypes).toEqual(['duplicate']);
+    expect(saved.anomalyDismissed).toBeFalsy();
+    await page.reload();
+    const reloaded = row(page, 'Roastery Purchase A');
+    await expect(reloaded.getByRole('button', { name: 'Review flags for Roastery Purchase A' })).toBeVisible();
+    await expect(reloaded.getByRole('button', { name: 'Anomaly flags for Roastery Purchase A' })).toBeVisible();
+    await reloaded.getByRole('button', { name: 'Potential duplicate for Roastery Purchase A' }).click();
+    await expect(page.getByLabel('Potential duplicate details')).toContainText('Dismissed');
+    await page.getByLabel('Potential duplicate details').getByRole('button', { name: 'Restore' }).click();
+    await expect(page.getByLabel('Potential duplicate details')).toContainText('Active');
+  });
+
   test('search filters rows by description and hides non-matches', async ({ page, context }) => {
     await seedTransactions(context, baseTransactions());
     await page.goto('/transactions');
@@ -107,6 +166,22 @@ test.describe('Transactions page', () => {
 
     await expect(row(page, 'Amazon Card Purchase')).toBeVisible();
     await expect(row(page, 'Big Basket')).toBeHidden();
+  });
+
+  test('category filter sorts names alphabetically with Other last and selects only visible rows', async ({ page, context }) => {
+    await seedTransactions(context, baseTransactions());
+    await page.goto('/transactions');
+    await waitForReady(page, 'Big Basket');
+    await categorySelect(page).click();
+    const options = page.getByRole('option');
+    await expect(options.last()).toHaveText('Other');
+    const names = (await options.allTextContents()).slice(1, -1);
+    expect(names).toContain('Groceries');
+    expect(names).toEqual([...names].sort((a, b) => a.localeCompare(b)));
+    await page.getByRole('option', { name: 'Groceries', exact: true }).click();
+    await page.getByRole('checkbox', { name: 'Select all' }).click();
+    await expect(page.getByText('1 selected', { exact: true })).toBeVisible();
+    await expect(page.getByRole('checkbox', { name: 'Select Big Basket' })).toBeChecked();
   });
 
   test('category filter narrows to one category', async ({ page, context }) => {
@@ -141,7 +216,8 @@ test.describe('Transactions page', () => {
     await page.getByRole('button', { name: /Anomalies/ }).click();
     await expect(row(page, 'Big Basket')).toBeHidden();
 
-    await page.getByRole('button', { name: 'Dismiss' }).click();
+    await page.getByRole('button', { name: 'Anomaly flags for Amazon Card Purchase', exact: true }).click();
+    await page.getByRole('button', { name: 'Dismiss', exact: true }).click();
 
     // Filter auto-cleared: the non-anomaly row reappears.
     await expect(row(page, 'Big Basket')).toBeVisible();
@@ -173,7 +249,7 @@ test.describe('Transactions page', () => {
     await expect(page.getByText(/selected/)).toHaveCount(0);
   });
 
-  test('inline category change persists across reload', async ({ page }) => {
+  test('saved editor category change persists across reload', async ({ page }) => {
     // Seed via in-page localStorage (not addInitScript, which would re-run on reload and
     // clobber the change). Load once empty, set storage, then reload to hydrate.
     await page.goto('/transactions');
@@ -186,16 +262,15 @@ test.describe('Transactions page', () => {
     await page.reload();
     await waitForReady(page, 'Big Basket');
 
-    // The row's category editor trigger is a button showing the current category name.
-    await page.getByRole('button', { name: 'Groceries', exact: true }).click();
-    // Pick a category no other seeded row currently holds, so the option is unambiguous.
-    await page.getByRole('button', { name: 'Transportation', exact: true }).click();
-    await expect(page.getByText('Category updated')).toBeVisible();
+    await page.getByRole('button', { name: 'Edit Big Basket', exact: true }).click();
+    await page.locator('#edit-category').selectOption('transportation');
+    await page.getByRole('button', { name: 'Save', exact: true }).click();
+    await expect(page.getByText('Transaction updated', { exact: true })).toBeVisible();
 
     await page.reload();
 
-    // The change survived the persistence round-trip: the row's editor now shows Transportation.
-    await expect(page.getByRole('button', { name: 'Transportation', exact: true })).toBeVisible();
+    await expect(row(page, 'Big Basket').getByText('Transportation', { exact: true })).toBeVisible();
+    await expect(row(page, 'Big Basket').getByText('Groceries', { exact: true })).toHaveCount(0);
   });
 
   test('Clear-filters resets an active search and then hides itself', async ({ page, context }) => {
@@ -246,5 +321,67 @@ test.describe('Transactions page', () => {
     await expect(page.getByText(/selected/)).toHaveCount(0);
     // All six rows remain after recategorization.
     await expect(page.locator('tbody tr')).toHaveCount(6);
+  });
+
+  test('07C delayed reprocessing preserves a manual category and saves the eligible sibling subtype', async ({ page, context }) => {
+    let release!: () => void;
+    let started!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    const requested = new Promise<void>(resolve => { started = resolve; });
+    let requests = 0;
+    await context.route('**/v1/chat/completions', async route => {
+      requests++;
+      started();
+      await held;
+      await route.fulfill({
+        status: 200, contentType: 'application/json',
+        body: JSON.stringify({ choices: [{ message: { content: JSON.stringify([
+          { id: 'race-edited', classificationStatus: 'resolved', transactionSubType: 'purchase', category: 'shopping', confidence: 0.96 },
+          { id: 'race-sibling', classificationStatus: 'resolved', transactionSubType: 'charge', category: 'taxes', confidence: 0.95 },
+        ]) }, finish_reason: 'stop' }] }),
+      });
+    });
+
+    await page.goto('/transactions');
+    await page.evaluate(currency => {
+      localStorage.setItem('transaction-storage', JSON.stringify({ version: 4, state: {
+        transactions: ['race-edited', 'race-sibling'].map((id, index) => ({
+          id, date: '2024-01-15T00:00:00.000Z',
+          description: index === 0 ? 'Corner Cafe purchase' : 'Account tax charge',
+          amount: 100 + index, type: 'debit', transactionSubType: 'purchase',
+          category: 'other', categoryConfidence: 0.8, categorizedBy: 'ai',
+          sourceType: 'bank', localCurrency: currency, reviewReasons: [],
+        })), selectedIds: [], bankSummaries: [], isCategorizing: false, categorizeProgress: '',
+      } }));
+    }, INR);
+    await page.reload();
+    await waitForReady(page, 'Corner Cafe purchase');
+
+    try {
+      await page.getByRole('button', { name: 'Reprocess All', exact: true }).click();
+      await requested;
+      await page.getByRole('button', { name: 'Edit Corner Cafe purchase', exact: true }).click();
+      await page.locator('#edit-category').selectOption('dining');
+      await page.getByRole('button', { name: 'Save', exact: true }).click();
+      await expect(page.getByText('Transaction updated', { exact: true })).toBeVisible();
+      release();
+      await expect(page.getByText('Categorization complete', { exact: true })).toBeVisible();
+      await expect(row(page, 'Corner Cafe purchase').getByText('Dining', { exact: true })).toBeVisible();
+      await expect(row(page, 'Account tax charge').getByText('Taxes', { exact: true })).toBeVisible();
+      expect(requests).toBe(1);
+      const saved = await page.evaluate(() => JSON.parse(localStorage.getItem('transaction-storage')!).state.transactions);
+      expect(saved).toEqual(expect.arrayContaining([
+        expect.objectContaining({ id: 'race-edited', category: 'dining', transactionSubType: 'purchase', categorizedBy: 'manual' }),
+        expect.objectContaining({ id: 'race-sibling', category: 'taxes', transactionSubType: 'charge', categorizedBy: 'ai' }),
+      ]));
+      await expect(page.getByText('1 categorized. 0 need review. 1 skipped because it was manual, unresolved or changed.', { exact: true })).toBeVisible();
+      await page.reload();
+      await waitForReady(page, 'Corner Cafe purchase');
+      await expect(row(page, 'Corner Cafe purchase').getByText('Dining', { exact: true })).toBeVisible();
+      await expect(row(page, 'Account tax charge').getByText('Taxes', { exact: true })).toBeVisible();
+      expect(await page.evaluate(() => JSON.parse(localStorage.getItem('transaction-storage')!).state.transactions)).toEqual(saved);
+    } finally {
+      release();
+    }
   });
 });

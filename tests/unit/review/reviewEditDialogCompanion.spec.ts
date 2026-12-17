@@ -1,23 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { parseFormAmount, parseFormDate } from '@/components/review/reviewEditDialogCompanion';
-
-describe('parseFormAmount', () => {
-  it('parses valid number string', () => {
-    expect(parseFormAmount('42.5')).toBe(42.5);
-  });
-
-  it('returns null for empty string', () => {
-    expect(parseFormAmount('')).toBeNull();
-  });
-
-  it('returns null for non-numeric string', () => {
-    expect(parseFormAmount('abc')).toBeNull();
-  });
-
-  it('handles negative numbers', () => {
-    expect(parseFormAmount('-100')).toBe(-100);
-  });
-});
+import { parseFormDate } from '@/components/review/reviewEditDialogCompanion';
 
 describe('parseFormDate', () => {
   it('parses valid date string', () => {

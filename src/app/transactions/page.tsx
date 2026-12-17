@@ -1,4 +1,5 @@
 "use client";
+import { identityText } from '@/lib/statements/identity';
 
 export const dynamic = "force-dynamic";
 
@@ -25,6 +26,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Input } from "@/components/ui/input";
+import { InternationalTransactionIndicator } from "@/components/transactions/InternationalTransactionIndicator";
 import {
   Search,
   RefreshCw,
@@ -35,18 +37,19 @@ import {
   Landmark,
   SlidersHorizontal,
   X,
-  Undo2,
+  Pencil,
 } from "lucide-react";
 import { format } from "date-fns";
-import { formatCurrency } from "@/lib/currencyFormatter";
-import { getCategoryDisplay } from "@/components/transactions/CategoryBadge";
-import { InlineCategoryEditor } from "@/components/transactions/InlineCategoryEditor";
-import { needsAttention } from "@/lib/review/reviewReasons";
+import { formatBilledAmount } from "@/lib/currencyFormatter";
+import { CategoryBadge, getCategoryDisplay } from "@/components/transactions/CategoryBadge";
+import { TransactionEditDialog } from '@/components/transactions/TransactionEditDialog';
+import { TransactionFlags } from '@/components/transactions/TransactionFlags';
+import { hasActiveAnomaly, needsAttention } from "@/lib/review/reviewReasons";
 import { DEFAULT_CATEGORIES } from "@/lib/categorization/categories";
 import { toast } from "sonner";
 import { cn } from "@/lib/utils";
-import { ANOMALY_LABELS } from "@/lib/anomaly";
-import { CategorizedBy } from "@/types";
+import { hasRole, isExcludedRole } from "@/lib/analytics";
+import type { Transaction } from "@/types";
 import {
   applyFilters,
   activeAnomalyCount as countActiveAnomalies,
@@ -57,7 +60,7 @@ import {
 
 // Category filter lists alphabetically (registration order is irrelevant to the
 // UI — it only matters for the LLM prompt). "other" is pinned last to match the
-// ReviewEditDialog and InlineCategoryEditor convention.
+// shared transaction edit dialog convention.
 const SORTED_CATEGORY_FILTERS = (() => {
   const regular = DEFAULT_CATEGORIES.filter((c) => c.id !== "other").sort((a, b) =>
     a.name.localeCompare(b.name),
@@ -72,10 +75,8 @@ function TransactionsPageContent() {
   const selectedIds = useTransactionStore((state) => state.selectedIds);
   const toggleSelection = useTransactionStore((state) => state.toggleSelection);
   const clearSelection = useTransactionStore((state) => state.clearSelection);
-  const updateCategory = useTransactionStore((state) => state.updateCategory);
+  const editTransaction = useTransactionStore((state) => state.editTransaction);
   const getTransactionsNeedingReview = useTransactionStore((state) => state.getTransactionsNeedingReview);
-  const dismissAnomaly = useTransactionStore((state) => state.dismissAnomaly);
-  const restoreAnomaly = useTransactionStore((state) => state.restoreAnomaly);
 
   const currency = useSettingsStore((state) => state.currency);
   const llmProvider = useSettingsStore((state) => state.llmProvider);
@@ -91,6 +92,9 @@ function TransactionsPageContent() {
   );
   const [filterNeedsReview, setFilterNeedsReview] = useState<boolean>(false);
   const [isCategorizing, setIsCategorizing] = useState(false);
+  const [editingTransaction, setEditingTransaction] = useState<Transaction | null>(null);
+  // Each click requests one jump, even if the same match is already highlighted.
+  const [matchRequest, setMatchRequest] = useState<{ id: string } | null>(null);
 
   // Count active anomalies
   const activeAnomalyCount = useMemo(
@@ -115,6 +119,32 @@ function TransactionsPageContent() {
     [transactions, filterState],
   );
 
+  const showMatchingTransaction = useCallback((id: string) => {
+    if (!transactions.some(transaction => transaction.id === id)) {
+      toast.error('The matching transaction is no longer available.');
+      return;
+    }
+    if (!filteredTransactions.some(transaction => transaction.id === id)) {
+      setSearchTerm('');
+      setFilterCategory('all');
+      setFilterType('all');
+      setFilterSource('all');
+      setFilterAnomaly(false);
+      setFilterNeedsReview(false);
+      toast.info('Filters cleared to show the matching transaction.');
+    }
+    setMatchRequest({ id });
+  }, [transactions, filteredTransactions]);
+
+  useEffect(() => {
+    if (!matchRequest) return;
+    const match = Array.from(document.querySelectorAll<HTMLTableRowElement>('tr[data-transaction-id]'))
+      .find(row => row.dataset.transactionId === matchRequest.id);
+    if (!match) return;
+    match.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    match.focus({ preventScroll: true });
+  }, [matchRequest]);
+
   // Auto-clear anomaly filter when no anomalies remain
   useEffect(() => {
     if (filterAnomaly && activeAnomalyCount === 0) {
@@ -123,6 +153,9 @@ function TransactionsPageContent() {
   }, [filterAnomaly, activeAnomalyCount]);
 
   const needsReviewCount = getTransactionsNeedingReview().length;
+  useEffect(() => {
+    if (filterNeedsReview && needsReviewCount === 0) setFilterNeedsReview(false);
+  }, [filterNeedsReview, needsReviewCount]);
   const selectedCount = selectedIds.length;
   const isAllSelected = computeIsAllSelected(filteredTransactions, selectedIds);
 
@@ -135,43 +168,36 @@ function TransactionsPageContent() {
     }
   }, [isAllSelected, clearSelection, filteredTransactions]);
 
-  const handleCategoryChange = (transactionId: string, newCategory: string) => {
-    updateCategory(transactionId, newCategory, CategorizedBy.Manual);
-    toast.success("Category updated");
-  };
-
   const runCategorization = async (txns: typeof transactions) => {
     if (txns.length === 0) return;
 
+    const requestedTransactions = txns.map(transaction => transaction.cloneWith({}));
     setIsCategorizing(true);
     const toastId = toast.loading(`Categorizing ${txns.length} transactions...`);
 
     try {
-      const { recategorizeStoredTransactions } = await import("@/lib/services/transactionEnrichmentService");
-      const recategorizedTransactions = await recategorizeStoredTransactions(txns, {
+      const { recategorizeStoredTransactions, mergeRecategorizedTransactions } = await import("@/lib/services/transactionEnrichmentService");
+      const recategorizedTransactions = await recategorizeStoredTransactions(requestedTransactions, {
         provider: llmProvider,
         baseUrl: llmServerUrl,
         model: llmModel || undefined,
       });
 
-      let reviewCount = 0;
-      for (const transaction of recategorizedTransactions) {
-        if (needsAttention(transaction.reviewReasons)) reviewCount++;
-        useTransactionStore.getState().updateTransaction(transaction.id, {
-          merchant: transaction.merchant,
-          category: transaction.category,
-          categoryConfidence: transaction.categoryConfidence,
-          categorizedBy: transaction.categorizedBy,
-          reviewReasons: transaction.reviewReasons,
-        });
-      }
+      const currentTransactions = useTransactionStore.getState().transactions;
+      const mergedTransactions = mergeRecategorizedTransactions(
+        currentTransactions, recategorizedTransactions, requestedTransactions,
+      );
+      const appliedTransactions = mergedTransactions.filter((transaction, index) => transaction !== currentTransactions[index]);
+      const reviewCount = appliedTransactions.filter(transaction => needsAttention(transaction.reviewReasons)).length;
+      const skippedCount = recategorizedTransactions.length - appliedTransactions.length;
+      useTransactionStore.getState().replaceTransactions(mergedTransactions);
 
       toast.success("Categorization complete", {
         id: toastId,
-        description: `${recategorizedTransactions.length} categorized. ${reviewCount} need review.`
+        description: `${appliedTransactions.length} categorized. ${reviewCount} need review.${skippedCount ? ` ${skippedCount} skipped because it was manual, unresolved or changed.` : ''}`
       });
     } catch (error) {
-      debugError('Categorize', error);
+      debugError({ file: 'app/transactions/page.tsx', method: 'runCategorization', sensitive: true }, 'Categorize', error);
       toast.error("Categorization failed", {
         id: toastId,
         description: error instanceof Error ? error.message : "Please try again"
@@ -187,13 +213,6 @@ function TransactionsPageContent() {
     const selected = transactions.filter((t) => selectedIds.includes(t.id));
     runCategorization(selected);
   };
-  // DEFERRED: the "Reprocess needing review" button is hidden pending the dismiss
-  // CTA (spec §6.4 — persisting advisories are math/fingerprint, which re-running
-  // classification can't clear). When dismiss lands, this becomes the dismiss handler.
-  // const handleCategorizeNeedsReview = () => {
-  //   runCategorization(getTransactionsNeedingReview());
-  // };
-
   const hasFilters = hasActiveFilters(filterState);
 
   const clearFilters = () => {
@@ -346,7 +365,7 @@ function TransactionsPageContent() {
                   ? "bg-blue-500 hover:bg-blue-600 text-white"
                   : "border-blue-500/50 text-blue-600 hover:bg-blue-500/10"
               )}
-              title="Show only transactions with low confidence categorization"
+              title="Show transactions with active review flags"
             >
               <AlertCircle className="w-4 h-4 mr-1" />
               Needs Review ({needsReviewCount})
@@ -395,11 +414,11 @@ function TransactionsPageContent() {
 
       {/* Table */}
       <div className="flex-1 overflow-auto p-4">
-        <div className="rounded-lg border px-5 h-full">
-          <Table>
+        <div className="min-h-full rounded-lg border px-5">
+          <Table className="text-xs font-normal">
           <TableHeader className="sticky top-0 bg-background z-10">
             <TableRow className="hover:bg-transparent">
-              <TableHead className="w-10 border-r border-border/30">
+              <TableHead className="w-10">
                 <div className="flex items-center justify-center">
                   <Checkbox
                     checked={isAllSelected}
@@ -408,18 +427,20 @@ function TransactionsPageContent() {
                   />
                 </div>
               </TableHead>
-              <TableHead className="w-28 border-r border-border/30">Date</TableHead>
-              <TableHead className="border-r border-border/30">Description</TableHead>
-              <TableHead className="w-36 text-right border-r border-border/30">Amount</TableHead>
-              <TableHead className="w-20 text-center border-r border-border/30">Type</TableHead>
-              <TableHead className="w-56">Category</TableHead>
+              <TableHead className="w-28">Date</TableHead>
+              <TableHead>Description</TableHead>
+              <TableHead className="w-36 text-right">Amount</TableHead>
+              <TableHead className="w-20 text-center">Type</TableHead>
+              <TableHead className="w-40 text-center">Category</TableHead>
+              <TableHead className="w-28 text-center"><span className="sr-only">Status</span></TableHead>
+              <TableHead className="w-20 text-center"><span className="sr-only">Actions</span></TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
             {filteredTransactions.length === 0 ? (
               <TableRow>
                 <TableCell
-                  colSpan={6}
+                  colSpan={8}
                   className="text-center py-12 text-muted-foreground"
                 >
                   {hasFilters
@@ -434,6 +455,8 @@ function TransactionsPageContent() {
                 return (
                   <TableRow
                     key={transaction.id}
+                    data-transaction-id={transaction.id}
+                    tabIndex={-1}
                     data-selected={isSelected}
                     className={cn(
                       // Zebra striping
@@ -445,11 +468,12 @@ function TransactionsPageContent() {
                       // Needs review highlight
                       needsAttention(transaction.reviewReasons) && "bg-amber-500/5",
                       // Anomaly highlight (only for non-dismissed)
-                      transaction.isAnomaly && !transaction.anomalyDismissed && "bg-amber-500/5"
+                      hasActiveAnomaly(transaction) && "bg-amber-500/5",
+                      matchRequest?.id === transaction.id && "outline outline-2 outline-primary -outline-offset-2"
                     )}
                   >
                     {/* Checkbox */}
-                    <TableCell className="w-10 border-r border-border/30">
+                    <TableCell className="w-10">
                       <div className="flex items-center justify-center">
                         <Checkbox
                           checked={isSelected}
@@ -460,7 +484,7 @@ function TransactionsPageContent() {
                     </TableCell>
 
                     {/* Date */}
-                    <TableCell className="font-mono text-sm text-muted-foreground border-r border-border/30">
+                    <TableCell className="font-mono text-muted-foreground">
                       {format(
                         transaction.date instanceof Date
                           ? transaction.date
@@ -470,9 +494,9 @@ function TransactionsPageContent() {
                     </TableCell>
 
                     {/* Description */}
-                    <TableCell className="border-r border-border/30">
+                    <TableCell>
                       <div className="flex flex-col gap-0.5">
-                        <span className="font-medium text-foreground">
+                        <span className="text-sm font-medium text-foreground">
                           {transaction.merchant || transaction.description}
                         </span>
                         {transaction.merchant && (
@@ -483,64 +507,42 @@ function TransactionsPageContent() {
                         <div className="flex items-center gap-2 mt-0.5">
                           {transaction.sourceType === "credit_card" && (
                             <span className="inline-flex items-center gap-1 text-xs text-muted-foreground">
-                              <CreditCard className="w-3 h-3" />
-                              {transaction.cardIssuer}
+                              <CreditCard className="size-3" />
+                              {identityText(transaction.cardIssuer)}
                             </span>
                           )}
-                          {transaction.isInternational && transaction.originalCurrency && (
-                            <span className="text-xs text-muted-foreground">
-                              {transaction.originalAmount?.toFixed(2)} {transaction.originalCurrency.code}
-                            </span>
-                          )}
+                          <InternationalTransactionIndicator transaction={transaction} />
                         </div>
                       </div>
                     </TableCell>
 
                     {/* Amount */}
-                    <TableCell className="text-right border-r border-border/30">
+                    <TableCell className="text-right">
                       <div className="flex items-center justify-end gap-2">
-                        {/* Anomaly badge */}
-                        {transaction.isAnomaly && !transaction.anomalyDismissed && (
-                          <span
-                            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-medium bg-amber-500/20 text-amber-600 shrink-0 cursor-help"
-                            title={`Anomaly detected: ${transaction.anomalyTypes?.map(t => ANOMALY_LABELS[t]).join(', ')}${
-                              transaction.anomalyDetails?.amountDeviation
-                                ? ` (${transaction.anomalyDetails.amountDeviation.toFixed(1)}x std dev)`
-                                : ''
-                            }${
-                              transaction.anomalyDetails?.frequencyCount
-                                ? ` (${transaction.anomalyDetails.frequencyCount} in ${transaction.anomalyDetails.frequencyPeriod})`
-                                : ''
-                            }`}
-                          >
-                            <AlertTriangle className="w-3 h-3" />
-                            Anomaly
-                          </span>
-                        )}
                         <span
                           className={cn(
-                            "font-mono font-semibold tabular-nums",
-                            transaction.isIncome
+                            "text-sm font-mono font-semibold tabular-nums",
+                            hasRole(transaction, "inflow")
                               ? "text-success"
-                              : transaction.isExcluded
+                              : isExcludedRole(transaction)
                               ? "text-muted-foreground"
                               : "text-foreground"
                           )}
                         >
-                          {transaction.isIncome ? "+" : transaction.isExpense ? "-" : ""}
-                          {formatCurrency(Math.abs(transaction.amount), currency, false)}
+                          {hasRole(transaction, "inflow") ? "+" : hasRole(transaction, "spend") ? "-" : ""}
+                          {formatBilledAmount(Math.abs(transaction.amount), transaction.localCurrency, currency, false)}
                         </span>
                       </div>
                     </TableCell>
 
                     {/* Type */}
-                    <TableCell className="text-center border-r border-border/30">
+                    <TableCell className="text-center">
                       <span
                         className={cn(
-                          "text-xs font-medium",
-                          transaction.isIncome && "text-success",
-                          transaction.isExpense && "text-muted-foreground",
-                          transaction.isExcluded && "text-muted-foreground"
+                          "text-xs font-normal",
+                          hasRole(transaction, "inflow") && "text-success",
+                          hasRole(transaction, "spend") && "text-muted-foreground",
+                          isExcludedRole(transaction) && "text-muted-foreground"
                         )}
                       >
                         {transaction.isCredit ? "Credit" : "Debit"}
@@ -548,42 +550,27 @@ function TransactionsPageContent() {
                     </TableCell>
 
                     {/* Category */}
+                    <TableCell className="text-center">
+                      <div className="flex justify-center">
+                        <CategoryBadge categoryId={transaction.category.id} className="text-xs font-normal" />
+                      </div>
+                    </TableCell>
+
+                    {/* Both flags use matching controls; actions live in their popovers. */}
+                    <TableCell className="text-center">
+                      <TransactionFlags transaction={transaction}
+                        onEdit={() => setEditingTransaction(transaction.cloneWith({}))}
+                        onShowMatch={showMatchingTransaction} />
+                    </TableCell>
+
+                    {/* Edit has its own centered column, independent of flag controls. */}
                     <TableCell>
-                      <div className="flex items-center gap-2">
-                        <InlineCategoryEditor
-                          categoryId={transaction.category.id}
-                          needsAttention={needsAttention(transaction.reviewReasons)}
-                          onCategoryChange={(newCat) => handleCategoryChange(transaction.id, newCat)}
-                        />
-                        {/* Dismiss/Restore anomaly button */}
-                        {transaction.isAnomaly && (
-                          <Button
-                            variant="ghost"
-                            size="sm"
-                            onClick={() => {
-                              if (transaction.anomalyDismissed) {
-                                restoreAnomaly(transaction.id);
-                                toast.success("Anomaly restored");
-                              } else {
-                                dismissAnomaly(transaction.id);
-                                toast.success("Anomaly dismissed");
-                              }
-                            }}
-                            className="h-7 px-2 text-xs text-muted-foreground hover:text-foreground"
-                          >
-                            {transaction.anomalyDismissed ? (
-                              <>
-                                <Undo2 className="w-3 h-3 mr-1" />
-                                Restore
-                              </>
-                            ) : (
-                              <>
-                                <X className="w-3 h-3 mr-1" />
-                                Dismiss
-                              </>
-                            )}
-                          </Button>
-                        )}
+                      <div className="flex justify-center">
+                        <Button variant="ghost" size="sm" onClick={() => setEditingTransaction(transaction.cloneWith({}))}
+                          aria-label={`Edit ${transaction.description}`} className="h-7 gap-1 px-2 text-xs font-normal">
+                          <Pencil className="size-3" />Edit
+                        </Button>
+
                       </div>
                     </TableCell>
                   </TableRow>
@@ -596,28 +583,18 @@ function TransactionsPageContent() {
       </div>
 
       {/* Footer */}
+      {editingTransaction && <TransactionEditDialog key={editingTransaction.id} transaction={editingTransaction}
+        open mode="saved" onOpenChange={open => { if (!open) setEditingTransaction(null); }}
+        onSavedSave={edit => {
+          const result = editTransaction(editingTransaction, edit);
+          if (result.changed) toast.success('Transaction updated');
+          if (result.ruleWarning) toast.warning(result.ruleWarning);
+        }} />}
       <div className="border-t border-border bg-muted/20 shrink-0 px-6 py-2 text-sm text-muted-foreground">
         <div className="flex items-center justify-between">
           <span>
             Showing {filteredTransactions.length} of {transactions.length}
           </span>
-          {/* DEFERRED: "Reprocess needing review" button. Under the list model the
-              persisting advisory (fingerprint_collision) isn't cleared by re-running
-              classification, so this button's old behavior no longer fits. It will be
-              replaced by a dismiss CTA — see handler note above. */}
-          {/* needsReviewCount > 0 && (
-            <Button
-              variant="link"
-              size="sm"
-              onClick={handleCategorizeNeedsReview}
-              disabled={isCategorizing}
-              className="text-amber-600 hover:text-amber-700 p-0 h-auto"
-              title="Re-run AI categorization on transactions with low confidence scores to improve their categories"
-            >
-              <AlertCircle className="w-3 h-3 mr-1" />
-              Reprocess {needsReviewCount} needing review
-            </Button>
-          ) */}
         </div>
       </div>
     </div>

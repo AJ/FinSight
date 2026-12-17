@@ -3,23 +3,18 @@ import { debugLog } from '@/lib/utils/debug';
 import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
 import { useTransactionHydrationStatus } from './transactionHydrationStatus';
-import { Transaction, Category, CategorizedBy, SourceType } from '@/types';
+import { Transaction, SourceType } from '@/types';
 import { assertValidTransactionSource } from '@/models/Transaction';
 import { AnomalyType } from '@/models/AnomalyType';
 import { useSettingsStore } from './settingsStore';
 import { deduplicateTransactions } from '@/lib/transactionUtils';
 import { buildDuplicateConcernChange, buildReviewFlagChange, clearImportDuplicateFinding, duplicateConcernIsActive,
   needsAttention, type ReviewReason } from '@/lib/review/reviewReasons';
-import {
-  buildStoredTransactionCategoryUpdate,
-  assertStoredClassification,
-} from '@/lib/services/storedTransactionEditService';
 import { buildSavedTransactionEdit, type SavedTransactionEdit } from '@/lib/services/transactionEdit';
 import { teachMerchantRuleFromTransaction } from '@/lib/services/merchantRuleService';
 import { migrateTransactionCategories } from '@/lib/analytics/migration';
 import { useMerchantRuleStore } from './merchantRuleStore';
 import type { BankStatementSummary } from '@/models/BankStatementSummary';
-import { selectBankBalance } from '@/lib/statements/statementDates';
 import { logCurrencyEvidence } from '@/lib/parsers/currencyEvidence';
 import { anomalyInputsEqual, detectAnomalies } from '@/lib/anomaly/detector';
 import { useRecurringStore } from './recurringStore';
@@ -84,24 +79,18 @@ interface TransactionStore {
   transactions: Transaction[];
   bankSummaries: BankStatementSummary[];
   selectedIds: string[];
-  isCategorizing: boolean;
-  categorizeProgress: string;
   addTransactions: (txns: Transaction[], options?: { skipDedup?: boolean }) => void;
-  updateTransaction: (id: string, updates: Partial<Transaction>) => void;
   replaceTransactions: (transactions: Transaction[]) => void;
   refreshAnomalies: () => void;
   editTransaction: (expected: Transaction, edit: SavedTransactionEdit) => { changed: boolean; ruleWarning?: string };
   deleteTransaction: (id: string) => void;
   clearAll: () => void;
   addBankSummary: (summary: BankStatementSummary) => void;
-  getMostRecentBalance: () => { closing: number; date: Date | null } | null;
   // Selection actions
   toggleSelection: (id: string) => void;
-  selectAll: () => void;
   clearSelection: () => void;
   setSelectedIds: (ids: string[]) => void;
   // Category actions
-  updateCategory: (id: string, categoryId: string, categorizedBy?: CategorizedBy) => void;
   getTransactionsNeedingReview: () => Transaction[];
   // Anomaly actions
   dismissAnomaly: (id: string, expected?: Transaction, excludeDuplicate?: boolean) => void;
@@ -120,8 +109,6 @@ export const useTransactionStore = create<TransactionStore>()(
       transactions: [],
       bankSummaries: [],
       selectedIds: [],
-      isCategorizing: false,
-      categorizeProgress: '',
 
       addTransactions: (txns, options) =>
         set((state) => {
@@ -139,79 +126,6 @@ export const useTransactionStore = create<TransactionStore>()(
             transactions: [...state.transactions, ...toAdd],
           };
         }),
-
-      // TODO: Retire this patch action once the committed Transactions page uses
-      // replaceTransactions for recategorization. Move its tests to the live save paths first.
-      updateTransaction: (id, updates) => {
-        // Omitted source preserves legacy data; an explicit replacement must be valid.
-        if (Object.hasOwn(updates, 'sourceType')) assertValidTransactionSource(updates.sourceType);
-        const previous = get().transactions;
-        const next = previous.map((txn) => {
-            if (txn.id !== id) return txn;
-
-            // Accept either Category instance or category ID string from callers.
-            const resolvedCategory = (() => {
-              const incoming = updates.category as unknown;
-              if (typeof incoming === 'string') {
-                return Category.fromId(incoming) ?? txn.category;
-              }
-              if (incoming instanceof Category) {
-                return incoming;
-              }
-              return txn.category;
-            })();
-
-            const updated = Transaction.fromJSON({
-              ...txn.toJSON(),
-              id: updates.id ?? txn.id,
-              date: updates.date
-                ? toDate(updates.date).toISOString()
-                : txn.date.toISOString(),
-              description: updates.description ?? txn.description,
-              amount: updates.amount ?? txn.amount,
-              type: updates.type ?? txn.type,
-              category: resolvedCategory.id,
-              balance: updates.balance ?? txn.balance,
-              merchant: updates.merchant ?? txn.merchant,
-              originalText: updates.originalText ?? txn.originalText,
-              categoryConfidence:
-                updates.categoryConfidence ?? txn.categoryConfidence,
-              categorizedBy: updates.categorizedBy ?? txn.categorizedBy,
-              reviewReasons: updates.reviewReasons ?? txn.reviewReasons,
-              sourceType: updates.sourceType ?? txn.sourceType,
-              statementId: updates.statementId ?? txn.statementId,
-              cardIssuer: updates.cardIssuer ?? txn.cardIssuer,
-              cardLastFour: updates.cardLastFour ?? txn.cardLastFour,
-              cardHolder: updates.cardHolder ?? txn.cardHolder,
-              localCurrency: updates.localCurrency ?? txn.localCurrency,
-              originalCurrency: updates.originalCurrency ?? txn.originalCurrency,
-              originalAmount: updates.originalAmount ?? txn.originalAmount,
-              isInternational: updates.isInternational ?? txn.isInternational,
-              isAnomaly: updates.isAnomaly ?? txn.isAnomaly,
-              anomalyTypes: updates.anomalyTypes ?? txn.anomalyTypes,
-              anomalyDetails: updates.anomalyDetails ?? txn.anomalyDetails,
-              anomalyDismissed:
-                updates.anomalyDismissed ?? txn.anomalyDismissed,
-              dismissedAnomalyTypes: updates.dismissedAnomalyTypes ?? txn.dismissedAnomalyTypes,
-              transactionSubType:
-                updates.transactionSubType ?? txn.transactionSubType,
-              suggestedCategory:
-                updates.suggestedCategory ?? txn.suggestedCategory,
-              llmConfidence: updates.llmConfidence ?? txn.llmConfidence, // Preserve extraction confidence on edits.
-              verificationConfidence:
-                updates.verificationConfidence ?? txn.verificationConfidence,
-              sourceLine: updates.sourceLine ?? txn.sourceLine,
-              classificationIssue: updates.classificationIssue ?? txn.classificationIssue,
-              dismissedReviewReasons: updates.dismissedReviewReasons ?? txn.dismissedReviewReasons,
-              legacyClassification: updates.legacyClassification ?? txn.legacyClassification,
-            });
-            if (['type', 'category', 'transactionSubType', 'sourceType'].some(field => Object.hasOwn(updates, field))) {
-              assertStoredClassification(updated);
-            }
-            return updated;
-          });
-        persistRows(transactions => set({ transactions }), previous, prepareTransactionRows(previous, next));
-      },
 
       replaceTransactions: (next) => {
         const previous = get().transactions;
@@ -267,11 +181,6 @@ export const useTransactionStore = create<TransactionStore>()(
           return { bankSummaries: [...state.bankSummaries, summary] };
         }),
 
-      getMostRecentBalance: () => {
-        const selected = selectBankBalance(get().bankSummaries);
-        return selected.statement?.closingBalance != null ? { closing: selected.statement.closingBalance, date: selected.evidence.date } : null;
-      },
-
       // Selection actions
       toggleSelection: (id) =>
         set((state) => ({
@@ -280,37 +189,9 @@ export const useTransactionStore = create<TransactionStore>()(
             : [...state.selectedIds, id],
         })),
 
-      selectAll: () =>
-        set((state) => ({
-          selectedIds: state.transactions.map((txn) => txn.id),
-        })),
-
       clearSelection: () => set({ selectedIds: [] }),
 
       setSelectedIds: (ids) => set({ selectedIds: ids }),
-
-      // Category actions
-      // TODO: Retire this action once the committed Transactions page uses editTransaction
-      // for manual changes. Check callers of buildStoredTransactionCategoryUpdate at that point.
-      updateCategory: (id, categoryId, categorizedBy = CategorizedBy.Manual) => {
-        const currentTransaction = get().transactions.find((txn) => txn.id === id);
-        if (!currentTransaction) {
-          return;
-        }
-
-        if (categorizedBy === CategorizedBy.Manual) {
-          get().editTransaction(currentTransaction, {
-            date: currentTransaction.date, description: currentTransaction.description, amount: currentTransaction.amount,
-            type: currentTransaction.type, transactionSubType: currentTransaction.transactionSubType, category: categoryId,
-            dismissedReviewReasons: [...currentTransaction.dismissedReviewReasons],
-          });
-          return;
-        }
-        const updatedTransaction = buildStoredTransactionCategoryUpdate(currentTransaction, categoryId, categorizedBy);
-
-        get().replaceTransactions(get().transactions.map(transaction =>
-          transaction.id === id ? updatedTransaction : transaction));
-      },
 
       getTransactionsNeedingReview: () => {
         return get().transactions.filter((txn) => needsAttention(txn.reviewReasons));

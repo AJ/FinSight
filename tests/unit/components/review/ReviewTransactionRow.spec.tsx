@@ -26,6 +26,7 @@ function renderRow(
           currency={INR}
           onEdit={onEdit}
           onDelete={onDelete}
+          onReviewFlagChange={vi.fn()}
         />
       </tbody>
     </table>,
@@ -55,6 +56,29 @@ const SHOPPING_NAME = getCategoryById('shopping')?.name ?? 'Shopping';
 const PURCHASE_LABEL = formatSubType('purchase');
 
 describe('ReviewTransactionRow', () => {
+  it('shows the original charge with the description and retains the billed amount', () => {
+    renderRow(rowTxn({ amount: 2693.29 }).cloneWith({
+      isInternational: true,
+      originalCurrency: { code: 'USD', name: 'US Dollar', symbol: '$' },
+      originalAmount: 31.08,
+    }));
+
+    const descriptionCell = screen.getByRole('cell', { name: /Coffee Shop/ });
+    expect(descriptionCell.textContent).toContain('31.08 USD');
+    expect(screen.getByRole('cell', { name: /₹2,693\.29/ })).toBeTruthy();
+  });
+
+  it('shows the international indicator without an original charge when its amount is missing', () => {
+    renderRow(rowTxn({}).cloneWith({
+      isInternational: true,
+      originalCurrency: { code: 'USD', name: 'US Dollar', symbol: '$' },
+    }));
+
+    const descriptionCell = screen.getByRole('cell', { name: /Coffee Shop/ });
+    expect(descriptionCell.textContent).toContain('International');
+    expect(descriptionCell.textContent).not.toContain('USD');
+  });
+
   describe('clean row (no review reasons)', () => {
     it('renders subtype text + category badge and no alert marker', () => {
       renderRow(rowTxn({}));
@@ -69,7 +93,8 @@ describe('ReviewTransactionRow', () => {
     });
 
     it('falls back to description as the title when there is no merchant', () => {
-      renderRow(rowTxn({ merchant: undefined, description: 'NEFT to Self' }));
+      renderRow(rowTxn({ description: 'NEFT to Self' }).cloneWith({ merchant: undefined }));
+      expect(screen.queryByText('STARBUCKS')).toBeNull();
       // merchant || description → description is the primary line.
       expect(screen.getByText('NEFT to Self')).toBeTruthy();
     });
@@ -116,6 +141,27 @@ describe('ReviewTransactionRow', () => {
       expect(screen.getByRole('button', { name: 'Select Subtype / Category' })).toBeTruthy();
       expect(screen.queryByText(PURCHASE_LABEL)).toBeNull();
       expect(screen.queryByText(SHOPPING_NAME)).toBeNull();
+    });
+
+    it('hides placeholders and category confidence when only classification_unresolved is present', async () => {
+      const user = userEvent.setup();
+      const onEdit = vi.fn();
+      const txn = rowTxn({ reviewReasons: ['classification_unresolved'] }).cloneWith({
+        verificationConfidence: 1,
+        categoryConfidence: 0.99,
+      });
+      renderRow(txn, onEdit);
+
+      const marker = screen.getByRole('img', { name: 'Review issues — Classification unresolved' });
+      expect(marker.className).toContain('red-500');
+      expect(screen.queryByText(PURCHASE_LABEL)).toBeNull();
+      expect(screen.queryByText(SHOPPING_NAME)).toBeNull();
+      fireEvent.click(screen.getByRole('button', { name: 'Select Subtype / Category' }));
+      expect(onEdit).toHaveBeenCalledWith('t1');
+
+      await user.click(marker);
+      expect(screen.queryByText('Verification 100%')).toBeNull();
+      expect(screen.queryByText('Category 99%')).toBeNull();
     });
 
     it('keeps cells split for a hard reason that is NOT about subtype/category', () => {
@@ -168,10 +214,8 @@ describe('ReviewTransactionRow', () => {
   });
 
   describe('confidence readout in the tooltip', () => {
-    it('renders verification + category confidence as rounded percentages', async () => {
-      // The readout lives inside a Radix (portal) tooltip, which renders its content only
-      // when open — so open it via hover before querying. 0-1 fields must render as 88% /
-      // 60%, not 0.88% or 8800%.
+    it('displays category confidence without presenting a verification score as a verdict', async () => {
+      // Open the popover to check the category percentage and ensure the score stays hidden.
       const user = userEvent.setup();
       const txn = rowTxn({ reviewReasons: ['low_confidence'] }).cloneWith({
         verificationConfidence: 0.88,
@@ -179,50 +223,37 @@ describe('ReviewTransactionRow', () => {
       });
       renderRow(txn);
 
-      await user.hover(screen.getByRole('img', { name: /Review issues/ }));
-      expect(await screen.findByText(/Verification 88%/)).toBeTruthy();
-      expect(screen.getByText(/Category 60%/)).toBeTruthy();
+      await user.click(screen.getByRole('img', { name: /Review issues/ }));
+      expect(await screen.findByText(/Category 60%/)).toBeTruthy();
+      expect(screen.queryByText(/Verification 88%/)).toBeNull();
     });
 
     it('drops a NaN confidence instead of rendering "NaN%"', async () => {
-      // isFinite(NaN) is false → confidencePct returns null. A real engine could stamp
-      // NaN; the row must not surface garbage text.
+      // Corrupt category confidence must never render as a percentage.
       const user = userEvent.setup();
       const txn = rowTxn({ reviewReasons: ['low_confidence'] }).cloneWith({
-        verificationConfidence: NaN,
-        categoryConfidence: 0.6,
+        verificationConfidence: 0.88,
+        categoryConfidence: NaN,
       });
       renderRow(txn);
 
-      await user.hover(screen.getByRole('img', { name: /Review issues/ }));
-      await screen.findByText(/Category 60%/); // confirms the tooltip is open
+      await user.click(screen.getByRole('img', { name: /Review issues/ }));
+      await screen.findByRole('dialog', { name: 'Review details' });
+      expect(screen.queryByText(/Category .*%/)).toBeNull();
       expect(screen.queryByText(/Verification/)).toBeNull();
     });
   });
 
-  describe('row border tiers — unified verification-confidence grading (clean rows only; hard reasons take the amber background)', () => {
-    it('marks a clean really-low-verification row (<50%) with the red-dashed border', () => {
-      const txn = rowTxn({ reviewReasons: [] }).cloneWith({ verificationConfidence: 0.3 });
-      const { container } = renderRow(txn);
-      const row = container.querySelector('tr')!;
-      expect(row.className).toContain('border-red-400');
-      expect(row.className).toContain('border-dashed');
-    });
+  it('uses the date advisory to mark the date even when the previous score was high', async () => {
+    const user = userEvent.setup();
+    renderRow(rowTxn({ reviewReasons: ['date_unchecked'] }).cloneWith({ verificationConfidence: 0.99 }));
+    const marker = screen.getByRole('img', { name: /Date could not be verified/ });
+    await user.click(marker);
+    expect(await screen.findByText(/Compare the imported date with the statement/)).toBeTruthy();
+  });
 
-    it('marks a clean low-verification row (50–85%) with the amber-dashed border', () => {
-      const txn = rowTxn({ reviewReasons: [] }).cloneWith({ verificationConfidence: 0.6 });
-      const { container } = renderRow(txn);
-      const row = container.querySelector('tr')!;
-      expect(row.className).toContain('border-amber-400');
-      expect(row.className).toContain('border-dashed');
-    });
-
-    it('marks a clean high-verification row (>=85%) with no warning border', () => {
-      const txn = rowTxn({ reviewReasons: [] }).cloneWith({ verificationConfidence: 0.9 });
-      const { container } = renderRow(txn);
-      const row = container.querySelector('tr')!;
-      expect(row.className).not.toContain('border-red-400');
-      expect(row.className).not.toContain('border-amber-400');
-    });
+  it.each([0.3, 0.6, 0.9])('does not use a score of %s to mark a row without an advisory', score => {
+    const { container } = renderRow(rowTxn({ reviewReasons: [] }).cloneWith({ verificationConfidence: score }));
+    expect(container.querySelector('tr')?.className).not.toContain('border-dashed');
   });
 });

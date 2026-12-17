@@ -7,9 +7,17 @@ import {
   activeAnomalyCount,
   hasFilters,
   isAllSelected,
-  NO_FILTERS,
   type FilterState,
 } from '@/app/transactions/pageFilters';
+
+const NO_FILTERS: FilterState = {
+  search: "",
+  category: "all",
+  type: "all",
+  source: "all",
+  anomalyOnly: false,
+  needsReviewOnly: false,
+};
 
 // Realistic fixtures spanning every role / source / category the filters discriminate on.
 // Dates are distinct so sort order is observable.
@@ -129,6 +137,40 @@ describe('applyFilters', () => {
   });
 
   describe('type', () => {
+    it('income includes identified earnings only, not all bank or card receipts', () => {
+      const receipt = (id: string, transactionSubType: string, category: string, sourceType = SourceType.Bank) =>
+        makeTransaction({ id, type: 'credit', transactionSubType, category: makeCategory(category), sourceType });
+      const rows = [
+        receipt('salary', 'income', 'income'), receipt('interest', 'interest', 'interest'),
+        receipt('dividend', 'investment', 'dividends'), receipt('borrowing', 'debt', 'loans'),
+        receipt('returned-capital', 'investment', 'investment'), receipt('loan-repayment', 'investment', 'loans'),
+        receipt('refund', 'refund', 'groceries'), receipt('cashback', 'rewards', 'cashback'),
+        receipt('adjustment', 'adjustment', 'adjustment'), receipt('transfer', 'self_transfer', 'transfer'),
+        receipt('card-payment', 'debt', 'cc_bill_payment', SourceType.CreditCard),
+        receipt('card-cashback', 'rewards', 'cashback', SourceType.CreditCard),
+        receipt('card-refund', 'refund', 'groceries', SourceType.CreditCard),
+        makeTransaction({ id: 'interest-paid', type: 'debit', transactionSubType: 'interest', category: makeCategory('interest') }),
+      ];
+      expect(applyFilters(rows, { ...NO_FILTERS, type: 'income' }).map(t => t.id).sort())
+        .toEqual(['dividend', 'interest', 'salary']);
+      expect(applyFilters(rows, { ...NO_FILTERS, type: 'income', source: 'credit_card' })).toEqual([]);
+      expect(applyFilters(rows, { ...NO_FILTERS, type: 'income', category: 'dividends' }).map(t => t.id))
+        .toEqual(['dividend']);
+      expect(applyFilters(rows, NO_FILTERS)).toHaveLength(rows.length);
+    });
+
+    it('expense retains purchases even when refunded and includes ATM withdrawals and paid interest', () => {
+      const rows = [
+        makeTransaction({ id: 'purchase', amount: 100, transactionSubType: 'purchase', category: makeCategory('groceries') }),
+        makeTransaction({ id: 'refund', amount: 100, type: 'credit', transactionSubType: 'refund', category: makeCategory('groceries') }),
+        makeTransaction({ id: 'atm', transactionSubType: 'withdrawal', category: makeCategory('cash_withdrawal') }),
+        makeTransaction({ id: 'interest-paid', transactionSubType: 'interest', category: makeCategory('interest') }),
+        makeTransaction({ id: 'card-payment', transactionSubType: 'debt', category: makeCategory('cc_bill_payment') }),
+      ];
+      expect(applyFilters(rows, { ...NO_FILTERS, type: 'expense' }).map(t => t.id).sort())
+        .toEqual(['atm', 'interest-paid', 'purchase']);
+    });
+
     it('income keeps only income rows', () => {
       expect(applyFilters(all(), { ...NO_FILTERS, type: 'income' }).map((t) => t.id)).toEqual(['salary']);
     });
@@ -139,8 +181,23 @@ describe('applyFilters', () => {
       expect(ids).toEqual(['amazon', 'groceries', 'netflix', 'starbucks'].sort());
     });
 
-    it('transfer keeps only excluded rows', () => {
+    it('transfer keeps rows classified as self_transfer', () => {
       expect(applyFilters(all(), { ...NO_FILTERS, type: 'transfer' }).map((t) => t.id)).toEqual(['transfer']);
+    });
+
+    it('does not mislabel excluded card receipts, withdrawals or unclassified rows as transfers', () => {
+      const rows = [
+        makeTransaction({ id: 'bank-transfer', transactionSubType: 'self_transfer', sourceType: SourceType.Bank }),
+        makeTransaction({ id: 'card-transfer', type: 'credit', transactionSubType: 'self_transfer', sourceType: SourceType.CreditCard }),
+        makeTransaction({ id: 'withdrawal', transactionSubType: 'withdrawal', sourceType: SourceType.Bank }),
+        ...['debt', 'income', 'rewards', 'investment'].map(subtype =>
+          makeTransaction({ id: subtype, type: 'credit', transactionSubType: subtype, sourceType: SourceType.CreditCard })),
+        makeTransaction({ id: 'unclassified' }),
+      ];
+      Object.defineProperty(rows[rows.length - 1], 'transactionSubType', { value: undefined });
+      expect(applyFilters(rows, { ...NO_FILTERS, type: 'transfer' }).map(t => t.id).sort())
+        .toEqual(['bank-transfer', 'card-transfer']);
+      expect(applyFilters(rows, NO_FILTERS)).toHaveLength(rows.length);
     });
 
     it('an expense row is hidden by the income filter', () => {

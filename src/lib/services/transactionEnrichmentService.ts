@@ -1,21 +1,17 @@
-import { normalizeMerchantName } from "@/lib/categorizer";
 import { applyCategorizationResults, categorizeTransactions } from "@/lib/categorization/aiCategorizer";
 import type { CategorizationOptions } from "@/lib/categorization/aiCategorizer";
-import { Transaction } from "@/types";
+import { CategorizedBy, Transaction } from "@/types";
+import { toCategorizationInput } from "@/lib/categorization/types";
+import { requiresManualClassification } from "@/lib/review/reviewReasons";
 
-function withNormalizedMerchant(transaction: Transaction): Transaction {
-  return Transaction.fromJSON({
-    ...transaction.toJSON(),
-    merchant: normalizeMerchantName(transaction.merchant || transaction.description),
+function categorizationStateKey(transaction: Transaction): string {
+  return JSON.stringify({
+    ...toCategorizationInput(transaction),
+    categoryConfidence: transaction.categoryConfidence,
+    dismissedReviewReasons: transaction.dismissedReviewReasons,
+    date: transaction.date.getTime(),
+    currency: transaction.localCurrency.code,
   });
-}
-
-function mergeTransactionsById(
-  baseTransactions: Transaction[],
-  updatedTransactions: Transaction[],
-): Transaction[] {
-  const updatedById = new Map(updatedTransactions.map((transaction) => [transaction.id, transaction]));
-  return baseTransactions.map((transaction) => updatedById.get(transaction.id) ?? transaction);
 }
 
 export async function enrichImportedTransactions(
@@ -26,9 +22,8 @@ export async function enrichImportedTransactions(
     return [];
   }
 
-  const normalizedTransactions = transactions.map(withNormalizedMerchant);
-  const results = await categorizeTransactions(normalizedTransactions, options);
-  return applyCategorizationResults(normalizedTransactions, results);
+  const results = await categorizeTransactions(transactions, options);
+  return applyCategorizationResults(transactions, results);
 }
 
 export async function recategorizeStoredTransactions(
@@ -39,14 +34,46 @@ export async function recategorizeStoredTransactions(
     return [];
   }
 
-  const normalizedTransactions = transactions.map(withNormalizedMerchant);
-  const results = await categorizeTransactions(normalizedTransactions, options);
-  return applyCategorizationResults(normalizedTransactions, results);
+  const results = await categorizeTransactions(transactions, options);
+  return applyCategorizationResults(transactions, results);
 }
 
 export function mergeRecategorizedTransactions(
-  allTransactions: Transaction[],
+  currentTransactions: Transaction[],
   recategorizedTransactions: Transaction[],
+  requestedTransactions: Transaction[],
 ): Transaction[] {
-  return mergeTransactionsById(allTransactions, recategorizedTransactions);
+  const requestedById = new Map(requestedTransactions.map(transaction => [transaction.id, transaction]));
+  const resultsById = new Map(recategorizedTransactions.map(transaction => [transaction.id, transaction]));
+
+  return currentTransactions.map(current => {
+    const requested = requestedById.get(current.id);
+    const result = resultsById.get(current.id);
+    // A response describes the dispatch snapshot, not a newer user decision.
+    if (!requested || !result ||
+        current.categorizedBy === CategorizedBy.Manual ||
+        requiresManualClassification(current.reviewReasons) ||
+        categorizationStateKey(current) !== categorizationStateKey(requested)) {
+      return current;
+    }
+
+    // A failed/omitted/truncated attempt is not a replacement classification.
+    // Explicitly unresolved model decisions can still carry a review explanation.
+    if (result.categorizedBy === CategorizedBy.Keyword ||
+        (result.classificationIssue && result.classificationIssue.kind !== 'unresolved')) {
+      return current;
+    }
+
+    // Retain newer non-classification metadata from the current saved row.
+    return current.cloneWith({
+      merchant: result.merchant,
+      category: result.category.id,
+      transactionSubType: result.transactionSubType,
+      categoryConfidence: result.categoryConfidence,
+      categorizedBy: result.categorizedBy,
+      reviewReasons: result.reviewReasons,
+      dismissedReviewReasons: result.dismissedReviewReasons,
+      classificationIssue: result.classificationIssue,
+    });
+  });
 }

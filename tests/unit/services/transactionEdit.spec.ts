@@ -1,8 +1,11 @@
 import { beforeEach, expect, it, vi } from 'vitest';
 import { makeTransaction } from '@tests/unit/factories';
 import { Transaction } from '@/models/Transaction';
-import { SourceType, TransactionType, CategorizedBy, Category, AnomalyType } from '@/types';
-import { buildSavedTransactionEdit, savedEditOf, type SavedTransactionEdit } from '@/lib/services/transactionEdit';
+import { SourceType, TransactionType, CategorizedBy, AnomalyType } from '@/types';
+import { savedEditOf } from '@tests/unit/savedEditOf';
+import { applyCategorizationResults } from '@/lib/categorization/aiCategorizer';
+import { mergeRecategorizedTransactions } from '@/lib/services/transactionEnrichmentService';
+import { buildSavedTransactionEdit, type SavedTransactionEdit } from '@/lib/services/transactionEdit';
 import { useTransactionStore } from '@/lib/store/transactionStore';
 import { useMerchantRuleStore } from '@/lib/store/merchantRuleStore';
 import { computeFlowMetrics } from '@/lib/analytics';
@@ -214,14 +217,22 @@ it.each(['per-type', 'legacy-whole-row'] as const)(
   },
 );
 
-it.each(['manual', 'rule'] as const)('a %s category edit refreshes category amount warnings', kind => {
+it.each(['manual', 'rule', 'ai'] as const)('a %s category edit refreshes category amount warnings', kind => {
   const normal = Array.from({ length: 10 }, (_, index) => purchase().cloneWith({ id: `normal-${index}`,
     description: `NORMAL SHOP ${index}`, amount: 100 + index }));
   const rows = detectAnomalies([...normal, purchase().cloneWith({ id: 'outlier', description: 'UNIQUE LARGE PURCHASE', amount: 10000 })]);
   const large = rows[rows.length - 1];
   expect(large.anomalyTypes).toEqual([AnomalyType.HighAmount]);
   useTransactionStore.setState({ transactions: rows });
-  useTransactionStore.getState().updateCategory(large.id, 'groceries', kind === 'manual' ? CategorizedBy.Manual : CategorizedBy.Rule);
+  if (kind === 'manual') {
+    useTransactionStore.getState().editTransaction(large, { ...savedEditOf(large), category: 'groceries' });
+  } else {
+    const results = applyCategorizationResults([large], [{ id: large.id, source: kind,
+      category: 'groceries', transactionSubType: 'purchase', confidence: 0.95 }]);
+    useTransactionStore.getState().replaceTransactions(mergeRecategorizedTransactions(rows, results, [large]));
+  }
+  expect(useTransactionStore.getState().transactions.find(row => row.id === large.id)?.toJSON())
+    .toMatchObject({ category: 'groceries', categorizedBy: kind });
   expect(useTransactionStore.getState().transactions.find(row => row.id === large.id)?.isAnomaly).not.toBe(true);
   expect(useTransactionStore.getState().transactions.slice(0, 10).every(row => !row.isAnomaly)).toBe(true);
 });
@@ -230,7 +241,7 @@ it.each(['update', 'delete'] as const)('the %s store path refreshes affected pee
   const rows = dismissedPair();
   useTransactionStore.setState({ transactions: rows });
   if (method === 'delete') useTransactionStore.getState().deleteTransaction(rows[0].id);
-  else useTransactionStore.getState().updateTransaction(rows[0].id, { amount: 1500 });
+  else useTransactionStore.getState().editTransaction(rows[0], { ...savedEditOf(rows[0]), amount: 1500 });
   expect(useTransactionStore.getState().transactions.every(row => !row.isAnomaly && row.anomalyDismissed === undefined)).toBe(true);
 });
 
@@ -377,13 +388,12 @@ it('missing and changed rows reject stale drafts without reverting the newer row
   expect(useTransactionStore.getState().transactions[0]).toBe(newer);
 });
 
-it('legacy category-only and generic classification writes cannot recreate B-01', () => {
+it.each(['cc_bill_payment', 'nonexistent_category_xyz'])('rejects category %s without changing the row or teaching a rule', category => {
   const original = purchase();
   useTransactionStore.setState({ transactions: [original] });
-  expect(() => useTransactionStore.getState().updateCategory(original.id, 'cc_bill_payment')).toThrow(/permitted/);
-  const payment = Category.fromId('cc_bill_payment');
-  if (!payment) throw new Error('System bill-payment category missing from test registry');
-  expect(() => useTransactionStore.getState().updateTransaction(original.id, { category: payment })).toThrow(/permitted/);
+  const before = localStorage.getItem('transaction-storage');
+  expect(() => useTransactionStore.getState().editTransaction(original, { ...savedEditOf(original), category })).toThrow(/category/i);
+  expect(localStorage.getItem('transaction-storage')).toBe(before);
   expect(useTransactionStore.getState().transactions[0]).toBe(original);
   expect(useMerchantRuleStore.getState().rules).toEqual([]);
 });

@@ -1,6 +1,7 @@
 import { test, expect, type BrowserContext } from '@playwright/test';
-import { clearAllStorage } from '@tests/utils/storageHelpers';
-import { setupTestContext } from '@tests/e2e/helpers/e2eHelpers';
+import { bankRow, seedLedger } from './helpers/uiFixtures';
+import { getTransactionsFromStorage, clearAllStorage } from '@tests/utils/storageHelpers';
+import { getCategoryById } from '@/lib/categorization/categories';
 import { skipIfNoLiveLLM, seedLiveLLMSettings } from '@tests/e2e/helpers/liveTestHelpers';
 
 /**
@@ -33,28 +34,50 @@ test.describe('Transactions Reprocess — Live LLM', () => {
   test.beforeEach(async ({ context }) => {
     skipIfNoLiveLLM();
     await clearAllStorage(context);
-    await setupTestContext(context);
     await seedLiveLLMSettings(context);
   });
 
-  test('Reprocess All recategorizes rows with real categories from the live model', async ({ page, context }) => {
+  test('legacy purchases without a subtype need review and skip generation', async ({ page, context }) => {
+    const requests: string[] = [];
+    page.on('request', request => {
+      if (request.method() === 'POST' && request.url().endsWith('/v1/chat/completions')) requests.push(request.url());
+    });
     await seedUncategorized(context);
     await page.goto('/transactions');
-
-    // All three rows are present and start uncategorized ('Other').
     await expect(page.locator('tbody tr')).toHaveCount(3);
+    await page.getByRole('button', { name: 'Reprocess All' }).click();
+    await expect(page.getByText(/0 categorized\. 0 need review\. 3 skipped/)).toBeVisible();
+    expect(requests).toEqual([]);
+    await expect(page.getByRole('button', { name: /^Review flags for/ })).toHaveCount(3);
+    expect((await getTransactionsFromStorage(page)).map(row => row.category)).toEqual(['other', 'other', 'other']);
+  });
 
-    await page.getByRole('button', { name: /Reprocess All/ }).click();
-
-    // Success only fires if recategorizeStoredTransactions resolved against the live model.
-    await expect(page.getByText('Categorization complete')).toBeVisible({ timeout: 60000 });
-
-    // No failure toast, and all three rows are still on screen after the recategorize.
-    await expect(page.getByText('Categorization failed')).toHaveCount(0);
-    await expect(page.locator('tbody tr')).toHaveCount(3);
-
-    // At least one row moved off the placeholder 'Other' category — the live model returned
-    // a real classification for a merchant with a clear signal.
-    await expect(page.locator('tbody tr').getByRole('button', { name: 'Other', exact: true })).not.toHaveCount(3);
+  test('Reprocess All saves model classifications without changing charges', async ({ page, context }) => {
+    test.setTimeout(180000);
+    const rows = LIVE_TXNS.map(({ id, description, amount, date }) =>
+      bankRow({ id, description, amount, date, merchant: description, category: 'other', transactionSubType: 'purchase' }));
+    await seedLedger(context, rows);
+    await page.goto('/transactions');
+    await expect(page.locator('tbody tr').getByText('Other', { exact: true })).toHaveCount(3);
+    const reply = page.waitForResponse(r => r.request().method() === 'POST' &&
+      r.url().endsWith('/v1/chat/completions'), { timeout: 150000 });
+    await page.getByRole('button', { name: 'Reprocess All' }).click();
+    expect((await reply).status()).toBe(200);
+    await expect(page.getByText('Categorization complete')).toBeVisible({ timeout: 150000 });
+    const saved = await getTransactionsFromStorage(page);
+    expect(saved).toHaveLength(rows.length);
+    const changed = saved.filter(row => row.categorizedBy === 'ai' && row.category !== 'other');
+    expect(changed.length).toBeGreaterThan(0);
+    await page.reload();
+    for (const row of rows) {
+      expect(saved.find(t => t.id === row.id)).toMatchObject({ amount: row.amount, description: row.description, type: row.type });
+    }
+    for (const row of changed) {
+      const category = getCategoryById(String(row.category));
+      if (!category) throw new Error('Unknown model category');
+      await expect(page.locator('tbody tr').filter({ hasText: String(row.description) })
+        .getByText(category.name, { exact: true })).toBeVisible();
+    }
+    expect(await getTransactionsFromStorage(page)).toEqual(saved);
   });
 });
