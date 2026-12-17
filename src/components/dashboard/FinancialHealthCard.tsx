@@ -30,9 +30,9 @@ export function FinancialHealthCard() {
 
   const monthlyData = useMemo(() => {
     if (!today || readiness.status === 'blocked') return { hasData: false as const };
-    const utilization = getUtilization();
     const hasCCData = getAllUniqueCards().length > 0;
     const asOf = new Date();
+    const utilization = getUtilization(asOf);
     const position = analyzeNetPosition(bankSummaries, statements, asOf, { allowUndatedBank: true });
     const netPosition = position.incomplete || currency.code !== baseCurrency.code ? undefined : position.value;
     const paymentBehavior = hasCCData ? getPaymentBehavior(12, asOf) : undefined;
@@ -173,6 +173,7 @@ export function FinancialHealthCard() {
                   {metric.label}
                 </span>
                 <Progress
+                  aria-label={`${metric.label} score`}
                   value={metric.value}
                   className="flex-1 h-1.5"
                 />

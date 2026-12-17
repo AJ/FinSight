@@ -15,12 +15,6 @@ export const TIER_TEXT_COLORS: Record<Tier, string> = {
   poor: "text-destructive",
 };
 
-export const TIER_BG_COLORS: Record<Tier, string> = {
-  excellent: "bg-success",
-  good: "bg-blue-500",
-  fair: "bg-amber-500",
-  poor: "bg-destructive",
-};
 
 // ── Utilization (lower is better) ──────────────────────────────
 
@@ -38,10 +32,21 @@ export const UTILIZATION_LABELS: Record<Tier, string> = {
   poor: "High",
 };
 
+/** Avoid rounding across a rating boundary or making a small debt look paid. */
+export function formatUtilization(ratio: number): string {
+  const percent = ratio * 100;
+  const whole = Math.round(percent);
+  if (percent > 0 && whole === 0) return "<1%";
+  if (percent > 100 && whole === 100) return ">100%";
+  if (classifyUtilization(whole / 100) === classifyUtilization(ratio)) return `${whole}%`;
+
+  const tenths = Number(percent.toFixed(1));
+  return tenths === whole ? `<${whole}%` : `${tenths}%`;
+}
+
 export interface UtilizationStatus {
   tier: Tier;
   label: string;
-  bgColor: string;
   textColor: string;
 }
 
@@ -50,7 +55,6 @@ export function getUtilizationStatus(util: number): UtilizationStatus {
   return {
     tier,
     label: UTILIZATION_LABELS[tier],
-    bgColor: TIER_BG_COLORS[tier],
     textColor: TIER_TEXT_COLORS[tier],
   };
 }

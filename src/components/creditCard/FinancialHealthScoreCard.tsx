@@ -1,67 +1,84 @@
 "use client";
 
 import { useMemo } from "react";
+import { useLocalCalendarDay } from '@/lib/useLocalCalendarDay';
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Progress } from "@/components/ui/progress";
 import { Separator } from "@/components/ui/separator";
 import { Badge } from "@/components/ui/badge";
-import { Activity, TrendingUp, TrendingDown, Percent, Clock, Wallet } from "lucide-react";
+import { Activity } from "lucide-react";
 import { useCreditCardStore } from "@/lib/store/creditCardStore";
 import { useTransactionStore } from "@/lib/store/transactionStore";
-import { FinancialHealthScore } from "@/types/creditCard";
+import { computeMonthlyFinancials } from "@/components/dashboard/financialHealth";
+import { analyzeNetPosition } from "@/lib/analytics";
+import { useSettingsStore } from '@/lib/store/settingsStore';
+import { SourceType } from '@/types';
+import { monetaryRows, transactionMoney, resolvedMoneyCurrency, BANK_FLOW_ROLES } from '@/lib/analytics/monetaryPresentation';
+import { MonetaryNotice } from '@/components/shared/MonetaryNotice';
 import {
   getHealthScoreColor,
-  getHealthScoreLabel,
   getHealthBadgeVariant,
 } from "@/lib/creditCard/creditCardClassification";
 
 interface FinancialHealthScoreCardProps {
-  /** Compact mode hides component breakdown */
+  /** Compact mode hides the factor breakdown. */
   compact?: boolean;
 }
 
 /**
- * Financial Health Score Card
+ * Financial Health Score Card (credit-cards page).
  *
- * Displays an overall financial health score based on:
- * - Credit utilization (40% weight)
- * - Full payment rate (35% weight)
- * - On-time payment rate (15% weight)
- * - Spending trend (10% weight)
- *
- * In compact mode, shows a simplified KPI-style card.
+ * Unified onto the same four-factor score as the dashboard FinancialHealthCard — Savings Rate,
+ * Credit Utilization, Net Position, and Payment Behavior — so the two pages can no longer
+ * disagree. The old credit-card-only scorer (Utilization/Full-pay/On-time/Spending, living in
+ * creditCardStore.getFinancialHealthScore) is gone; this card now reads the shared
+ * `computeMonthlyFinancials`. Unknown card payment behavior leaves the headline
+ * score unavailable instead of redistributing its weight. Other factors remain visible.
  */
 export function FinancialHealthScoreCard({ compact = false }: FinancialHealthScoreCardProps) {
   const transactions = useTransactionStore((state) => state.transactions);
-  const getFinancialHealthScore = useCreditCardStore((state) => state.getFinancialHealthScore);
-  const getTotalIncome = useTransactionStore((state) => state.getTotalIncome);
-  const getTotalExpenses = useTransactionStore((state) => state.getTotalExpenses);
+  const bankSummaries = useTransactionStore((state) => state.bankSummaries);
+  const baseCurrency = useSettingsStore(state => state.currency);
+  const readiness = useMemo(() => transactionMoney(monetaryRows(transactions, BANK_FLOW_ROLES, SourceType.Bank), baseCurrency), [transactions, baseCurrency]);
+  const moneyCurrency = resolvedMoneyCurrency(readiness, baseCurrency);
+  const getUtilization = useCreditCardStore((state) => state.getUtilization);
   const getAllUniqueCards = useCreditCardStore((state) => state.getAllUniqueCards);
+  const statements = useCreditCardStore((state) => state.statements);
+  const getPaymentBehavior = useCreditCardStore((state) => state.getPaymentBehavior);
+  const today = useLocalCalendarDay();
 
-  const hasCCData = useMemo(() => getAllUniqueCards().length > 0, [getAllUniqueCards]);
+  const hasCCData = statements.length > 0 && getAllUniqueCards().length > 0;
 
-  const healthScore: FinancialHealthScore | null = useMemo(() => {
-    if (!hasCCData) return null;
+  const monthlyData = useMemo(() => {
+    if (!today || !hasCCData || readiness.status === 'blocked') return { hasData: false } as const;
+    const asOf = new Date();
+    const utilization = getUtilization(asOf);
+    const position = analyzeNetPosition(bankSummaries, statements, asOf, { allowUndatedBank: true });
+    const netPosition = position.incomplete || moneyCurrency.code !== baseCurrency.code ? undefined : position.value;
+    const paymentBehavior = getPaymentBehavior(12, asOf);
+    return computeMonthlyFinancials(
+      transactions,
+      utilization.missingIds.length ? undefined : utilization.aggregate ?? undefined,
+      hasCCData,
+      netPosition,
+      paymentBehavior?.fullPayRate ?? undefined,
+      paymentBehavior?.onTimeRate ?? undefined,
+    );
+  }, [transactions, bankSummaries, hasCCData, getUtilization, statements, getPaymentBehavior, readiness, moneyCurrency.code, baseCurrency.code, today]);
 
-    const income = getTotalIncome();
-    const expenses = getTotalExpenses();
-    return getFinancialHealthScore(transactions, income, expenses);
-  }, [hasCCData, getFinancialHealthScore, transactions, getTotalIncome, getTotalExpenses]);
+  if (hasCCData && readiness.status === 'blocked') return <Card><CardContent className="space-y-2 p-4">
+    <h3 className="text-sm font-semibold">Health Score</h3><p className="text-lg">Not available</p><MonetaryNotice readiness={readiness} />
+  </CardContent></Card>;
 
-  // Don't show if no CC data
-  if (!hasCCData || !healthScore) {
+  // No credit-card data → nothing for this card to say on the CC page.
+  if (!hasCCData || !monthlyData.hasData) {
     return null;
   }
 
-  const { score, components } = healthScore;
-  const scoreColor = getHealthScoreColor(score);
-  const scoreLabel = getHealthScoreLabel(score);
+  const { score, scoreLabel, metrics, isPartial } = monthlyData;
+  const scoreColor = score === null ? 'text-muted-foreground' : getHealthScoreColor(score);
 
-  // Check for partial data indicator
-  const hasBankData = transactions.some((t) => t.sourceType !== "credit_card");
-  const partialInfo = !hasBankData ? "no bank stmt" : undefined;
-
-  // Compact mode: Simple KPI card
+  // Compact mode: KPI-style card.
   if (compact) {
     return (
       <Card>
@@ -70,15 +87,16 @@ export function FinancialHealthScoreCard({ compact = false }: FinancialHealthSco
             Health Score
           </div>
           <div className="text-2xl font-bold mt-1.5">
-            <span className={scoreColor}>{score}</span>
-            <span className="text-sm text-muted-foreground font-normal">/100</span>
+            <span className={scoreColor}>{score ?? 'Not available'}</span>
+            {score !== null && <span className="text-sm text-muted-foreground font-normal">/100</span>}
           </div>
           <div className="flex items-center gap-2 mt-1.5 flex-wrap">
-            <Badge variant={getHealthBadgeVariant(score)}>{scoreLabel}</Badge>
-            {partialInfo && (
-              <span className="text-xs text-muted-foreground">{partialInfo}</span>
+            {score !== null && <Badge variant={getHealthBadgeVariant(score)}>{scoreLabel}</Badge>}
+            {isPartial && score !== null && (
+              <span className="text-xs text-muted-foreground">partial score</span>
             )}
           </div>
+          {score === null && <p className="mt-2 text-sm text-muted-foreground">Payment history cannot be established.</p>}
         </CardContent>
       </Card>
     );
@@ -95,93 +113,41 @@ export function FinancialHealthScoreCard({ compact = false }: FinancialHealthSco
       <CardContent className="space-y-4">
         {/* Main Score */}
         <div className="text-center py-2">
-          <div className={`text-4xl font-bold ${scoreColor}`}>{score}</div>
-          <div className="text-sm text-muted-foreground">{scoreLabel}</div>
-          <Progress value={score} className="h-2 mt-2" />
+          <div className={`${score === null ? 'text-lg' : 'text-4xl'} font-bold ${scoreColor}`}>{score ?? 'Score not available'}</div>
+          {score !== null && <div className="text-sm text-muted-foreground">{scoreLabel}</div>}
+          {score !== null && <Progress aria-label="Financial health score" value={score} className="h-2 mt-2" />}
+          {score === null && <p className="mt-2 text-sm text-muted-foreground">Payment history cannot be established. Available factors are shown below.</p>}
+          {isPartial && score !== null && (
+            <p className="text-[10px] text-muted-foreground/70 mt-2 italic">
+              Partial score — some factors unavailable
+            </p>
+          )}
         </div>
 
         <Separator />
 
-        {/* Score Components */}
+        {/* Unified factor breakdown (Savings / Utilization / Net Position / Payments) */}
         <div className="space-y-3">
-          {/* Utilization */}
-          <div className="flex items-center justify-between">
-            <div className="flex items-center gap-2 text-sm">
-              <Percent className="w-3 h-3 text-muted-foreground" />
-              <span>Credit Utilization</span>
+          {metrics.map((metric) => (
+            <div key={metric.label} className="flex items-center justify-between">
+              <div className="text-sm text-muted-foreground">{metric.label}</div>
+              <div className="flex items-center gap-2">
+                <Progress aria-label={`${metric.label} score`} value={metric.value} className="w-20 h-1.5" />
+                <span className={`text-xs font-medium w-16 text-right ${
+                  metric.statusType === 'good' ? 'text-success' :
+                  metric.statusType === 'warning' ? 'text-warning' :
+                  'text-destructive'
+                }`}>
+                  {metric.status}
+                </span>
+              </div>
             </div>
-            <div className="flex items-center gap-2">
-              <span className={`text-sm font-medium ${getHealthScoreColor(components.utilization.score)}`}>
-                {Math.round(components.utilization.value * 100)}%
-              </span>
-              <span className="text-xs text-muted-foreground w-8">
-                {components.utilization.score}pts
-              </span>
-            </div>
-          </div>
-
-          {/* Full Pay Rate */}
-          <div className="flex items-center justify-between">
-            <div className="flex items-center gap-2 text-sm">
-              <TrendingUp className="w-3 h-3 text-muted-foreground" />
-              <span>Full Payment Rate</span>
-            </div>
-            <div className="flex items-center gap-2">
-              <span className={`text-sm font-medium ${getHealthScoreColor(components.fullPayRate.score)}`}>
-                {Math.round(components.fullPayRate.value * 100)}%
-              </span>
-              <span className="text-xs text-muted-foreground w-8">
-                {components.fullPayRate.score}pts
-              </span>
-            </div>
-          </div>
-
-          {/* On-time Rate */}
-          <div className="flex items-center justify-between">
-            <div className="flex items-center gap-2 text-sm">
-              <Clock className="w-3 h-3 text-muted-foreground" />
-              <span>On-time Payment</span>
-            </div>
-            <div className="flex items-center gap-2">
-              <span className={`text-sm font-medium ${getHealthScoreColor(components.onTimeRate.score)}`}>
-                {Math.round(components.onTimeRate.value * 100)}%
-              </span>
-              <span className="text-xs text-muted-foreground w-8">
-                {components.onTimeRate.score}pts
-              </span>
-            </div>
-          </div>
-
-          {/* Spending Trend */}
-          <div className="flex items-center justify-between">
-            <div className="flex items-center gap-2 text-sm">
-              <Wallet className="w-3 h-3 text-muted-foreground" />
-              <span>Spending vs Income</span>
-            </div>
-            <div className="flex items-center gap-2">
-              <span className={`text-sm font-medium ${getHealthScoreColor(components.spendingTrend.score)}`}>
-                {components.spendingTrend.value < 1 ? (
-                  <span className="flex items-center gap-1">
-                    <TrendingUp className="w-3 h-3" />
-                    Under budget
-                  </span>
-                ) : (
-                  <span className="flex items-center gap-1">
-                    <TrendingDown className="w-3 h-3" />
-                    Over budget
-                  </span>
-                )}
-              </span>
-              <span className="text-xs text-muted-foreground w-8">
-                {components.spendingTrend.score}pts
-              </span>
-            </div>
-          </div>
+          ))}
         </div>
 
         {/* Weights Info */}
         <p className="text-xs text-muted-foreground pt-2 border-t">
-          Weights: Utilization 40% • Full Pay 35% • On-time 15% • Spending 10%
+          Weights: Savings 40% • Utilization 25% • Net Position 20% • Payments 15%
         </p>
       </CardContent>
     </Card>

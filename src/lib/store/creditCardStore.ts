@@ -4,11 +4,9 @@ import { v4 as uuidv4 } from 'uuid';
 import {
   CreditCardStatement,
   PaymentBehavior,
-  FinancialHealthScore,
   DueDateItem,
   UtilizationResult,
   CardComparison,
-  InterestProjection,
   PaymentStrategy,
   PaymentRecommendation,
   DebtTrapAnalysis,
@@ -16,10 +14,7 @@ import {
   RewardPointsAnalysis,
   RewardPointsSummary,
 } from '@/types/creditCard';
-import { Transaction } from '@/types';
-import {
-  generateProjection,
-} from '@/lib/creditCard/interestCalculator';
+import { Transaction, SourceType } from '@/types';
 import {
   calculateAvalanche,
   calculateSnowball,
@@ -31,6 +26,15 @@ import {
   getAPRForIssuer,
 } from '@/lib/creditCard/constants';
 import { getDaysUntilDue } from '@/lib/creditCard/dueDateUrgency';
+import { outstandingOf, mostRecentPerCard, computeUtilization, rolesOf, spendingContributionOf, cardAmountCoverage } from '@/lib/analytics';
+import { isKnownAmount, sumKnownAmounts, type AmountCoverage } from '@/lib/statements/amountCoverage';
+import { readStatementDate, statementDateEvidence, selectLatestStatement } from '@/lib/statements/statementDates';
+import { monthKey } from '@/lib/dateFormatter';
+import { summarizeStatementPayments } from '@/lib/creditCard/paymentAssessment';
+import { repaymentDecimalPlaces } from '@/lib/creditCard/repaymentMoney';
+import { useSettingsStore } from './settingsStore';
+import { cardStatementKey, hasMalformedCardIdentity, identityText } from '@/lib/statements/identity';
+import { checkRewardDetails } from '@/lib/creditCard/rewardDetails';
 
 /** Ensure a value is a proper Date object */
 function toDate(v: Date | string): Date {
@@ -43,25 +47,26 @@ function rehydrateStatement(stmt: CreditCardStatement): CreditCardStatement {
     ...stmt,
     parseDate: toDate(stmt.parseDate),
     statementPeriod: {
-      start: toDate(stmt.statementPeriod.start),
-      end: toDate(stmt.statementPeriod.end),
+      start: readStatementDate(stmt.statementPeriod?.start),
+      end: readStatementDate(stmt.statementPeriod?.end),
     },
-    statementDate: toDate(stmt.statementDate),
-    paymentDueDate: toDate(stmt.paymentDueDate),
+    statementDate: readStatementDate(stmt.statementDate),
+    paymentDueDate: readStatementDate(stmt.paymentDueDate),
+    lastTransactionDate: readStatementDate(stmt.lastTransactionDate),
     // Ensure isPaid has a default value
     isPaid: stmt.isPaid ?? false,
   };
 
   // Rehydrate paidDate if present
   if (stmt.paidDate) {
-    rehydrated.paidDate = toDate(stmt.paidDate);
+    rehydrated.paidDate = readStatementDate(stmt.paidDate) ?? undefined;
   }
 
   // Rehydrate rewardPoints.expiringNextDate if present
   if (stmt.rewardPoints?.expiringNextDate) {
     rehydrated.rewardPoints = {
       ...stmt.rewardPoints,
-      expiringNextDate: toDate(stmt.rewardPoints.expiringNextDate),
+      expiringNextDate: readStatementDate(stmt.rewardPoints.expiringNextDate) ?? undefined,
     };
   }
 
@@ -82,22 +87,20 @@ interface CreditCardStore {
   // Queries
   getStatementsByCard: (cardIssuer: string, cardLastFour: string) => CreditCardStatement[];
   getStatementsByIssuer: (issuer: string) => CreditCardStatement[];
-  getMostRecentStatement: (cardIssuer: string, cardLastFour: string) => CreditCardStatement | undefined;
-  getAllUniqueCards: () => { cardIssuer: string; cardLastFour: string; cardHolder?: string }[];
-  getTotalOutstanding: () => number;
-  getTotalCreditLimit: () => number;
-  getUtilization: () => UtilizationResult;
-  getDueDates: () => DueDateItem[];
-  getPaymentBehavior: (months: number) => PaymentBehavior;
-  getFinancialHealthScore: (transactions: Transaction[], income: number, expenses: number) => FinancialHealthScore;
+  getMostRecentStatement: (cardIssuer: string, cardLastFour: string, statementId?: string) => CreditCardStatement | undefined;
+  getAllUniqueCards: () => { cardIssuer: string; cardLastFour: string; cardHolder?: string; identityKey: string; statementId?: string }[];
+  getTotalOutstanding: () => AmountCoverage;
+  getTotalCreditLimit: () => AmountCoverage;
+  getUtilization: (asOf?: Date) => UtilizationResult;
+  getDueDates: (now?: Date) => DueDateItem[];
+  getPaymentBehavior: (months: number, now?: Date, endingMonth?: Date) => PaymentBehavior;
   getCardComparison: (transactions: Transaction[], periodStart: Date, periodEnd: Date) => CardComparison[];
   // New queries
   getUnpaidStatements: () => CreditCardStatement[];
-  getInterestProjections: () => InterestProjection[];
-  getPaymentRecommendations: (availableAmount: number, strategy: PaymentStrategy) => PaymentRecommendation;
+  getPaymentRecommendations: (availableAmount: number, strategy: PaymentStrategy, decimalPlaces?: number) => PaymentRecommendation & { missingCards: string[] };
   getDebtTrapAnalysis: () => DebtTrapAnalysis;
   getCashbackAnalysis: () => CashbackAnalysis;
-  getRewardPointsAnalysis: () => RewardPointsAnalysis;
+  getRewardPointsAnalysis: (now?: Date) => RewardPointsAnalysis;
 }
 
 export const useCreditCardStore = create<CreditCardStore>()(
@@ -108,12 +111,12 @@ export const useCreditCardStore = create<CreditCardStore>()(
 
       addStatement: (statement) =>
         set((state) => ({
-          statements: [...state.statements, statement],
+          statements: [...state.statements, rehydrateStatement(statement)],
         })),
 
       addStatements: (newStatements) =>
         set((state) => ({
-          statements: [...state.statements, ...newStatements],
+          statements: [...state.statements, ...newStatements.map(rehydrateStatement)],
         })),
 
       clearStatements: () =>
@@ -127,24 +130,24 @@ export const useCreditCardStore = create<CreditCardStore>()(
       getStatementsByIssuer: (issuer) =>
         get().statements.filter((s) => s.cardIssuer === issuer),
 
-      getMostRecentStatement: (cardIssuer, cardLastFour) => {
+      getMostRecentStatement: (cardIssuer, cardLastFour, statementId) => {
+        if (statementId) return get().statements.find(statement => statement.id === statementId);
         const cardStatements = get().getStatementsByCard(cardIssuer, cardLastFour);
-        if (cardStatements.length === 0) return undefined;
-        return cardStatements.reduce((latest, stmt) =>
-          stmt.statementDate > latest.statementDate ? stmt : latest
-        );
+        return selectLatestStatement(cardStatements).statement;
       },
 
       getAllUniqueCards: () => {
-        const cardMap = new Map<string, { cardIssuer: string; cardLastFour: string; cardHolder?: string }>();
+        const cardMap = new Map<string, { cardIssuer: string; cardLastFour: string; cardHolder?: string; identityKey: string; statementId?: string }>();
 
         for (const stmt of get().statements) {
-          const key = `${stmt.cardIssuer}-${stmt.cardLastFour}`;
+          const key = cardStatementKey(stmt);
           if (!cardMap.has(key)) {
             cardMap.set(key, {
               cardIssuer: stmt.cardIssuer,
               cardLastFour: stmt.cardLastFour,
               cardHolder: stmt.cardHolder,
+              identityKey: key,
+              statementId: hasMalformedCardIdentity(stmt) ? stmt.id : undefined,
             });
           }
         }
@@ -152,219 +155,141 @@ export const useCreditCardStore = create<CreditCardStore>()(
         return Array.from(cardMap.values());
       },
 
-      getTotalOutstanding: () => {
-        const uniqueCards = get().getAllUniqueCards();
-        let total = 0;
+      getTotalOutstanding: () => cardAmountCoverage(get().statements, outstandingOf),
 
-        for (const card of uniqueCards) {
-          const recent = get().getMostRecentStatement(card.cardIssuer, card.cardLastFour);
-          if (recent) {
-            total += recent.totalDue;
-          }
-        }
+      getTotalCreditLimit: () => cardAmountCoverage(get().statements, s => s.creditLimit),
 
-        return total;
-      },
+      getUtilization: (asOf = new Date()) => computeUtilization(get().statements, asOf),
 
-      getTotalCreditLimit: () => {
-        const uniqueCards = get().getAllUniqueCards();
-        let total = 0;
-
-        for (const card of uniqueCards) {
-          const recent = get().getMostRecentStatement(card.cardIssuer, card.cardLastFour);
-          if (recent) {
-            total += recent.creditLimit;
-          }
-        }
-
-        return total;
-      },
-
-      getUtilization: () => {
-        const uniqueCards = get().getAllUniqueCards();
-        const perCard = new Map();
-        let totalDue = 0;
-        let totalLimit = 0;
-
-        for (const card of uniqueCards) {
-          const recent = get().getMostRecentStatement(card.cardIssuer, card.cardLastFour);
-          if (recent) {
-            const utilization = recent.creditLimit > 0 ? recent.totalDue / recent.creditLimit : 0;
-            const key = `${card.cardIssuer}-${card.cardLastFour}`;
-            perCard.set(key, {
-              issuer: card.cardIssuer,
-              lastFour: card.cardLastFour,
-              utilization,
-              totalDue: recent.totalDue,
-              creditLimit: recent.creditLimit,
-            });
-            totalDue += recent.totalDue;
-            totalLimit += recent.creditLimit;
-          }
-        }
-
-        return {
-          perCard,
-          aggregate: totalLimit > 0 ? totalDue / totalLimit : 0,
-          totalDue,
-          totalLimit,
-        };
-      },
-
-      getDueDates: () => {
+      getDueDates: (now = new Date()) => {
         const uniqueCards = get().getAllUniqueCards();
         const dueDates: DueDateItem[] = [];
 
         for (const card of uniqueCards) {
-          const recent = get().getMostRecentStatement(card.cardIssuer, card.cardLastFour);
-          // Skip if no statement or already paid
-          if (!recent || recent.isPaid) continue;
+          const recent = get().getMostRecentStatement(card.cardIssuer, card.cardLastFour, card.statementId);
+          // A known zero bill has no payment obligation. Missing dues stay visible.
+          if (!recent || outstandingOf(recent) === 0) continue;
 
-          const dueDate = toDate(recent.paymentDueDate);
-          const daysUntilDue = getDaysUntilDue(dueDate);
+          const dueDate = readStatementDate(recent.paymentDueDate);
+          const daysUntilDue = dueDate ? getDaysUntilDue(dueDate, now) : null;
 
           dueDates.push({
             cardIssuer: card.cardIssuer,
             cardLastFour: card.cardLastFour,
+            statementId: recent.id,
             dueDate,
             totalDue: recent.totalDue,
             minimumDue: recent.minimumDue,
             daysUntilDue,
-            isOverdue: daysUntilDue < 0,
+            isOverdue: daysUntilDue !== null && daysUntilDue < 0,
           });
         }
 
-        return dueDates.sort((a, b) => a.daysUntilDue - b.daysUntilDue);
+        return dueDates.sort((a, b) => (a.daysUntilDue ?? Infinity) - (b.daysUntilDue ?? Infinity) || 0);
       },
 
-      getPaymentBehavior: (months) => {
+      getPaymentBehavior: (months, now = new Date(), endingMonth = now) => {
+        if (!Number.isInteger(months) || months <= 0 ||
+          !Number.isFinite(now.getTime()) || !Number.isFinite(endingMonth.getTime())) {
+          throw new Error('Payment history requires positive whole months and valid dates');
+        }
         const { statements } = get();
-        const now = new Date();
-        const cutoffDate = new Date(now.getFullYear(), now.getMonth() - months, 1);
+        const cutoffDate = new Date(endingMonth.getFullYear(), endingMonth.getMonth() - months + 1, 1);
+        const nextMonth = new Date(endingMonth.getFullYear(), endingMonth.getMonth() + 1, 1);
+        // Calendar selection and evidence cutoff are separate: future instants stay excluded.
+        const periodEnd = new Date(nextMonth.getTime() - 1);
 
-        const recentStatements = statements.filter(
-          (s) => toDate(s.statementDate) >= cutoffDate
-        );
+        const undatedStatementCount = statements.filter(s => !statementDateEvidence(s).date).length;
+        const recentStatements = statements.filter(s => {
+          const date = statementDateEvidence(s).date;
+          return date && date >= cutoffDate && date <= periodEnd && date <= now;
+        });
 
         if (recentStatements.length === 0) {
           return {
-            fullPayRate: 0,
-            onTimeRate: 0,
+            paymentEvidence: summarizeStatementPayments([]),
+            fullPayRate: null,
+            onTimeRate: null,
+            undatedStatementCount,
+            unknownDueDateCount: 0,
             totalInterestPaid: 0,
+            interestCoverage: sumKnownAmounts([]),
+            fullPayEligibleCount: 0,
+            onTimeEligibleCount: 0,
             statementCount: 0,
-            period: { start: cutoffDate, end: now },
+            period: { start: cutoffDate, end: periodEnd },
           };
         }
 
-        // Calculate full pay rate (payment >= totalDue)
-        const fullPayCount = recentStatements.filter(
-          (s) => s.paymentsReceived >= s.totalDue
-        ).length;
-        const fullPayRate = fullPayCount / recentStatements.length;
-
-        // Calculate on-time rate (payment received before due date)
-        // Note: This is approximate - we don't have exact payment dates
-        // We assume payment was on-time if no late fee was charged
-        const onTimeCount = recentStatements.filter(
-          (s) => !s.lateFee || s.lateFee === 0
-        ).length;
-        const onTimeRate = onTimeCount / recentStatements.length;
+        // Summary credits concern earlier debt and can include refunds/cashback.
+        // No saved allocation establishes full payment or actual payment timing.
+        const paymentEvidence = summarizeStatementPayments(recentStatements);
+        const knownDueStatements = recentStatements.filter(s => readStatementDate(s.paymentDueDate));
 
         // Calculate total interest paid
-        const totalInterestPaid = recentStatements.reduce(
-          (sum, s) => sum + (s.interestCharged || 0),
-          0
-        );
+        const interestCoverage = sumKnownAmounts(recentStatements.map(s => ({ id: s.id, amount: s.interestCharged })));
 
         return {
-          fullPayRate,
-          onTimeRate,
-          totalInterestPaid,
+          paymentEvidence,
+          fullPayRate: null,
+          onTimeRate: null,
+          undatedStatementCount,
+          unknownDueDateCount: recentStatements.length - knownDueStatements.length,
+          totalInterestPaid: interestCoverage.value,
+          interestCoverage,
+          fullPayEligibleCount: 0,
+          onTimeEligibleCount: 0,
           statementCount: recentStatements.length,
-          period: { start: cutoffDate, end: now },
-        };
-      },
-
-      getFinancialHealthScore: (transactions, income, expenses) => {
-        const utilization = get().getUtilization();
-        const paymentBehavior = get().getPaymentBehavior(12);
-
-        // Utilization score (40% weight)
-        let utilizationScore = 40; // Default
-        if (utilization.aggregate < 0.10) utilizationScore = 100;
-        else if (utilization.aggregate < 0.30) utilizationScore = 80;
-        else if (utilization.aggregate < 0.50) utilizationScore = 60;
-
-        // Full pay rate score (35% weight)
-        const fullPayScore = paymentBehavior.fullPayRate * 100;
-
-        // On-time rate score (15% weight)
-        const onTimeScore = paymentBehavior.onTimeRate * 100;
-
-        // Spending trend score (10% weight)
-        let spendingTrendScore = 50;
-        let spendingTrendValue = 1;
-        if (income > 0) {
-          spendingTrendValue = expenses / income;
-          spendingTrendScore = spendingTrendValue < 1 ? 100 : 50;
-        }
-
-        // Calculate weighted total
-        const score = Math.round(
-          utilizationScore * 0.40 +
-          fullPayScore * 0.35 +
-          onTimeScore * 0.15 +
-          spendingTrendScore * 0.10
-        );
-
-        return {
-          score,
-          components: {
-            utilization: { value: utilization.aggregate, score: utilizationScore },
-            fullPayRate: { value: paymentBehavior.fullPayRate, score: fullPayScore },
-            onTimeRate: { value: paymentBehavior.onTimeRate, score: onTimeScore },
-            spendingTrend: { value: spendingTrendValue, score: spendingTrendScore },
-          },
-          calculatedAt: new Date(),
+          period: { start: cutoffDate, end: periodEnd },
         };
       },
 
       getCardComparison: (transactions, periodStart, periodEnd) => {
-        const uniqueCards = get().getAllUniqueCards();
+        if (!Number.isFinite(periodStart.getTime()) || !Number.isFinite(periodEnd.getTime()) || periodStart > periodEnd) {
+          throw new Error('Card comparison requires a valid ordered period');
+        }
+        const { statements } = get();
         const utilization = get().getUtilization();
-
-        // Filter transactions by period
-        const periodTxns = transactions.filter((t) => {
-          const date = toDate(t.date);
-          return date >= periodStart && date <= periodEnd && t.sourceType === 'credit_card';
-        });
-
-        return uniqueCards.map((card) => {
-          const key = `${card.cardIssuer}-${card.cardLastFour}`;
-          const cardTxns = periodTxns.filter(
-            (t) => t.cardIssuer === card.cardIssuer && t.cardLastFour === card.cardLastFour
-          );
-
-          const totalSpend = cardTxns.reduce((sum, t) => sum + Math.abs(t.amount), 0);
-          const categoryBreakdown: Record<string, number> = {};
-
-          for (const txn of cardTxns) {
-            const cat = txn.category?.id || 'uncategorized';
-            categoryBreakdown[cat] = (categoryBreakdown[cat] || 0) + Math.abs(txn.amount);
+        const cards = new Map<string, CardComparison>();
+        const ensureCard = (issuer?: string, lastFour?: string) => {
+          const known = Boolean(issuer && lastFour);
+          const key = known ? JSON.stringify([issuer, lastFour]) : '__unknown_card';
+          let card = cards.get(key);
+          if (!card) {
+            // The spending period can be historical. The utilization date and ratio
+            // must both describe the same current statement.
+            const snapshot = known ? utilization.perCard.get(`${issuer}-${lastFour}`) : undefined;
+            card = { key, cardIssuer: known ? issuer! : '', cardLastFour: known ? lastFour! : '',
+              cardLabel: known ? `${issuer} ****${lastFour}` : 'Unknown card',
+              totalSpend: 0, transactionCount: 0, categoryBreakdown: {}, cashback: 0,
+              utilization: snapshot?.utilization ?? null,
+              utilizationDate: snapshot?.dateEvidence ?? { date: null, basis: null },
+              utilizationNote: [snapshot?.ambiguous ? 'Statement ordering is uncertain; this is the best-effort selected snapshot.' : undefined,
+                snapshot?.reason].filter(Boolean).join(' ') || undefined,
+            };
+            cards.set(key, card);
           }
-
-          const cardUtil = utilization.perCard.get(key);
-
-          return {
-            cardIssuer: card.cardIssuer,
-            cardLastFour: card.cardLastFour,
-            cardLabel: `${card.cardIssuer} ****${card.cardLastFour}`,
-            totalSpend,
-            transactionCount: cardTxns.length,
-            utilization: cardUtil?.utilization || 0,
-            categoryBreakdown,
-          };
-        }).sort((a, b) => b.totalSpend - a.totalSpend);
+          return card;
+        };
+        for (const statement of statements) ensureCard(statement.cardIssuer, statement.cardLastFour);
+        for (const transaction of transactions) {
+          if (transaction.sourceType !== SourceType.CreditCard) continue;
+          const date = toDate(transaction.date);
+          if (!Number.isFinite(date.getTime()) || date < periodStart || date > periodEnd) continue;
+          const roles = rolesOf(transaction);
+          if (!roles.some(role => role === 'spend' || role === 'spendOffset' || role === 'cardCashback')) continue;
+          const card = ensureCard(transaction.cardIssuer, transaction.cardLastFour);
+          const contribution = spendingContributionOf(transaction);
+          card.totalSpend += contribution.grossSpend - contribution.spendRefunds - contribution.cardCashback;
+          card.cashback += contribution.cardCashback;
+          card.transactionCount++;
+          // General cashback has no evidence tying it to a purchase category.
+          if (roles.includes('spend') || roles.includes('spendOffset')) {
+            const category = transaction.category?.id || 'uncategorized';
+            card.categoryBreakdown[category] = (card.categoryBreakdown[category] ?? 0) + contribution.grossSpend - contribution.spendRefunds;
+          }
+        }
+        return [...cards.values()].sort((a, b) => b.totalSpend - a.totalSpend || a.key.localeCompare(b.key));
       },
 
       // New actions
@@ -372,7 +297,7 @@ export const useCreditCardStore = create<CreditCardStore>()(
         set((state) => ({
           statements: state.statements.map((s) =>
             s.id === statementId
-              ? { ...s, isPaid: true, paidDate, paidAmount: paidAmount ?? s.totalDue }
+              ? { ...s, isPaid: true, paidDate, paidAmount: paidAmount ?? s.totalDue ?? undefined }
               : s
           ),
         })),
@@ -387,46 +312,23 @@ export const useCreditCardStore = create<CreditCardStore>()(
       // New queries
       getUnpaidStatements: () => {
         const { statements } = get();
-        const now = new Date();
         return statements
           .filter((s) => !s.isPaid)
-          .filter((s) => toDate(s.paymentDueDate) >= now || toDate(s.paymentDueDate) < now)
-          .sort((a, b) => toDate(a.paymentDueDate).getTime() - toDate(b.paymentDueDate).getTime());
+          .sort((a, b) => (readStatementDate(a.paymentDueDate)?.getTime() ?? Infinity) -
+            (readStatementDate(b.paymentDueDate)?.getTime() ?? Infinity) || 0);
       },
 
-      getInterestProjections: () => {
-        const uniqueCards = get().getAllUniqueCards();
-        const projections: InterestProjection[] = [];
-
-        for (const card of uniqueCards) {
-          const recent = get().getMostRecentStatement(card.cardIssuer, card.cardLastFour);
-          if (recent && recent.totalDue > 0) {
-            const apr = getAPRForIssuer(card.cardIssuer, recent.apr);
-            projections.push(generateProjection(recent, apr));
-          }
-        }
-
-        return projections;
-      },
-
-      getPaymentRecommendations: (availableAmount, strategy) => {
-        const uniqueCards = get().getAllUniqueCards();
-        const cardsWithDebt = uniqueCards
-          .map((card) => {
-            const recent = get().getMostRecentStatement(card.cardIssuer, card.cardLastFour);
-            return {
-              issuer: card.cardIssuer,
-              lastFour: card.cardLastFour,
-              balance: recent?.totalDue ?? 0,
-              apr: recent ? getAPRForIssuer(card.cardIssuer, recent.apr) : 0.408,
-            };
-          })
-          .filter((c) => c.balance > 0);
-
-        if (strategy === 'avalanche') {
-          return calculateAvalanche(cardsWithDebt, availableAmount);
-        }
-        return calculateSnowball(cardsWithDebt, availableAmount);
+      getPaymentRecommendations: (availableAmount, strategy, decimalPlaces = repaymentDecimalPlaces(useSettingsStore.getState().currency.code)) => {
+        const cardsWithDebt = mostRecentPerCard(get().statements).flatMap(recent => {
+          const balance = outstandingOf(recent);
+          const apr = getAPRForIssuer(recent.cardIssuer, recent.apr);
+          return balance === null || balance > 0 ? [{ issuer: identityText(recent.cardIssuer), lastFour: identityText(recent.cardLastFour), balance,
+            identityUnavailable: hasMalformedCardIdentity(recent),
+            minimumDue: recent.minimumDue,
+            apr, aprAssumed: recent.apr !== apr }] : [];
+        });
+        return strategy === 'avalanche' ? calculateAvalanche(cardsWithDebt, availableAmount, decimalPlaces)
+          : calculateSnowball(cardsWithDebt, availableAmount, decimalPlaces);
       },
 
       getDebtTrapAnalysis: () => {
@@ -436,104 +338,83 @@ export const useCreditCardStore = create<CreditCardStore>()(
 
       getCashbackAnalysis: () => {
         const { statements } = get();
-        const byCard = new Map<string, { cashback: number; spend: number; periods: Map<string, number> }>();
-
+        const byCard = new Map<string, CreditCardStatement[]>();
         for (const stmt of statements) {
-          const key = `${stmt.cardIssuer}-${stmt.cardLastFour}`;
-          if (!byCard.has(key)) {
-            byCard.set(key, { cashback: 0, spend: 0, periods: new Map() });
-          }
-          const card = byCard.get(key)!;
-          card.cashback += stmt.cashbackEarned ?? 0;
-          card.spend += stmt.purchasesAndCharges;
-
-          const period = `${toDate(stmt.statementDate).getFullYear()}-${String(toDate(stmt.statementDate).getMonth() + 1).padStart(2, '0')}`;
-          card.periods.set(period, (card.periods.get(period) ?? 0) + (stmt.cashbackEarned ?? 0));
+          const key = cardStatementKey(stmt);
+          byCard.set(key, [...(byCard.get(key) ?? []), stmt]);
         }
-
-        const byCardArray = Array.from(byCard.entries()).map(([key, data]) => {
-          const [issuer, lastFour] = key.split('-');
+        const amounts = (rows: CreditCardStatement[]) => sumKnownAmounts(rows.map(s => ({ id: s.id, amount: s.cashbackEarned })));
+        const byCardArray = Array.from(byCard.values()).map(history => {
+          const periods = new Map<string, CreditCardStatement[]>();
+          for (const stmt of history) {
+            const date = statementDateEvidence(stmt).date;
+            const period = date ? monthKey(date) : 'Date unknown';
+            periods.set(period, [...(periods.get(period) ?? []), stmt]);
+          }
+          const coverage = amounts(history);
           return {
-            cardIssuer: issuer,
-            cardLastFour: lastFour,
-            totalCashback: data.cashback,
-            cashbackByPeriod: Array.from(data.periods.entries())
-              .map(([period, cashback]) => ({ period, cashback }))
+            identityKey: cardStatementKey(history[0]),
+            cardIssuer: history[0].cardIssuer,
+            cardLastFour: history[0].cardLastFour,
+            totalCashback: coverage.value,
+            coverage,
+            cashbackByPeriod: Array.from(periods.entries())
+              .map(([period, rows]) => { const coverage = amounts(rows); return { period, cashback: coverage.value, coverage }; })
               .sort((a, b) => a.period.localeCompare(b.period)),
-            averageCashbackRate: data.spend > 0 ? data.cashback / data.spend : 0,
           };
         });
-
-        const totalCashbackAllCards = byCardArray.reduce((sum, c) => sum + c.totalCashback, 0);
-        const sortedByRate = [...byCardArray].sort((a, b) => b.averageCashbackRate - a.averageCashbackRate);
-        const bestCard = sortedByRate[0]?.averageCashbackRate > 0
-          ? { issuer: sortedByRate[0].cardIssuer, lastFour: sortedByRate[0].cardLastFour, rate: sortedByRate[0].averageCashbackRate }
-          : null;
-
+        const coverage = amounts(statements);
         return {
-          totalCashbackAllCards,
+          totalCashbackAllCards: coverage.value,
+          coverage,
           byCard: byCardArray,
-          bestCard,
         };
       },
 
-      getRewardPointsAnalysis: () => {
+      getRewardPointsAnalysis: (now = new Date()) => {
         const { statements } = get();
-        const byCard = new Map<string, RewardPointsSummary>();
         const expiringSoon: RewardPointsAnalysis['expiringSoon'] = [];
-
-        for (const stmt of statements) {
-          const key = `${stmt.cardIssuer}-${stmt.cardLastFour}`;
-
-          if (stmt.rewardPoints) {
-            if (!byCard.has(key)) {
-              byCard.set(key, {
-                cardIssuer: stmt.cardIssuer,
-                cardLastFour: stmt.cardLastFour,
-                currentBalance: 0,
-                totalEarned: 0,
-                totalRedeemed: 0,
-                totalExpired: 0,
-                earningRate: 0,
-              });
-            }
-
-            const card = byCard.get(key)!;
-            card.currentBalance = stmt.rewardPoints.closingBalance;
-            card.totalEarned += stmt.rewardPoints.earned;
-            card.totalRedeemed += stmt.rewardPoints.redeemed;
-            card.totalExpired += stmt.rewardPoints.expired;
-
-            // Calculate earning rate
-            if (stmt.purchasesAndCharges > 0) {
-              const periodRate = stmt.rewardPoints.earned / (stmt.purchasesAndCharges / 100);
-              card.earningRate = (card.earningRate + periodRate) / 2;
-            }
-
-            // Track expiring points
-            if (stmt.rewardPoints.expiringNext && stmt.rewardPoints.expiringNextDate) {
-              const expDate = toDate(stmt.rewardPoints.expiringNextDate);
-              const thirtyDaysFromNow = new Date();
-              thirtyDaysFromNow.setDate(thirtyDaysFromNow.getDate() + 90);
-
-              if (expDate <= thirtyDaysFromNow) {
-                expiringSoon.push({
-                  cardIssuer: stmt.cardIssuer,
-                  cardLastFour: stmt.cardLastFour,
-                  points: stmt.rewardPoints.expiringNext,
-                  expiryDate: expDate,
-                });
+        const rewardStatements = new Map<string, CreditCardStatement[]>();
+        for (const statement of statements) {
+          const key = cardStatementKey(statement);
+          rewardStatements.set(key, [...(rewardStatements.get(key) ?? []), statement]);
+        }
+        const horizon = new Date(now); horizon.setDate(horizon.getDate() + 90);
+        const byCardArray: RewardPointsSummary[] = Array.from(rewardStatements.values()).map(history => {
+          const latest = selectLatestStatement(history).statement!;
+          const rewards = latest.rewardPoints;
+          const reportedDetails = checkRewardDetails({ changes: rewards?.changes, expiry: rewards?.expiry }).data;
+          const earnedCoverage = sumKnownAmounts(history.map(s => ({ id: s.id, amount: s.rewardPoints?.earned })));
+          const redeemedCoverage = sumKnownAmounts(history.map(s => ({ id: s.id, amount: s.rewardPoints?.redeemed })));
+          const expiredCoverage = sumKnownAmounts(history.map(s => ({ id: s.id, amount: s.rewardPoints?.expired })));
+          const expiryDate = readStatementDate(rewards?.expiringNextDate);
+          const expiryKnown = reportedDetails.expiry != null
+            || (isKnownAmount(rewards?.expiringNext) && (rewards.expiringNext === 0 || expiryDate !== null));
+          if (reportedDetails.expiry != null) {
+            for (const entry of reportedDetails.expiry) {
+              const date = readStatementDate(entry.date);
+              // Only a printed exact date supports a current expiry alert.
+              // Relative/undated buckets remain visible as statement information.
+              if (date && entry.points !== null && entry.points > 0 && date >= now && date <= horizon) {
+                expiringSoon.push({ cardIssuer: latest.cardIssuer, cardLastFour: latest.cardLastFour,
+                  points: entry.points, expiryDate: date });
               }
             }
+          } else if (expiryDate && rewards && isKnownAmount(rewards.expiringNext) && rewards.expiringNext > 0 && expiryDate >= now && expiryDate <= horizon) {
+            expiringSoon.push({ cardIssuer: latest.cardIssuer, cardLastFour: latest.cardLastFour,
+              points: rewards.expiringNext, expiryDate });
           }
-        }
-
-        // Calculate totals
-        const byCardArray = Array.from(byCard.values());
-        const totalPointsAllCards = byCardArray.reduce((sum, c) => sum + c.currentBalance, 0);
-
+          return { identityKey: cardStatementKey(latest), cardIssuer: latest.cardIssuer, cardLastFour: latest.cardLastFour,
+            currentBalance: isKnownAmount(rewards?.closingBalance) ? rewards.closingBalance : null,
+            totalEarned: earnedCoverage.value, totalRedeemed: redeemedCoverage.value, totalExpired: expiredCoverage.value,
+            earnedCoverage, redeemedCoverage, expiredCoverage, expiryKnown,
+            reportedDetails, reportedStatementDate: readStatementDate(latest.statementDate) };
+        });
+        const coverage = sumKnownAmounts(byCardArray.map(c => ({ id: `${c.cardIssuer} ****${c.cardLastFour}`, amount: c.currentBalance })));
         return {
-          totalPointsAllCards,
+          totalPointsAllCards: statements.some(hasMalformedCardIdentity) ? null : coverage.value,
+          coverage: statements.some(hasMalformedCardIdentity) ? { ...coverage, value: null } : coverage,
+          identityUnavailable: statements.some(hasMalformedCardIdentity),
           byCard: byCardArray,
           expiringSoon: expiringSoon.sort((a, b) => a.expiryDate.getTime() - b.expiryDate.getTime()),
         };

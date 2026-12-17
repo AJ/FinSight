@@ -11,7 +11,6 @@ import {
   getHealthScoreLabel,
   getHealthBadgeVariant,
   TIER_TEXT_COLORS,
-  TIER_BG_COLORS,
   UTILIZATION_LABELS,
   PAYMENT_RATE_LABELS,
   HEALTH_SCORE_LABELS,
@@ -30,7 +29,6 @@ describe("Tier infrastructure", () => {
     const expected: Tier[] = ["excellent", "good", "fair", "poor"];
     for (const key of expected) {
       expect(TIER_TEXT_COLORS[key]).toBeDefined();
-      expect(TIER_BG_COLORS[key]).toBeDefined();
       expect(UTILIZATION_LABELS[key]).toBeDefined();
       expect(PAYMENT_RATE_LABELS[key]).toBeDefined();
       expect(HEALTH_SCORE_LABELS[key]).toBeDefined();
@@ -73,7 +71,6 @@ describe("getUtilizationStatus", () => {
     const status = getUtilizationStatus(0.05);
     expect(status.tier).toBe("excellent");
     expect(status.label).toBe("Excellent");
-    expect(status.bgColor).toBe(TIER_BG_COLORS.excellent);
     expect(status.textColor).toBe(TIER_TEXT_COLORS.excellent);
   });
 

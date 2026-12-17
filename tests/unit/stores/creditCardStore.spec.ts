@@ -34,6 +34,37 @@ function makeStatement(overrides: Partial<CreditCardStatement> = {}): CreditCard
 }
 
 describe('creditCardStore', () => {
+  describe('07D missing and out-of-order date evidence', () => {
+    it('retains an unpaid statement with no deadline through persistence without fabricating overdue status', async () => {
+      useCreditCardStore.getState().addStatement(makeStatement({ statementDate: null,
+        statementPeriod: { start: null, end: null }, lastTransactionDate: new Date('2025-11-27'), paymentDueDate: null }));
+      await useCreditCardStore.persist.rehydrate();
+      expect(useCreditCardStore.getState().statements[0]).toMatchObject({ statementDate: null,
+        statementPeriod: { start: null, end: null }, paymentDueDate: null, lastTransactionDate: new Date('2025-11-27') });
+      expect(useCreditCardStore.getState().getDueDates()[0]).toMatchObject({ dueDate: null, daysUntilDue: null, isOverdue: false, totalDue: 50000 });
+      expect(useCreditCardStore.getState().getUnpaidStatements()).toHaveLength(1);
+    });
+    it('does not replace a newer points snapshot when an older statement is imported afterwards', () => {
+      const points = { openingBalance: 0, earned: 100, redeemed: 0, expired: 0, closingBalance: 100 };
+      useCreditCardStore.getState().addStatements([
+        makeStatement({ id: 'nov', statementDate: null, statementPeriod: { start: null, end: new Date('2025-11-30') }, rewardPoints: { ...points, closingBalance: 200 } }),
+        makeStatement({ id: 'oct', statementDate: new Date('2025-10-02'), rewardPoints: points }),
+      ]);
+      expect(useCreditCardStore.getState().getRewardPointsAnalysis()).toMatchObject({ totalPointsAllCards: 200,
+        byCard: [{ currentBalance: 200, totalEarned: 200 }] });
+      expect(useCreditCardStore.getState().getMostRecentStatement('HDFC', '1234')?.id).toBe('nov');
+    });
+    it('keeps cashback with unknown dates visible without assigning it to the upload month', () => {
+      useCreditCardStore.getState().addStatement(makeStatement({ statementDate: null,
+        statementPeriod: { start: null, end: null }, cashbackEarned: 50 }));
+      expect(useCreditCardStore.getState().getCashbackAnalysis().byCard[0].cashbackByPeriod).toEqual([{ period: 'Date unknown', cashback: 50,
+        coverage: { value: 50, knownCount: 1, totalCount: 1, missingIds: [] } }]);
+    });
+    it('does not claim an on-time payment rate when all deadlines are unknown', () => {
+      useCreditCardStore.getState().addStatement(makeStatement({ statementDate: new Date(), paymentDueDate: null, paymentsReceived: 50000 }));
+      expect(useCreditCardStore.getState().getPaymentBehavior(6)).toMatchObject({ fullPayRate: null, onTimeRate: null, unknownDueDateCount: 1 });
+    });
+  });
   describe('addStatement', () => {
     it('appends a statement', () => {
       useCreditCardStore.getState().addStatement(makeStatement());
@@ -183,6 +214,16 @@ describe('creditCardStore', () => {
   });
 
   describe('getTotalOutstanding', () => {
+    it('does not substitute an older known amount for the latest unknown due', () => {
+      useCreditCardStore.getState().addStatements([
+        makeStatement({ id: 'older', statementDate: new Date('2024-05-01'), totalDue: 500 }),
+        makeStatement({ id: 'newer', statementDate: new Date('2024-06-01'), totalDue: null }),
+        makeStatement({ id: 'known', cardLastFour: '5678', totalDue: 1200 }),
+      ]);
+      expect(useCreditCardStore.getState().getTotalOutstanding()).toEqual({
+        value: 1200, knownCount: 1, totalCount: 2, missingIds: ['HDFC ****1234'],
+      });
+    });
     it('sums totalDue from most recent statement of each card', () => {
       useCreditCardStore.getState().addStatements([
         makeStatement({ cardIssuer: 'HDFC', cardLastFour: '1234', totalDue: 50000, statementDate: new Date('2024-06-01') }),
@@ -190,11 +231,20 @@ describe('creditCardStore', () => {
         makeStatement({ cardIssuer: 'SBI', cardLastFour: '5678', totalDue: 20000, statementDate: new Date('2024-06-01') }),
       ]);
 
-      expect(useCreditCardStore.getState().getTotalOutstanding()).toBe(70000);
+      expect(useCreditCardStore.getState().getTotalOutstanding().value).toBe(70000);
     });
 
     it('returns 0 with no statements', () => {
-      expect(useCreditCardStore.getState().getTotalOutstanding()).toBe(0);
+      expect(useCreditCardStore.getState().getTotalOutstanding().value).toBe(0);
+    });
+
+    it('REGRESSION: excludes paid statements (isPaid → 0 outstanding, not totalDue)', () => {
+      useCreditCardStore.getState().addStatements([
+        makeStatement({ cardIssuer: 'HDFC', cardLastFour: '1234', totalDue: 50000, isPaid: true }),
+        makeStatement({ cardIssuer: 'SBI', cardLastFour: '5678', totalDue: 20000, isPaid: false }),
+      ]);
+      // HDFC paid → 0; SBI unpaid → 20000. Old code summed raw totalDue → 70000.
+      expect(useCreditCardStore.getState().getTotalOutstanding().value).toBe(20000);
     });
   });
 
@@ -205,11 +255,22 @@ describe('creditCardStore', () => {
         makeStatement({ cardIssuer: 'SBI', cardLastFour: '5678', creditLimit: 100000, statementDate: new Date('2024-06-01') }),
       ]);
 
-      expect(useCreditCardStore.getState().getTotalCreditLimit()).toBe(300000);
+      expect(useCreditCardStore.getState().getTotalCreditLimit().value).toBe(300000);
     });
   });
 
   describe('getUtilization', () => {
+    it('uses the same qualifying cards in numerator and denominator', () => {
+      useCreditCardStore.getState().addStatements([
+        makeStatement({ id: 'known', totalDue: 1000, creditLimit: 10000 }),
+        makeStatement({ id: 'no-due', cardLastFour: '5678', totalDue: null, creditLimit: 90000 }),
+        makeStatement({ id: 'no-limit', cardLastFour: '9012', totalDue: 5000, creditLimit: null }),
+      ]);
+      expect(useCreditCardStore.getState().getUtilization()).toMatchObject({
+        aggregate: 0.1, totalDue: 1000, totalLimit: 10000, eligibleCount: 1,
+        missingIds: ['HDFC ****5678', 'HDFC ****9012'],
+      });
+    });
     it('calculates per-card and aggregate utilization', () => {
       useCreditCardStore.getState().addStatement(
         makeStatement({ cardIssuer: 'HDFC', cardLastFour: '1234', totalDue: 50000, creditLimit: 200000 }),
@@ -231,15 +292,31 @@ describe('creditCardStore', () => {
       );
 
       const result = useCreditCardStore.getState().getUtilization();
-      expect(result.aggregate).toBe(0);
+      expect(result.aggregate).toBeNull();
       const perCard = result.perCard.get('HDFC-1234');
-      expect(perCard!.utilization).toBe(0);
+      expect(perCard!.utilization).toBeNull();
+      expect(perCard!.reason).toBe('Credit limit must be greater than zero');
     });
 
-    it('returns zeroed result with no statements', () => {
+    it('returns unavailable utilization with no statements', () => {
       const result = useCreditCardStore.getState().getUtilization();
-      expect(result.aggregate).toBe(0);
+      expect(result.aggregate).toBeNull();
       expect(result.totalDue).toBe(0);
+    });
+
+    it('REGRESSION: a paid card contributes 0 outstanding but keeps its limit in the denominator', () => {
+      useCreditCardStore.getState().addStatements([
+        makeStatement({ cardIssuer: 'HDFC', cardLastFour: '1234', totalDue: 50000, creditLimit: 200000, isPaid: true }),
+        makeStatement({ cardIssuer: 'SBI', cardLastFour: '5678', totalDue: 20000, creditLimit: 100000, isPaid: false }),
+      ]);
+      const result = useCreditCardStore.getState().getUtilization();
+      // SBI 20000 owed / 300000 total limit.
+      expect(result.aggregate).toBeCloseTo(20000 / 300000);
+      expect(result.totalDue).toBe(20000);
+      expect(result.totalLimit).toBe(300000);
+      const hdfc = result.perCard.get('HDFC-1234')!;
+      expect(hdfc.utilization).toBe(0);
+      expect(hdfc.totalDue).toBe(0);
     });
   });
 
@@ -275,30 +352,120 @@ describe('creditCardStore', () => {
   });
 
   describe('getPaymentBehavior', () => {
-    it('returns zeroed result for no statements', () => {
-      const result = useCreditCardStore.getState().getPaymentBehavior(6);
-      expect(result.statementCount).toBe(0);
-      expect(result.fullPayRate).toBe(0);
+    it('includes exactly the selected calendar months and excludes both adjacent boundary rows', () => {
+      const entries: [string, Date, number, boolean, number][] = [
+        ['before', new Date(2025, 6, 31, 23, 59, 59, 999), 1000, true, 100],
+        ['start', new Date(2025, 7, 1), 1, true, 0],
+        ['middle', new Date(2025, 8, 15), 2, false, 5],
+        ['end', new Date(2025, 9, 31, 23, 59, 59, 999), 4, false, 0],
+        ['after', new Date(2025, 10, 1), 2000, true, 200],
+      ];
+      useCreditCardStore.getState().addStatements(entries.map(([id, statementDate, interestCharged, isPaid, lateFee], index) =>
+        makeStatement({ id, cardLastFour: String(1000 + index), statementDate, interestCharged, isPaid, lateFee })));
+      const result = useCreditCardStore.getState().getPaymentBehavior(3, new Date(2026, 9, 29), new Date(2025, 9, 15));
+      expect(result.period).toEqual({ start: new Date(2025, 7, 1), end: new Date(2025, 9, 31, 23, 59, 59, 999) });
+      expect(result).toMatchObject({ statementCount: 3, totalInterestPaid: 7,
+        interestCoverage: { knownCount: 3, totalCount: 3 },
+        paymentEvidence: { userConfirmedCount: 1, unknownSettlementCount: 2, lateFeeCount: 1, noLateFeeCount: 2 } });
     });
 
-    it('calculates full pay rate correctly', () => {
+    it('keeps future instants excluded even within a selected current or future calendar month', () => {
+      const now = new Date(2026, 9, 29, 12);
+      useCreditCardStore.getState().addStatements([
+        makeStatement({ id: 'past', statementDate: new Date(2026, 9, 29, 11), interestCharged: 3 }),
+        makeStatement({ id: 'exact-now', statementDate: now, interestCharged: 5 }),
+        makeStatement({ id: 'future', statementDate: new Date(now.getTime() + 1), interestCharged: 999 }),
+        makeStatement({ id: 'next-month', statementDate: new Date(2026, 10, 1), interestCharged: 999 }),
+      ]);
+      expect(useCreditCardStore.getState().getPaymentBehavior(1, now)).toMatchObject({ statementCount: 2, totalInterestPaid: 8 });
+      const future = useCreditCardStore.getState().getPaymentBehavior(1, now, new Date(2026, 10, 1));
+      expect(future.statementCount).toBe(0);
+      expect(future.period).toEqual({ start: new Date(2026, 10, 1), end: new Date(2026, 10, 30, 23, 59, 59, 999) });
+    });
+
+    it.each([
+      [1, new Date(2024, 1, 29), new Date(2024, 1, 1), new Date(2024, 1, 29, 23, 59, 59, 999)],
+      [3, new Date(2025, 0, 31), new Date(2024, 10, 1), new Date(2025, 0, 31, 23, 59, 59, 999)],
+      [12, new Date(2025, 11, 1), new Date(2025, 0, 1), new Date(2025, 11, 31, 23, 59, 59, 999)],
+    ] as const)('uses calendar boundaries for %i months across leap/year boundaries', (months, ending, start, end) => {
+      expect(useCreditCardStore.getState().getPaymentBehavior(months, new Date(2026, 9, 29), ending).period).toEqual({ start, end });
+    });
+
+    it.each([0, -1, 1.5, NaN, Infinity])('rejects invalid duration %s', months => {
+      expect(() => useCreditCardStore.getState().getPaymentBehavior(months)).toThrow('positive whole months');
+    });
+
+    it('rejects invalid date anchors and retains undated evidence outside an empty selected month', () => {
+      expect(() => useCreditCardStore.getState().getPaymentBehavior(3, new Date(NaN))).toThrow('valid dates');
+      expect(() => useCreditCardStore.getState().getPaymentBehavior(3, new Date(), new Date(NaN))).toThrow('valid dates');
+      useCreditCardStore.getState().addStatement(makeStatement({ statementDate: null, statementPeriod: { start: null, end: null }, lastTransactionDate: null }));
+      expect(useCreditCardStore.getState().getPaymentBehavior(1, new Date(2026, 9, 29), new Date(2025, 9, 1)))
+        .toMatchObject({ statementCount: 0, undatedStatementCount: 1, fullPayRate: null, onTimeRate: null });
+    });
+
+    it('counts manual confirmation separately across cards, periods and persisted reloads', async () => {
+      const now = new Date();
+      useCreditCardStore.getState().addStatements([
+        makeStatement({ id: 'paid', statementDate: now, cardLastFour: '1111' }),
+        makeStatement({ id: 'other-card', statementDate: now, cardLastFour: '2222' }),
+        makeStatement({ id: 'old', statementDate: new Date(2000, 0, 1), isPaid: true }),
+      ]);
+      useCreditCardStore.getState().markStatementPaid('paid', now, 50000);
+      await useCreditCardStore.persist.rehydrate();
+      const result = useCreditCardStore.getState().getPaymentBehavior(6);
+      expect(result).toMatchObject({ fullPayRate: null, onTimeRate: null, statementCount: 2,
+        paymentEvidence: { userConfirmedCount: 1, unknownSettlementCount: 1 } });
+      useCreditCardStore.getState().updateStatement('paid', { isPaid: false });
+      expect(useCreditCardStore.getState().getPaymentBehavior(6).paymentEvidence)
+        .toMatchObject({ userConfirmedCount: 0, unknownSettlementCount: 2 });
+    });
+    it('uses only known payment and fee observations, without interpreting absence as timely payment', () => {
+      const now = new Date();
+      const statementDate = new Date(now.getFullYear(), now.getMonth(), 1);
+      useCreditCardStore.getState().addStatements([
+        makeStatement({ id: 'known-zero', statementDate, totalDue: 100, paymentsReceived: 100, lateFee: 0,
+          interestCharged: 0 }),
+        makeStatement({ id: 'unknown-payment', statementDate, cardLastFour: '5678', paymentsReceived: null,
+          lateFee: null, interestCharged: null }),
+      ]);
+      expect(useCreditCardStore.getState().getPaymentBehavior(6)).toMatchObject({
+        fullPayRate: null, onTimeRate: null, fullPayEligibleCount: 0, onTimeEligibleCount: 0,
+        paymentEvidence: { noLateFeeCount: 1, unknownLateFeeCount: 1, unknownSettlementCount: 2 },
+        statementCount: 2, totalInterestPaid: 0,
+        interestCoverage: { value: 0, knownCount: 1, totalCount: 2, missingIds: ['unknown-payment'] },
+      });
+      useCreditCardStore.getState().updateStatement('known-zero', { paymentsReceived: null, lateFee: null, interestCharged: null });
+      expect(useCreditCardStore.getState().getPaymentBehavior(6)).toMatchObject({
+        fullPayRate: null, onTimeRate: null, fullPayEligibleCount: 0, onTimeEligibleCount: 0, totalInterestPaid: null,
+      });
+    });
+    it('does not assign payment rates when there is no statement evidence', () => {
+      const result = useCreditCardStore.getState().getPaymentBehavior(6);
+      expect(result.statementCount).toBe(0);
+      expect(result.fullPayRate).toBeNull();
+      expect(result.onTimeRate).toBeNull();
+    });
+
+    it('does not compare prior-cycle credits with the new bill', () => {
       useCreditCardStore.getState().addStatements([
         makeStatement({ id: 's1', totalDue: 50000, paymentsReceived: 50000, statementDate: new Date() }),
         makeStatement({ id: 's2', totalDue: 30000, paymentsReceived: 15000, statementDate: new Date() }),
       ]);
 
       const result = useCreditCardStore.getState().getPaymentBehavior(6);
-      expect(result.fullPayRate).toBe(0.5);
+      expect(result.fullPayRate).toBeNull();
+      expect(result.fullPayEligibleCount).toBe(0);
     });
 
-    it('calculates on-time rate based on late fee presence', () => {
+    it('keeps late-fee observations separate from payment timing', () => {
       useCreditCardStore.getState().addStatements([
         makeStatement({ id: 's1', lateFee: 0, statementDate: new Date() }),
         makeStatement({ id: 's2', lateFee: 500, statementDate: new Date() }),
       ]);
 
       const result = useCreditCardStore.getState().getPaymentBehavior(6);
-      expect(result.onTimeRate).toBe(0.5);
+      expect(result.onTimeRate).toBeNull();
+      expect(result.paymentEvidence).toMatchObject({ noLateFeeCount: 1, lateFeeCount: 1 });
     });
 
     it('calculates total interest paid', () => {
@@ -312,29 +479,6 @@ describe('creditCardStore', () => {
     });
   });
 
-  describe('getFinancialHealthScore', () => {
-    it('weights utilization at 40%, fullPay at 35%, onTime at 15%, spending at 10%', () => {
-      useCreditCardStore.getState().addStatement(
-        makeStatement({ totalDue: 10000, creditLimit: 200000, paymentsReceived: 10000, lateFee: 0, statementDate: new Date() }),
-      );
-
-      const result = useCreditCardStore.getState().getFinancialHealthScore([], 50000, 30000);
-      expect(result.score).toBeGreaterThan(0);
-      expect(result.score).toBeLessThanOrEqual(100);
-      expect(result.components.utilization.score).toBe(100); // <10% utilization
-      expect(result.components.fullPayRate.score).toBe(100); // full pay
-    });
-
-    it('penalizes high utilization', () => {
-      useCreditCardStore.getState().addStatement(
-        makeStatement({ totalDue: 150000, creditLimit: 200000, paymentsReceived: 150000, lateFee: 0, statementDate: new Date() }),
-      );
-
-      const result = useCreditCardStore.getState().getFinancialHealthScore([], 50000, 30000);
-      expect(result.components.utilization.score).toBeLessThan(70);
-    });
-  });
-
   describe('getCashbackAnalysis', () => {
     it('calculates total cashback across cards', () => {
       useCreditCardStore.getState().addStatements([
@@ -345,52 +489,53 @@ describe('creditCardStore', () => {
       const result = useCreditCardStore.getState().getCashbackAnalysis();
       expect(result.totalCashbackAllCards).toBe(800);
       expect(result.byCard).toHaveLength(1);
-      expect(result.byCard[0].averageCashbackRate).toBeCloseTo(800 / 80000);
+      expect(result.byCard[0].totalCashback).toBe(800);
+      expect(result.byCard[0]).not.toHaveProperty('averageCashbackRate');
+      expect(result).not.toHaveProperty('bestCard');
     });
 
-    it('handles zero spend without division error', () => {
+    it('retains delayed cashback even when the reporting statement has no purchases', () => {
       useCreditCardStore.getState().addStatement(
-        makeStatement({ purchasesAndCharges: 0, cashbackEarned: 0 }),
+        makeStatement({ purchasesAndCharges: 0, cashbackEarned: 500 }),
       );
 
       const result = useCreditCardStore.getState().getCashbackAnalysis();
-      expect(result.byCard[0].averageCashbackRate).toBe(0);
+      expect(result.totalCashbackAllCards).toBe(500);
+      expect(result.byCard[0].totalCashback).toBe(500);
+      expect(result.byCard[0]).not.toHaveProperty('averageCashbackRate');
     });
 
-    it('identifies best card by cashback rate', () => {
+    it('retains each card amount without ranking cards by inferred rates', () => {
       useCreditCardStore.getState().addStatements([
         makeStatement({ cardIssuer: 'HDFC', cardLastFour: '1234', cashbackEarned: 500, purchasesAndCharges: 50000, statementDate: new Date('2024-01-15') }),
         makeStatement({ cardIssuer: 'SBI', cardLastFour: '5678', cashbackEarned: 1000, purchasesAndCharges: 20000, statementDate: new Date('2024-01-15') }),
       ]);
 
       const result = useCreditCardStore.getState().getCashbackAnalysis();
-      expect(result.bestCard).toBeDefined();
-      expect(result.bestCard!.issuer).toBe('SBI');
-    });
-  });
-
-  describe('getInterestProjections', () => {
-    it('generates real projections for cards with debt', () => {
-      useCreditCardStore.getState().addStatement(makeStatement({ totalDue: 50000 }));
-
-      const result = useCreditCardStore.getState().getInterestProjections();
-
-      expect(result).toHaveLength(1);
-      expect(result[0].cardIssuer).toBe('HDFC');
-      expect(result[0].cardLastFour).toBe('1234');
-      expect(result[0].currentBalance).toBe(50000);
-      expect(result[0].apr).toBeGreaterThan(0);
-      expect(result[0].minimumPayoff.monthsToPayoff).toBeGreaterThan(0);
-      expect(result[0].fullPaySavings).toBeGreaterThan(0);
-    });
-
-    it('skips cards with zero balance', () => {
-      useCreditCardStore.getState().addStatement(makeStatement({ totalDue: 0 }));
-      expect(useCreditCardStore.getState().getInterestProjections()).toHaveLength(0);
+      expect(result.totalCashbackAllCards).toBe(1500);
+      expect(result.byCard.map(card => [card.cardIssuer, card.totalCashback])).toEqual([
+        ['HDFC', 500], ['SBI', 1000],
+      ]);
+      expect(result).not.toHaveProperty('bestCard');
+      for (const card of result.byCard) expect(card).not.toHaveProperty('averageCashbackRate');
     });
   });
 
   describe('getPaymentRecommendations', () => {
+    it('blocks recommendations for unknown inputs while ignoring zero and paid balances', () => {
+      useCreditCardStore.getState().addStatements([
+        makeStatement({ id: 'unknown', totalDue: null }),
+        makeStatement({ id: 'no-minimum', cardLastFour: '5678', totalDue: 100, minimumDue: null }),
+        makeStatement({ id: 'zero', cardLastFour: '9012', totalDue: 0, minimumDue: null }),
+        makeStatement({ id: 'paid', cardLastFour: '3456', totalDue: null, minimumDue: null, isPaid: true }),
+      ]);
+      const recommendation = useCreditCardStore.getState().getPaymentRecommendations(100, 'avalanche');
+      expect(recommendation.status).toBe('missing_inputs');
+      expect(recommendation.missingCards).toEqual(['HDFC ****1234', 'HDFC ****5678']);
+      expect(recommendation.cardPayments).toEqual([]);
+      expect(recommendation.totalDebt).toBe(100);
+    });
+
     it('allocates full payment to single card via avalanche', () => {
       useCreditCardStore.getState().addStatement(makeStatement({ totalDue: 50000 }));
 
@@ -415,7 +560,7 @@ describe('creditCardStore', () => {
   });
 
   describe('getDebtTrapAnalysis', () => {
-    it('returns none risk for fully-paid cards', () => {
+    it('cannot establish payment health from credits matching the new bill', () => {
       useCreditCardStore.getState().addStatements([
         makeStatement({ id: 's1', statementDate: new Date('2024-01-15'), totalDue: 50000, paymentsReceived: 50000 }),
         makeStatement({ id: 's2', statementDate: new Date('2024-02-15'), totalDue: 50000, paymentsReceived: 50000 }),
@@ -424,13 +569,25 @@ describe('creditCardStore', () => {
       const result = useCreditCardStore.getState().getDebtTrapAnalysis();
 
       expect(result.cards).toHaveLength(1);
-      expect(result.cards[0].riskLevel).toBe('none');
-      expect(result.overallRiskLevel).toBe('none');
-      expect(result.totalRevolvingDebt).toBe(0);
+      expect(result.cards[0].riskLevel).toBe('unassessed');
+      expect(result.overallRiskLevel).toBe('unassessed');
+      expect(result).not.toHaveProperty('totalRevolvingDebt');
     });
   });
 
   describe('getRewardPointsAnalysis', () => {
+    it('does not present an older points balance as the latest balance', () => {
+      useCreditCardStore.getState().addStatements([
+        makeStatement({ id: 'old', statementDate: new Date('2024-05-01'), rewardPoints: {
+          openingBalance: 80, earned: 20, redeemed: 0, expired: 0, closingBalance: 100,
+        } }),
+        makeStatement({ id: 'latest', statementDate: new Date('2024-06-01') }),
+      ]);
+      const analysis = useCreditCardStore.getState().getRewardPointsAnalysis();
+      expect(analysis.totalPointsAllCards).toBeNull();
+      expect(analysis.byCard[0]).toMatchObject({ currentBalance: null, totalEarned: 20,
+        earnedCoverage: { knownCount: 1, totalCount: 2, missingIds: ['latest'] }, expiryKnown: false });
+    });
     it('aggregates reward points across statements', () => {
       useCreditCardStore.getState().addStatements([
         makeStatement({
@@ -502,11 +659,12 @@ describe('creditCardStore', () => {
       expect(result.expiringSoon).toHaveLength(0);
     });
 
-    it('returns zeroed result when no reward points data', () => {
+    it('retains the card with an unknown balance when reward points data is absent', () => {
       useCreditCardStore.getState().addStatement(makeStatement());
       const result = useCreditCardStore.getState().getRewardPointsAnalysis();
-      expect(result.totalPointsAllCards).toBe(0);
-      expect(result.byCard).toHaveLength(0);
+      expect(result.totalPointsAllCards).toBeNull();
+      expect(result.byCard).toHaveLength(1);
+      expect(result.byCard[0].currentBalance).toBeNull();
     });
 
     it('sorts expiringSoon ascending by expiry date across multiple cards', () => {
@@ -623,6 +781,55 @@ describe('creditCardStore', () => {
   });
 
   describe('getCardComparison', () => {
+    it('reconciles signed spending across known, transaction-only and unknown cards without counting payments', () => {
+      useCreditCardStore.getState().addStatement(makeStatement({ totalDue: 5000, creditLimit: 10000 }));
+      const purchase = (amount: number, subtype = 'purchase', category = 'shopping', type: 'debit' | 'credit' = 'debit') =>
+        makeTransaction({ amount, transactionSubType: subtype, category: new Category(category, category, true), type,
+          sourceType: SourceType.CreditCard, date: new Date(2024, 4, 10) }).cloneWith({ cardIssuer: 'HDFC', cardLastFour: '1234' });
+      const rows = [purchase(1000), purchase(100, 'charge', 'fees'), purchase(200, 'refund', 'shopping', 'credit'),
+        purchase(50, 'rewards', 'cashback', 'credit'), purchase(900, 'debt', 'cc_bill_payment', 'credit'),
+        purchase(400, 'self_transfer', 'self_transfer'), purchase(40, 'adjustment', 'other'),
+        purchase(90, 'investment', 'investment'), purchase(999).cloneWith({ date: '2024-04-30' }),
+        purchase(60, 'refund', 'shopping', 'credit').cloneWith({ cardIssuer: 'Other issuer', cardLastFour: '9876' }),
+        purchase(80).cloneWith({ cardIssuer: undefined, cardLastFour: undefined }),
+        makeTransaction({ amount: 777, transactionSubType: 'purchase', sourceType: SourceType.Bank, date: new Date(2024, 4, 10) })];
+      const before = rows.map(transaction => transaction.amount);
+      const result = useCreditCardStore.getState().getCardComparison(rows, new Date(2024, 4, 1), new Date(2024, 4, 31, 23, 59, 59, 999));
+      expect(result).toHaveLength(3);
+      expect(result.find(card => card.cardLastFour === '1234')).toMatchObject({ totalSpend: 850, cashback: 50,
+        transactionCount: 4, categoryBreakdown: { shopping: 800, fees: 100 }, utilization: 0.5 });
+      expect(result.find(card => card.cardLastFour === '9876')).toMatchObject({ totalSpend: -60, cashback: 0,
+        transactionCount: 1, categoryBreakdown: { shopping: -60 }, utilization: null, utilizationDate: { date: null, basis: null } });
+      expect(result.find(card => card.cardLabel === 'Unknown card')).toMatchObject({ totalSpend: 80, transactionCount: 1, utilization: null });
+      expect(result.reduce((sum, card) => sum + card.totalSpend, 0)).toBe(870);
+      expect(rows.map(transaction => transaction.amount)).toEqual(before);
+      expect(useCreditCardStore.getState().getCardComparison([...rows].reverse(), new Date(2024, 4, 1), new Date(2024, 4, 31, 23, 59, 59, 999))).toEqual(result);
+    });
+
+    it('keeps the latest snapshot and its actual date independently of the spending period', () => {
+      useCreditCardStore.getState().addStatements([
+        makeStatement({ id: 'newer', statementDate: new Date(2025, 10, 2), totalDue: 1000, creditLimit: 10000 }),
+        makeStatement({ id: 'older', statementDate: new Date(2024, 4, 2), totalDue: 9000, creditLimit: 10000 }),
+      ]);
+      const snapshot = useCreditCardStore.getState().getCardComparison([], new Date(2024, 4, 1), new Date(2024, 4, 31))[0];
+      expect(snapshot).toMatchObject({ totalSpend: 0, transactionCount: 0, utilization: 0.1,
+        utilizationDate: { date: new Date(2025, 10, 2), basis: 'statement_date' } });
+      useCreditCardStore.setState({ statements: [makeStatement({ statementDate: null,
+        statementPeriod: { start: null, end: new Date(2025, 10, 1) }, totalDue: null })] });
+      expect(useCreditCardStore.getState().getCardComparison([], new Date(2024, 4, 1), new Date(2024, 4, 31))[0])
+        .toMatchObject({ utilization: null, utilizationDate: { date: new Date(2025, 10, 1), basis: 'period_end' }, utilizationNote: 'Amount due missing' });
+    });
+
+    it('retains cancelled category totals and zero-value spending counts, and rejects invalid periods', () => {
+      const rows = [makeTransaction({ amount: 100, transactionSubType: 'purchase', sourceType: SourceType.CreditCard, date: new Date(2024, 4, 1) }),
+        makeTransaction({ amount: 100, type: 'credit', transactionSubType: 'refund', sourceType: SourceType.CreditCard, date: new Date(2024, 4, 31, 23, 59, 59, 999) }),
+        makeTransaction({ amount: 0, transactionSubType: 'purchase', sourceType: SourceType.CreditCard, date: new Date(2024, 4, 10) })];
+      const result = useCreditCardStore.getState().getCardComparison(rows, new Date(2024, 4, 1), new Date(2024, 4, 31, 23, 59, 59, 999));
+      expect(result[0]).toMatchObject({ totalSpend: 0, transactionCount: 3, categoryBreakdown: { shopping: 0 } });
+      expect(() => useCreditCardStore.getState().getCardComparison(rows, new Date('invalid'), new Date())).toThrow('valid ordered period');
+      expect(() => useCreditCardStore.getState().getCardComparison(rows, new Date(2025, 1, 1), new Date(2024, 1, 1))).toThrow('valid ordered period');
+    });
+
     it('filters transactions by period and groups by card with category breakdown', () => {
       useCreditCardStore.getState().addStatement(
         makeStatement({ cardIssuer: 'HDFC', cardLastFour: '1234', totalDue: 10000, creditLimit: 200000 }),
@@ -733,60 +940,8 @@ describe('creditCardStore', () => {
     });
   });
 
-  describe('getFinancialHealthScore edge cases', () => {
-    it('uses default utilizationScore=40 when utilization is between 0.30 and 0.50', () => {
-      // 0.30 <= utilization < 0.50 → utilizationScore = 60
-      useCreditCardStore.getState().addStatement(
-        makeStatement({ totalDue: 80000, creditLimit: 200000, paymentsReceived: 80000, lateFee: 0, statementDate: new Date() }),
-      );
-
-      const result = useCreditCardStore.getState().getFinancialHealthScore([], 50000, 30000);
-      // utilization = 80000/200000 = 0.40 → score 60
-      expect(result.components.utilization.score).toBe(60);
-    });
-
-    it('uses utilizationScore=40 when utilization is between 0.50 and above', () => {
-      // utilization >= 0.50 → falls through all ifs, stays at default 40
-      useCreditCardStore.getState().addStatement(
-        makeStatement({ totalDue: 120000, creditLimit: 200000, paymentsReceived: 120000, lateFee: 0, statementDate: new Date() }),
-      );
-
-      const result = useCreditCardStore.getState().getFinancialHealthScore([], 50000, 30000);
-      // utilization = 120000/200000 = 0.60 → default 40
-      expect(result.components.utilization.score).toBe(40);
-    });
-
-    it('uses spendingTrendScore=50 when income is zero', () => {
-      useCreditCardStore.getState().addStatement(
-        makeStatement({ totalDue: 5000, creditLimit: 200000, paymentsReceived: 5000, lateFee: 0, statementDate: new Date() }),
-      );
-
-      const result = useCreditCardStore.getState().getFinancialHealthScore([], 0, 3000);
-      expect(result.components.spendingTrend.score).toBe(50);
-      expect(result.components.spendingTrend.value).toBe(1);
-    });
-
-    it('uses spendingTrendScore=100 when expenses < income', () => {
-      useCreditCardStore.getState().addStatement(
-        makeStatement({ totalDue: 5000, creditLimit: 200000, paymentsReceived: 5000, lateFee: 0, statementDate: new Date() }),
-      );
-
-      const result = useCreditCardStore.getState().getFinancialHealthScore([], 50000, 30000);
-      expect(result.components.spendingTrend.score).toBe(100);
-    });
-
-    it('uses spendingTrendScore=50 when expenses >= income', () => {
-      useCreditCardStore.getState().addStatement(
-        makeStatement({ totalDue: 5000, creditLimit: 200000, paymentsReceived: 5000, lateFee: 0, statementDate: new Date() }),
-      );
-
-      const result = useCreditCardStore.getState().getFinancialHealthScore([], 30000, 50000);
-      expect(result.components.spendingTrend.score).toBe(50);
-    });
-  });
-
   describe('getCardComparison edge cases', () => {
-    it('returns utilization 0 when card has no utilization data', () => {
+    it('retains a transaction-only card with unknown utilization alongside a statement-only card', () => {
       useCreditCardStore.getState().addStatements([
         makeStatement({ cardIssuer: 'HDFC', cardLastFour: '1234', creditLimit: 200000 }),
       ]);
@@ -808,12 +963,12 @@ describe('creditCardStore', () => {
       );
 
       const result = useCreditCardStore.getState().getCardComparison([txn], periodStart, periodEnd);
-      // Card 9999 has no matching transactions, so cardUtil is from utilization perCard
-      // The card in the result is 9999 with no transactions, utilization comes from perCard
-      expect(result).toHaveLength(1);
+      expect(result).toHaveLength(2);
+      expect(result.find(card => card.cardLastFour === '1234')).toMatchObject({ totalSpend: 5000, utilization: null });
+      expect(result.find(card => card.cardLastFour === '9999')).toMatchObject({ transactionCount: 0, utilization: 0 });
     });
 
-    it('handles transactions with no category as uncategorized', () => {
+    it('retains transactions saved with an uncategorized category', () => {
       useCreditCardStore.getState().addStatement(
         makeStatement({ cardIssuer: 'HDFC', cardLastFour: '1234', creditLimit: 200000 }),
       );
@@ -825,8 +980,7 @@ describe('creditCardStore', () => {
       Object.defineProperty(txn, 'sourceType', { value: SourceType.CreditCard, writable: true });
       Object.defineProperty(txn, 'cardIssuer', { value: 'HDFC', writable: true });
       Object.defineProperty(txn, 'cardLastFour', { value: '1234', writable: true });
-      // Set category to null to hit the fallback
-      txn.category = null as unknown as Category;
+      txn.category = new Category('uncategorized', 'Uncategorized', true);
 
       const result = useCreditCardStore.getState().getCardComparison([txn], periodStart, periodEnd);
       expect(result[0].categoryBreakdown).toEqual({ uncategorized: 5000 });
@@ -846,18 +1000,21 @@ describe('creditCardStore', () => {
   });
 
   describe('getCashbackAnalysis edge cases', () => {
-    it('returns null bestCard when no card has positive cashback rate', () => {
+    it('retains a reported zero cashback amount without producing a rate or ranking', () => {
       useCreditCardStore.getState().addStatement(
         makeStatement({ cashbackEarned: 0, purchasesAndCharges: 0 }),
       );
 
       const result = useCreditCardStore.getState().getCashbackAnalysis();
-      expect(result.bestCard).toBeNull();
+      expect(result.totalCashbackAllCards).toBe(0);
+      expect(result.byCard[0].totalCashback).toBe(0);
+      expect(result).not.toHaveProperty('bestCard');
+      expect(result.byCard[0]).not.toHaveProperty('averageCashbackRate');
     });
   });
 
-  describe('getRewardPointsAnalysis earning rate', () => {
-    it('calculates earning rate from purchases', () => {
+  describe('getRewardPointsAnalysis reported values without inferred rates', () => {
+    it('retains reported points without calculating an earning rate', () => {
       useCreditCardStore.getState().addStatement(
         makeStatement({
           id: 's-rate',
@@ -876,10 +1033,15 @@ describe('creditCardStore', () => {
 
       const result = useCreditCardStore.getState().getRewardPointsAnalysis();
       expect(result.byCard).toHaveLength(1);
-      expect(result.byCard[0].earningRate).toBeGreaterThan(0);
+      expect(result.byCard[0].currentBalance).toBe(100);
+      expect(result.byCard[0].totalEarned).toBe(100);
+      expect(result.byCard[0]).not.toHaveProperty('earningRate');
+      // Changing purchase volume cannot alter reported reward values or introduce a rate.
+      useCreditCardStore.getState().updateStatement('s-rate', { purchasesAndCharges: 100000 });
+      expect(useCreditCardStore.getState().getRewardPointsAnalysis()).toEqual(result);
     });
 
-    it('skips earning rate when purchasesAndCharges is zero', () => {
+    it('retains points balances with zero purchases and zero earned points', () => {
       useCreditCardStore.getState().addStatement(
         makeStatement({
           id: 's-zero',
@@ -898,7 +1060,9 @@ describe('creditCardStore', () => {
 
       const result = useCreditCardStore.getState().getRewardPointsAnalysis();
       expect(result.byCard).toHaveLength(1);
-      expect(result.byCard[0].earningRate).toBe(0);
+      expect(result.byCard[0].currentBalance).toBe(100);
+      expect(result.byCard[0].totalEarned).toBe(0);
+      expect(result.byCard[0]).not.toHaveProperty('earningRate');
     });
   });
 
