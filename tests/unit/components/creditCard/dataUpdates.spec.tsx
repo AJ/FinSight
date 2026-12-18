@@ -35,11 +35,47 @@ afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.useRealTimers();
   useCreditCardStore.setState({ ...originalStore, statements: [] }); });
 
 describe('statement consumers update while mounted', () => {
+  it('updates the actual card, amount and paid state and activates the next bill at midnight', () => {
+    const { container } = render(<CreditCardsGrid />);
+    expect(container.textContent).toBe('');
+    act(() => useCreditCardStore.getState().addStatement(statement()));
+    expect(screen.getByText('₹1,000')).toBeTruthy();
+    act(() => useCreditCardStore.getState().updateStatement('first', { totalDue: 1500 }));
+    expect(screen.getByText('₹1,500')).toBeTruthy();
+    act(() => useCreditCardStore.getState().markStatementPaid('first', new Date(), 1500));
+    expect(screen.getByText('Paid')).toBeTruthy();
+    act(() => useCreditCardStore.getState().updateStatement('first', { isPaid: false }));
+    expect(screen.getByRole('button', { name: 'Mark Paid' })).toBeTruthy();
+    act(() => useCreditCardStore.getState().addStatement(statement({ id: 'next',
+      statementDate: new Date(2026, 9, 18), totalDue: 9000 })));
+    expect(screen.getByText('₹1,500')).toBeTruthy();
+    act(() => { vi.advanceTimersByTime(12 * 60 * 60 * 1000); });
+    expect(screen.getByText('₹9,000')).toBeTruthy();
+    expect(screen.queryByText('₹1,500')).toBeNull();
+    act(() => useCreditCardStore.setState({ statements: [] }));
+    expect(container.textContent).toBe('');
+  });
+
+  it('labels the displayed value correctly when points are missing, zero or reported', () => {
+    const points = { openingBalance: null, earned: 10, redeemed: null, expired: null, closingBalance: null };
+    useCreditCardStore.setState({ statements: [statement({ rewardPoints: points, cashbackEarned: 75 })] });
+    render(<CreditCardsGrid />);
+    fireEvent.click(screen.getByRole('button', { name: 'Show details for Example 1234' }));
+    expect(screen.getByText('Cashback').parentElement?.textContent).toContain('₹75');
+    act(() => useCreditCardStore.getState().updateStatement('first', { cashbackEarned: 0 }));
+    expect(screen.getByText('Cashback').parentElement?.textContent).toContain('₹0');
+    act(() => useCreditCardStore.getState().updateStatement('first', { rewardPoints: { ...points, closingBalance: 0 } }));
+    expect(screen.getByText('Rewards').parentElement?.textContent).toContain('0 pts');
+    act(() => useCreditCardStore.getState().updateStatement('first', { rewardPoints: { ...points, closingBalance: 123 } }));
+    expect(screen.getByText('Rewards').parentElement?.textContent).toContain('123 pts');
+    act(() => useCreditCardStore.getState().updateStatement('first', { rewardPoints: points, cashbackEarned: null }));
+    expect(screen.getByText('Rewards').parentElement?.textContent).toContain('Not available');
+  });
+
   it.each([
     { name: 'cashback', Component: CashbackSummaryCard, query: 'getCashbackAnalysis' as const },
     { name: 'points', Component: RewardPointsCard, query: 'getRewardPointsAnalysis' as const },
     { name: 'combined rewards', Component: RewardsSummaryCard, query: 'getRewardPointsAnalysis' as const },
-    { name: 'card identities', Component: CreditCardsGrid, query: 'getAllUniqueCards' as const },
     { name: 'payment behavior', Component: PaymentBehaviorCard, query: 'getPaymentBehavior' as const },
     { name: 'debt warnings', Component: DebtTrapWarningCard, query: 'getDebtTrapAnalysis' as const },
   ])('$name recomputes after addition, edit, paid/unpaid changes and collection clear', ({ Component, query }) => {

@@ -1,6 +1,8 @@
 "use client";
+import { mostRecentPerCard } from '@/lib/analytics';
+import { cardStatementKey, identityText } from '@/lib/statements/identity';
 
-import { useState, useMemo } from "react";
+import { useState, useId } from "react";
 import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { ChevronDown, ChevronUp, Check } from "lucide-react";
@@ -10,6 +12,8 @@ import { formatCurrency } from "@/lib/currencyFormatter";
 import { getAPRForIssuer } from "@/lib/creditCard/constants";
 import { getDaysUntilDue, getDueDateColorClass, getDueDateText, getCardBorderClass } from "@/lib/creditCard/dueDateUrgency";
 import { CreditCardStatement } from "@/types/creditCard";
+import { readStatementDate, statementDateEvidence, describeDateEvidence } from "@/lib/statements/statementDates";
+import { useLocalCalendarDay } from '@/lib/useLocalCalendarDay';
 
 interface CreditCardDisplayProps {
   cardIssuer: string;
@@ -17,15 +21,15 @@ interface CreditCardDisplayProps {
   statement: CreditCardStatement;
 }
 
-function formatPeriod(start: Date, end: Date): string {
-  const startStr = new Intl.DateTimeFormat("en-IN", {
+function formatPeriod(start: Date | null, end: Date | null): string {
+  const startStr = start ? new Intl.DateTimeFormat("en-IN", {
     month: "short",
     day: "numeric",
-  }).format(start);
-  const endStr = new Intl.DateTimeFormat("en-IN", {
+  }).format(start) : 'Period start not available';
+  const endStr = end ? new Intl.DateTimeFormat("en-IN", {
     month: "short",
     day: "numeric",
-  }).format(end);
+  }).format(end) : 'Period end not available';
   return `${startStr} – ${endStr}`;
 }
 
@@ -42,59 +46,64 @@ export function CreditCardDisplay({
   statement,
 }: CreditCardDisplayProps) {
   const [isOpen, setIsOpen] = useState(false);
+  const detailsId = useId();
   const currency = useSettingsStore((state) => state.currency);
   const markStatementPaid = useCreditCardStore((state) => state.markStatementPaid);
 
-  const dueDate = new Date(statement.paymentDueDate);
-  const daysUntilDue = getDaysUntilDue(dueDate);
+  const dueDate = readStatementDate(statement.paymentDueDate);
+  const today = useLocalCalendarDay();
+  const daysUntilDue = dueDate ? getDaysUntilDue(dueDate, today) : null;
   const isPaid = statement.isPaid;
-  const formattedDate = formatDate(dueDate);
+  const noBalanceDue = statement.totalDue === 0;
+  const formattedDate = dueDate ? formatDate(dueDate) : '';
 
-  const dueDateColor = getDueDateColorClass(isPaid, daysUntilDue);
-  const dueDateText = getDueDateText(daysUntilDue, isPaid, formattedDate);
-  const cardBorderClass = getCardBorderClass(isPaid, daysUntilDue);
+  const dueDateColor = noBalanceDue ? 'text-success' : daysUntilDue === null ? 'text-muted-foreground' : getDueDateColorClass(isPaid, daysUntilDue);
+  const dueDateText = isPaid ? 'Paid' : noBalanceDue ? 'No balance due' : daysUntilDue === null ? 'Due date not available' : getDueDateText(daysUntilDue, isPaid, formattedDate);
+  const cardBorderClass = noBalanceDue || daysUntilDue === null ? '' : getCardBorderClass(isPaid, daysUntilDue);
 
   // APR display
-  const apr = statement.apr ?? getAPRForIssuer(cardIssuer);
-  const aprDisplay = apr ? `${(apr * 100).toFixed(1)}% p.a.` : "not in stmt";
+  const apr = getAPRForIssuer(cardIssuer, statement.apr);
+  const aprAssumed = statement.apr !== apr;
+  const aprDisplay = `${(apr * 100).toFixed(1)}% p.a.${aprAssumed ? ' (assumed)' : ''}`;
 
-  // Rewards or Cashback display
-  
-  const rewardsDisplay = statement.rewardPoints && statement.rewardPoints.closingBalance != null
-    ? `${statement.rewardPoints.closingBalance.toLocaleString()} pts`
-    : statement.cashbackEarned
-    ? formatCurrency(statement.cashbackEarned, currency)
-    : "not in stmt";
+  // A partial points history does not establish a closing balance. Zero is a reported value.
+  const points = statement.rewardPoints?.closingBalance;
+  const reward = points != null
+    ? { label: 'Rewards', value: `${points.toLocaleString()} pts` }
+    : statement.cashbackEarned != null
+      ? { label: 'Cashback', value: formatCurrency(statement.cashbackEarned, currency) }
+      : { label: 'Rewards', value: 'Not available' };
+  const issuer = identityText(cardIssuer);
+  const suffix = identityText(cardLastFour);
 
   const handleMarkPaid = () => {
-    markStatementPaid(statement.id, new Date(), statement.totalDue);
+    markStatementPaid(statement.id, new Date(), statement.totalDue ?? undefined);
   };
 
   return (
     <Card
-      className={`cursor-pointer transition-all hover:border-primary ${cardBorderClass}`}
+      className={cardBorderClass}
     >
       <CardContent className="p-4">
+        <p className="text-sm text-muted-foreground mb-2">{describeDateEvidence(statementDateEvidence(statement))}</p>
         {/* Header: Bank, Card Name, Last 4 */}
         <div
           className="flex justify-between items-start mb-3"
-          onClick={() => setIsOpen(!isOpen)}
         >
           <div>
-            <div className="text-sm font-semibold">{cardIssuer}</div>
+            <div className="text-sm font-semibold">{issuer}</div>
             {statement.cardHolder && (
-              <div className="text-xs text-muted-foreground">{statement.cardHolder}</div>
+              <div className="text-xs text-muted-foreground">{identityText(statement.cardHolder)}</div>
             )}
           </div>
           <div className="text-xs text-muted-foreground font-mono">
-            ●●●● {cardLastFour}
+            ●●●● {suffix}
           </div>
         </div>
 
         {/* Main: Amount Due and Due Date */}
         <div
           className="flex justify-between items-end mb-3 pb-3 border-b border-border"
-          onClick={() => setIsOpen(!isOpen)}
         >
           <div>
             <div className="text-[10px] text-muted-foreground uppercase tracking-wide">
@@ -121,23 +130,19 @@ export function CreditCardDisplay({
         {/* Footer: Min Payment, Credit Limit */}
         <div
           className="flex justify-between text-xs text-muted-foreground mb-2"
-          onClick={() => setIsOpen(!isOpen)}
         >
           <div>Min: {formatCurrency(statement.minimumDue, currency)}</div>
           <div>Limit: {formatCurrency(statement.creditLimit, currency)}</div>
         </div>
 
         {/* Mark as Paid button - only show if not paid and has due amount */}
-        {!isPaid && statement.totalDue > 0 && (
+        {!isPaid && (statement.totalDue === null || statement.totalDue > 0) && (
           <div className="flex justify-end">
             <Button
               size="sm"
               variant="outline"
               className="h-7 px-2 text-xs"
-              onClick={(e) => {
-                e.stopPropagation();
-                handleMarkPaid();
-              }}
+              onClick={handleMarkPaid}
             >
               <Check className="w-3 h-3 mr-1" />
               Mark Paid
@@ -148,8 +153,8 @@ export function CreditCardDisplay({
         {/* Expanded Details */}
         {isOpen && (
           <div
+            id={detailsId}
             className="mt-3 pt-3 border-t border-border grid grid-cols-3 gap-3"
-            onClick={(e) => e.stopPropagation()}
           >
             <div>
               <div className="text-[10px] text-muted-foreground uppercase">APR</div>
@@ -157,33 +162,38 @@ export function CreditCardDisplay({
             </div>
             <div>
               <div className="text-[10px] text-muted-foreground uppercase">
-                {statement.rewardPoints ? "Rewards" : statement.cashbackEarned ? "Cashback" : "Rewards"}
+                {reward.label}
               </div>
-              <div className="text-sm font-semibold">{rewardsDisplay}</div>
+              <div className="text-sm font-semibold">{reward.value}</div>
             </div>
             <div>
               <div className="text-[10px] text-muted-foreground uppercase">Stmt Period</div>
               <div className="text-sm font-semibold">
                 {formatPeriod(
-                  new Date(statement.statementPeriod.start),
-                  new Date(statement.statementPeriod.end)
+                  readStatementDate(statement.statementPeriod.start),
+                  readStatementDate(statement.statementPeriod.end)
                 )}
               </div>
             </div>
           </div>
         )}
 
-        {/* Expand indicator */}
-        <div
-          className="flex justify-center mt-2 cursor-pointer"
-          onClick={() => setIsOpen(!isOpen)}
+        <Button
+          type="button"
+          variant="ghost"
+          className="mt-2 min-h-11 w-full gap-2"
+          aria-expanded={isOpen}
+          aria-controls={isOpen ? detailsId : undefined}
+          aria-label={`${isOpen ? 'Hide' : 'Show'} details for ${issuer} ${suffix}`}
+          onClick={() => setIsOpen(open => !open)}
         >
+          {isOpen ? 'Hide details' : 'View details'}
           {isOpen ? (
             <ChevronUp className="w-4 h-4 text-muted-foreground" />
           ) : (
             <ChevronDown className="w-4 h-4 text-muted-foreground" />
           )}
-        </div>
+        </Button>
       </CardContent>
     </Card>
   );
@@ -193,33 +203,24 @@ export function CreditCardDisplay({
  * Cards Grid - displays all credit cards in a responsive grid
  */
 export function CreditCardsGrid() {
-  const getAllUniqueCards = useCreditCardStore((state) => state.getAllUniqueCards);
-  const getMostRecentStatement = useCreditCardStore((state) => state.getMostRecentStatement);
-  // Subscribe to statements to trigger re-renders when they change (e.g., isPaid updates)
-  // eslint-disable-next-line @typescript-eslint/no-unused-vars
-  const _statements = useCreditCardStore((state) => state.statements);
-
-  const uniqueCards = useMemo(() => getAllUniqueCards(), [getAllUniqueCards]);
-
-  if (uniqueCards.length === 0) {
-    return null;
+  const statements = useCreditCardStore(state => state.statements);
+  useLocalCalendarDay();
+  if (!statements.length) return null;
+  const current = mostRecentPerCard(statements, new Date());
+  if (!current.length) {
+    return <p className="text-sm text-muted-foreground">All saved card statements are future-dated.</p>;
   }
 
   return (
-    <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
-      {uniqueCards.map((card) => {
-        const recentStatement = getMostRecentStatement(card.cardIssuer, card.cardLastFour);
-        if (!recentStatement) return null;
-
-        return (
-          <CreditCardDisplay
-            key={`${card.cardIssuer}-${card.cardLastFour}`}
-            cardIssuer={card.cardIssuer}
-            cardLastFour={card.cardLastFour}
-            statement={recentStatement}
-          />
-        );
-      })}
+    <div className="grid auto-rows-min grid-cols-[repeat(auto-fit,minmax(min(100%,18rem),1fr))] items-start gap-4">
+      {current.map(statement => (
+        <CreditCardDisplay
+          key={cardStatementKey(statement)}
+          cardIssuer={statement.cardIssuer}
+          cardLastFour={statement.cardLastFour}
+          statement={statement}
+        />
+      ))}
     </div>
   );
 }

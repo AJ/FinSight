@@ -1,7 +1,8 @@
 "use client";
 import { identityText } from '@/lib/statements/identity';
 
-import { useMemo } from "react";
+import type { DueDateItem } from '@/types/creditCard';
+import { statementDateEvidence } from '@/lib/statements/statementDates';
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
@@ -15,17 +16,6 @@ import {
   getCompactUrgencyInfo,
   classifyUrgency,
 } from "@/lib/creditCard/dueDateUrgency";
-
-interface DueDateItemWithStatement {
-  cardIssuer: string;
-  cardLastFour: string;
-  dueDate: Date | null;
-  totalDue: number | null;
-  minimumDue: number | null;
-  daysUntilDue: number | null;
-  isOverdue: boolean;
-  statementId?: string;
-}
 
 interface DueDatesListProps {
   /** Compact mode shows only the most urgent payment */
@@ -41,30 +31,19 @@ interface DueDatesListProps {
  * In compact mode, shows only the most urgent payment as a KPI card.
  */
 export function DueDatesList({ compact = false }: DueDatesListProps) {
-  const cardState = useCreditCardStore();
-  const today = useLocalCalendarDay();
-  const markStatementPaid = useCreditCardStore((state) => state.markStatementPaid);
-  const currency = useSettingsStore((state) => state.currency);
+  const { statements, getDueDates, markStatementPaid } = useCreditCardStore();
+  const currency = useSettingsStore(state => state.currency);
+  // Midnight triggers a refresh, but the cutoff includes statements issued earlier today.
+  useLocalCalendarDay();
+  const now = new Date();
+  const dueDates = getDueDates(now);
+  const hasFuture = dueDates.length === 0 && statements.some(statement => {
+    const date = statementDateEvidence(statement).date;
+    return date && date > now;
+  });
 
-  const dueDates = useMemo(() => {
-    const dates = cardState.getDueDates(today);
-    // Enhance with statement ID for marking as paid
-    return dates.map((item): DueDateItemWithStatement => {
-      const recent = cardState.getMostRecentStatement(item.cardIssuer, item.cardLastFour, item.statementId);
-      return {
-        ...item,
-        statementId: recent?.id,
-      };
-    });
-  }, [cardState, today]);
-
-  // Handle compact mode first - show "All caught up!" if no due dates
   if (compact) {
-    const relevantDueDates = dueDates;
-
-    const mostUrgent = relevantDueDates[0];
-
-    // If no relevant due dates, show a "all caught up" message
+    const mostUrgent = dueDates[0];
     if (!mostUrgent) {
       return (
         <Card>
@@ -73,10 +52,10 @@ export function DueDatesList({ compact = false }: DueDatesListProps) {
               Next Payment Due
             </div>
             <div className="text-2xl font-bold mt-1.5 text-success">
-              All caught up!
+              {hasFuture ? 'No current bill due' : 'All caught up!'}
             </div>
             <div className="text-xs text-muted-foreground mt-1">
-              No upcoming payments
+              {hasFuture ? 'Future-dated statements are excluded.' : 'No upcoming payments'}
             </div>
           </CardContent>
         </Card>
@@ -137,7 +116,7 @@ export function DueDatesList({ compact = false }: DueDatesListProps) {
               No upcoming payments
             </p>
             <p className="text-xs text-muted-foreground">
-              All statements are up to date
+              {hasFuture ? 'Future-dated statements are excluded.' : 'All statements are up to date'}
             </p>
           </div>
         </CardContent>
@@ -146,7 +125,7 @@ export function DueDatesList({ compact = false }: DueDatesListProps) {
   }
 
   // Get status for a due date
-  const getStatus = (item: DueDateItemWithStatement): {
+  const getStatus = (item: DueDateItem): {
     icon: React.ReactNode;
     label: string;
     className: string;
@@ -162,7 +141,7 @@ export function DueDatesList({ compact = false }: DueDatesListProps) {
     return { icon, label: urgency.label, className: urgency.textClass };
   };
 
-  const handleMarkPaid = (item: DueDateItemWithStatement) => {
+  const handleMarkPaid = (item: DueDateItem) => {
     if (item.statementId) {
       markStatementPaid(item.statementId, new Date(), item.totalDue ?? undefined);
     }

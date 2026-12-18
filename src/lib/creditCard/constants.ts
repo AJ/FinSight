@@ -1,14 +1,10 @@
 /**
  * Credit Card Bill Analyzer - Constants
  *
- * ⚠️ WARNING: These values are India-specific and hardcoded.
- * They are NOT authoritative and will produce incorrect results for
- * international statements (e.g., USD/EUR floors, different APRs).
- *
- * This module is effectively DEFERRED until we have authoritative
- * data for other regions or a way to configure these per-currency.
- *
- * Used when extraction from statements fails.
+ * Issuer APR fallbacks are hardcoded estimates, historically India-specific,
+ * not authoritative issuer policies. They are live fallbacks when a valid
+ * recorded APR is missing; projection displays must label them as assumed.
+ * Current minimum payments come from statements, never from this module.
  */
 
 // Default APR by issuer (as decimal, e.g., 0.408 = 40.8%)
@@ -28,43 +24,21 @@ export const DEFAULT_APR_BY_ISSUER: Record<string, number> = {
   'default': 0.408,
 };
 
-// Default minimum payment parameters
-export const DEFAULT_MIN_PAYMENT_PERCENT = 0.05; // 5% of outstanding
-export const DEFAULT_MIN_PAYMENT_FLOOR = 200; // Minimum Rs 200
-
 // Interest calculation constants
 export const MONTHS_IN_YEAR = 12;
-
-// Risk thresholds for debt detection
-export const RISK_THRESHOLDS = {
-  fullPayRate: {
-    none: 0.90,
-    low: 0.70,
-    medium: 0.50,
-    high: 0,
-  },
-  consecutiveMonthsRevolving: {
-    low: 3,
-    medium: 6,
-    high: 12,
-  },
-  utilization: {
-    low: 0.30,
-    medium: 0.50,
-    high: 0.70,
-  },
-} as const;
 
 /**
  * Get APR for an issuer with fallback
  */
-export function getAPRForIssuer(issuer: string, extractedAPR?: number): number {
-  if (extractedAPR && extractedAPR > 0) {
+export function getAPRForIssuer(issuer: unknown, extractedAPR?: number): number {
+  if (extractedAPR !== undefined && Number.isFinite(extractedAPR) && extractedAPR >= 0) {
     return extractedAPR;
   }
 
+  // Older saved extraction data is not proof of a valid identity string.
+  if (typeof issuer !== 'string' || issuer.trim() === '') return DEFAULT_APR_BY_ISSUER.default;
   // Try exact match first
-  if (DEFAULT_APR_BY_ISSUER[issuer]) {
+  if (Object.hasOwn(DEFAULT_APR_BY_ISSUER, issuer)) {
     return DEFAULT_APR_BY_ISSUER[issuer];
   }
 

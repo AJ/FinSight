@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach } from 'vitest';
 
 import { useCreditCardStore, createCreditCardStatement } from '@/lib/store/creditCardStore';
 import type { CreditCardStatement } from '@/types/creditCard';
+import { groupStatementsByCard } from '@/lib/creditCard/statementGrouping';
 import { makeTransaction } from '@tests/unit/factories';
 import { SourceType, Category } from '@/types';
 
@@ -52,7 +53,7 @@ describe('creditCardStore', () => {
       ]);
       expect(useCreditCardStore.getState().getRewardPointsAnalysis()).toMatchObject({ totalPointsAllCards: 200,
         byCard: [{ currentBalance: 200, totalEarned: 200 }] });
-      expect(useCreditCardStore.getState().getMostRecentStatement('HDFC', '1234')?.id).toBe('nov');
+      expect(useCreditCardStore.getState().getDueDates(new Date('2025-12-01')).map(bill => bill.statementId)).toEqual(['nov']);
     });
     it('keeps cashback with unknown dates visible without assigning it to the upload month', () => {
       useCreditCardStore.getState().addStatement(makeStatement({ statementDate: null,
@@ -144,21 +145,29 @@ describe('creditCardStore', () => {
     });
   });
 
-  describe('getStatementsByCard', () => {
-    it('filters by cardIssuer and cardLastFour', () => {
-      useCreditCardStore.getState().addStatements([
-        makeStatement({ id: 's1', cardIssuer: 'HDFC', cardLastFour: '1234' }),
-        makeStatement({ id: 's2', cardIssuer: 'SBI', cardLastFour: '5678' }),
+  describe('card histories and current bills', () => {
+    it('separates cards that share only an issuer or only the last four digits', () => {
+      const store = useCreditCardStore.getState();
+      store.addStatements([
+        makeStatement({ id: 'current' }),
+        makeStatement({ id: 'other-card', cardLastFour: '5678' }),
+        makeStatement({ id: 'other-bank', cardIssuer: 'SBI' }),
+        makeStatement({ id: 'older', statementDate: new Date('2024-05-01'),
+          statementPeriod: { start: new Date('2024-04-01'), end: new Date('2024-04-30') },
+          paymentDueDate: new Date('2024-05-20') }),
       ]);
-
-      const result = useCreditCardStore.getState().getStatementsByCard('HDFC', '1234');
-      expect(result).toHaveLength(1);
-      expect(result[0].id).toBe('s1');
+      const histories = groupStatementsByCard(useCreditCardStore.getState().statements);
+      expect([...histories.values()].map(rows => rows.map(row => row.id).sort())).toEqual(
+        expect.arrayContaining([['current', 'older'], ['other-card'], ['other-bank']]));
+      expect(histories.size).toBe(3);
+      expect(store.getDueDates(new Date('2024-06-10')).map(row => row.statementId).sort())
+        .toEqual(['current', 'other-bank', 'other-card']);
     });
 
-    it('returns empty for no match', () => {
-      useCreditCardStore.getState().addStatement(makeStatement());
-      expect(useCreditCardStore.getState().getStatementsByCard('ICICI', '0000')).toHaveLength(0);
+    it('returns no history or bill when there are no statements', () => {
+      const store = useCreditCardStore.getState();
+      expect(groupStatementsByCard(store.statements).size).toBe(0);
+      expect(store.getDueDates()).toEqual([]);
     });
   });
 
@@ -174,20 +183,14 @@ describe('creditCardStore', () => {
     });
   });
 
-  describe('getMostRecentStatement', () => {
-    it('returns statement with latest date for a card', () => {
-      useCreditCardStore.getState().addStatements([
-        makeStatement({ id: 's1', statementDate: new Date('2024-01-01') }),
-        makeStatement({ id: 's2', statementDate: new Date('2024-06-01') }),
-      ]);
-
-      const result = useCreditCardStore.getState().getMostRecentStatement('HDFC', '1234');
-      expect(result!.id).toBe('s2');
-    });
-
-    it('returns undefined for no matching card', () => {
-      expect(useCreditCardStore.getState().getMostRecentStatement('NONE', '0000')).toBeUndefined();
-    });
+  it.each([true, false])('selects the latest bill regardless of import order (newest first: %s)', newestFirst => {
+    const store = useCreditCardStore.getState();
+    const bills = [makeStatement({ id: 'june' }), makeStatement({ id: 'july',
+      statementPeriod: { start: new Date('2024-06-01'), end: new Date('2024-06-30') },
+      statementDate: new Date('2024-07-01'), paymentDueDate: new Date('2024-07-20') })];
+    store.addStatements(newestFirst ? bills.reverse() : bills);
+    expect(store.getDueDates(new Date('2024-06-15')).map(bill => bill.statementId)).toEqual(['june']);
+    expect(store.getDueDates(new Date('2024-07-15')).map(bill => bill.statementId)).toEqual(['july']);
   });
 
   describe('getAllUniqueCards', () => {

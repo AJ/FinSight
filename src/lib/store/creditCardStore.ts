@@ -85,9 +85,7 @@ interface CreditCardStore {
   updateStatement: (statementId: string, updates: Partial<CreditCardStatement>) => void;
 
   // Queries
-  getStatementsByCard: (cardIssuer: string, cardLastFour: string) => CreditCardStatement[];
   getStatementsByIssuer: (issuer: string) => CreditCardStatement[];
-  getMostRecentStatement: (cardIssuer: string, cardLastFour: string, statementId?: string) => CreditCardStatement | undefined;
   getAllUniqueCards: () => { cardIssuer: string; cardLastFour: string; cardHolder?: string; identityKey: string; statementId?: string }[];
   getTotalOutstanding: () => AmountCoverage;
   getTotalCreditLimit: () => AmountCoverage;
@@ -122,19 +120,8 @@ export const useCreditCardStore = create<CreditCardStore>()(
       clearStatements: () =>
         set({ statements: [] }),
 
-      getStatementsByCard: (cardIssuer, cardLastFour) =>
-        get().statements.filter(
-          (s) => s.cardIssuer === cardIssuer && s.cardLastFour === cardLastFour
-        ),
-
       getStatementsByIssuer: (issuer) =>
         get().statements.filter((s) => s.cardIssuer === issuer),
-
-      getMostRecentStatement: (cardIssuer, cardLastFour, statementId) => {
-        if (statementId) return get().statements.find(statement => statement.id === statementId);
-        const cardStatements = get().getStatementsByCard(cardIssuer, cardLastFour);
-        return selectLatestStatement(cardStatements).statement;
-      },
 
       getAllUniqueCards: () => {
         const cardMap = new Map<string, { cardIssuer: string; cardLastFour: string; cardHolder?: string; identityKey: string; statementId?: string }>();
@@ -162,20 +149,17 @@ export const useCreditCardStore = create<CreditCardStore>()(
       getUtilization: (asOf = new Date()) => computeUtilization(get().statements, asOf),
 
       getDueDates: (now = new Date()) => {
-        const uniqueCards = get().getAllUniqueCards();
         const dueDates: DueDateItem[] = [];
-
-        for (const card of uniqueCards) {
-          const recent = get().getMostRecentStatement(card.cardIssuer, card.cardLastFour, card.statementId);
-          // A known zero bill has no payment obligation. Missing dues stay visible.
-          if (!recent || outstandingOf(recent) === 0) continue;
+        // Select before testing payment status so paying a bill cannot revive the previous month's debt.
+        for (const recent of mostRecentPerCard(get().statements, now)) {
+          if (outstandingOf(recent) === 0) continue;
 
           const dueDate = readStatementDate(recent.paymentDueDate);
           const daysUntilDue = dueDate ? getDaysUntilDue(dueDate, now) : null;
 
           dueDates.push({
-            cardIssuer: card.cardIssuer,
-            cardLastFour: card.cardLastFour,
+            cardIssuer: recent.cardIssuer,
+            cardLastFour: recent.cardLastFour,
             statementId: recent.id,
             dueDate,
             totalDue: recent.totalDue,

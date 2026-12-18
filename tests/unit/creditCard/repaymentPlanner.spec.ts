@@ -1,0 +1,173 @@
+import { describe, expect, it } from 'vitest';
+import { calculateRepaymentPlan, repaymentCardsFromStatements } from '@/lib/creditCard/repaymentPlanner';
+import type { CardForStrategy } from '@/lib/creditCard/paymentStrategy';
+import { paymentStatement } from './paymentFixture';
+
+const anchor = new Date(2026, 9, 22);
+const card = (overrides: Partial<CardForStrategy> = {}): CardForStrategy => ({
+  issuer: 'Example', lastFour: '1234', balance: 42750, minimumDue: 2140, apr: 0.408, ...overrides,
+});
+function plan(cards = [card()], monthly = 4280, lump = 5000, strategy: 'avalanche' | 'snowball' = 'avalanche', decimals = 2, date = anchor) {
+  const result = calculateRepaymentPlan(cards, monthly, lump, strategy, decimals, date);
+  if (result.status !== 'ready') throw new Error(`Expected ready, got ${result.status}`);
+  return result;
+}
+
+describe('recurring repayment planner', () => {
+  it('uses the same half-up charge for the first minimum cap and the recurring result', () => {
+    const result = plan([card({ balance: 24.50, minimumDue: 20 })], 13, 12);
+    // The lump sum leaves 12.50, so the first month owes 12.50 + 0.43.
+    expect(result.minimumTotal).toBe(12.93);
+    expect(result.allocations[0]).toMatchObject({ lumpSum: 12, firstMonthly: 12.93 });
+    expect(result.result).toEqual({ status: 'paid_off', months: 1, totalInterest: 0.43, totalPaid: 24.93 });
+  });
+
+  it('matches the independently calculated mock-up schedule and does not count the lump sum twice', () => {
+    const result = plan();
+    expect(result.result).toEqual({ status: 'paid_off', months: 11, totalInterest: 7902.72, totalPaid: 50652.72 });
+    expect(result.baseline).toEqual({ status: 'paid_off', months: 35, totalInterest: 30021.21, totalPaid: 72771.21 });
+    expect(result).toMatchObject({ interestSaved: 22118.49, monthsSaved: 24, unusedLumpSum: 0 });
+    expect(result.payoffDate).toEqual(new Date(2027, 8, 22));
+    expect(result.baselineDate).toEqual(new Date(2029, 8, 22));
+    expect(result.allocations[0]).toMatchObject({ lumpSum: 5000, firstMonthly: 4280 });
+  });
+
+  it('repeats the higher monthly budget, rather than treating it as another upfront payment', () => {
+    const minimum = plan([card()], 2140, 0);
+    const doubled = plan([card()], 4280, 0);
+    expect(minimum.result).toEqual(minimum.baseline);
+    expect(doubled.result.months!).toBeLessThan(minimum.result.months!);
+    expect(doubled.result.totalInterest!).toBeLessThan(minimum.result.totalInterest!);
+    expect(doubled.allocations[0].lumpSum).toBe(0);
+  });
+
+  it('reserves all minimums before extra funding, but not before the lump sum', () => {
+    const cards = [card({ issuer: 'High', balance: 1000, minimumDue: 100, apr: 0.24 }), card({ issuer: 'Small', balance: 500, minimumDue: 50, apr: 0 })];
+    const avalanche = plan(cards, 200, 300);
+    const snowball = plan(cards, 200, 300, 'snowball');
+    expect(avalanche.allocations).toEqual(expect.arrayContaining([
+      expect.objectContaining({ issuer: 'High', lumpSum: 300, firstMonthly: 150 }),
+      expect.objectContaining({ issuer: 'Small', lumpSum: 0, firstMonthly: 50 }),
+    ]));
+    expect(snowball.allocations).toEqual(expect.arrayContaining([
+      expect.objectContaining({ issuer: 'High', lumpSum: 0, firstMonthly: 100 }),
+      expect.objectContaining({ issuer: 'Small', lumpSum: 300, firstMonthly: 100 }),
+    ]));
+  });
+
+  it('rolls freed payments over even if the budget initially equals all minimums', () => {
+    // No-interest independent check: total principal 500 / monthly budget 100 = 5 months.
+    const result = plan([card({ issuer: 'A', balance: 100, minimumDue: 50, apr: 0 }), card({ issuer: 'B', balance: 400, minimumDue: 50, apr: 0 })], 100, 0);
+    expect(result.result).toEqual({ status: 'paid_off', months: 5, totalInterest: 0, totalPaid: 500 });
+    expect(result.baseline.months).toBe(8);
+  });
+
+  it('spills lump-sum surplus onto the next priority card, without reserving minimums', () => {
+    const result = plan([card({ issuer: 'High', balance: 100, minimumDue: 50, apr: 0.24 }), card({ issuer: 'Low', balance: 400, minimumDue: 50, apr: 0 })], 50, 150);
+    expect(result.allocations).toEqual(expect.arrayContaining([
+      expect.objectContaining({ issuer: 'High', lumpSum: 100, firstMonthly: 0 }),
+      expect.objectContaining({ issuer: 'Low', lumpSum: 50, firstMonthly: 50 }),
+    ]));
+    expect(result.minimumTotal).toBe(50);
+  });
+
+  it('blocks forecasts and allocations below minimums, preserving an exact fractional shortfall', () => {
+    const result = calculateRepaymentPlan([card({ minimumDue: 2140.25 })], 2140, 0, 'avalanche');
+    expect(result).toEqual({ status: 'insufficient_funds', minimumTotal: 2140.25, shortfall: 0.25, missingCards: [] });
+    expect(result).not.toHaveProperty('result');
+    expect(result).not.toHaveProperty('allocations');
+  });
+
+  it('does not reduce a minimum proportionally after a partial lump sum', () => {
+    expect(calculateRepaymentPlan([card({ balance: 1000, minimumDue: 100, apr: 0 })], 90, 500, 'snowball'))
+      .toMatchObject({ status: 'insufficient_funds', minimumTotal: 100, shortfall: 10 });
+    // When the debt itself is below the minimum, cap at debt including first-month interest.
+    expect(plan([card({ balance: 1000, minimumDue: 100, apr: 0.12 })], 51, 950).minimumTotal).toBe(50.5);
+  });
+
+  it('caps final payments at paise precision and does not discard a sub-rupee residual', () => {
+    const result = plan([card({ balance: 10.25, minimumDue: 1, apr: 0 })], 10, 0);
+    expect(result.result).toEqual({ status: 'paid_off', months: 2, totalInterest: 0, totalPaid: 10.25 });
+    expect(plan([card({ balance: 0.25, minimumDue: 0.25, apr: 0 })], 1, 0).firstMonthUnused).toBe(0.75);
+  });
+
+  it('excludes excess lump sums and monthly budgets from lifetime totals', () => {
+    const result = plan([card({ balance: 100, minimumDue: 50, apr: 0.12 })], 500, 200);
+    expect(result).toMatchObject({ unusedLumpSum: 100, firstMonthUnused: 500, payoffDate: anchor });
+    expect(result.result).toEqual({ status: 'paid_off', months: 0, totalInterest: 0, totalPaid: 100 });
+    expect(plan([card({ balance: 100, minimumDue: 50, apr: 0.12 })], 500, 0).firstMonthUnused).toBe(399);
+  });
+
+  it.each([0, -1, 1.5, NaN, Infinity, Number.MAX_SAFE_INTEGER])('rejects invalid monthly budget %s', monthly => {
+    expect(calculateRepaymentPlan([card()], monthly, 0, 'avalanche').status).toBe('invalid_input');
+  });
+  it.each([-1, 0.5, NaN, Infinity, Number.MAX_SAFE_INTEGER])('rejects invalid lump sum %s', lump => {
+    expect(calculateRepaymentPlan([card()], 4280, lump, 'avalanche').status).toBe('invalid_input');
+  });
+  it('does not coerce missing amounts into zero or allow invalid recorded amounts/rates', () => {
+    for (const missing of [{ balance: null }, { minimumDue: null }]) expect(calculateRepaymentPlan([card(missing)], 4280, 0, 'avalanche').status).toBe('missing_inputs');
+    for (const invalid of [{ balance: NaN }, { balance: -1 }, { minimumDue: -1 }, { minimumDue: 50000 }, { apr: -1 }, { apr: Infinity }]) {
+      expect(calculateRepaymentPlan([card(invalid)], 4280, 0, 'avalanche').status).toBe('invalid_input');
+    }
+    expect(calculateRepaymentPlan([card()], 4280, 0, 'avalanche', 6).status).toBe('invalid_input');
+  });
+
+  it('reports non-repayment and horizon failures without fabricated payoff dates or savings', () => {
+    const stuck = plan([card({ balance: 10000, minimumDue: 1, apr: 0.408 })], 1, 0);
+    expect(stuck).toMatchObject({ result: { status: 'not_repaying' }, payoffDate: null, interestSaved: null, monthsSaved: null });
+    const slow = plan([card({ balance: 1000, minimumDue: 1, apr: 0 })], 1, 0);
+    expect(slow).toMatchObject({ result: { status: 'horizon_exceeded' }, payoffDate: null, interestSaved: null });
+    expect(plan([card({ balance: 600, minimumDue: 1, apr: 0 })], 1, 0).result.months).toBe(600);
+  });
+
+  it('allows a completed plan when the baseline cannot repay, but not invented savings', () => {
+    const result = plan([card({ balance: 1000, minimumDue: 1, apr: 0.12 })], 100, 0);
+    expect(result.result.status).toBe('paid_off');
+    expect(result.baseline.status).toBe('not_repaying');
+    expect(result.interestSaved).toBeNull();
+    expect(result.payoffDate).not.toBeNull();
+  });
+
+  it('retains zero interest, single-card equivalence and input-order independence', () => {
+    const cards = [card({ issuer: 'B', balance: 100, minimumDue: 10, apr: 0 }), card({ issuer: 'A', balance: 200, minimumDue: 10, apr: 0 })];
+    const a = plan(cards, 50, 50);
+    const b = plan([...cards].reverse(), 50, 50);
+    expect(a.result).toEqual(b.result);
+    expect(a.allocations.slice().sort((a, b) => a.issuer.localeCompare(b.issuer)))
+      .toEqual(b.allocations.slice().sort((a, b) => a.issuer.localeCompare(b.issuer)));
+    expect(a.result.totalInterest).toBe(0);
+    expect(plan()).toEqual(plan([card()], 4280, 5000, 'snowball'));
+  });
+
+  it('clamps month-end dates from the original anchor and handles invalid dates honestly', () => {
+    const cards = [card({ balance: 100, minimumDue: 100, apr: 0 })];
+    expect(plan(cards, 100, 0, 'avalanche', 2, new Date(2024, 0, 31)).payoffDate).toEqual(new Date(2024, 1, 29));
+    expect(plan(cards, 100, 0, 'avalanche', 2, new Date(NaN)).payoffDate).toBeNull();
+  });
+
+  it.each([0, 2, 3])('reconciles totals for %i minor-unit digits without mutating inputs', decimals => {
+    const cards = [card({ issuer: 'A', balance: 100, minimumDue: 10, apr: 0.12 }), card({ issuer: 'B', balance: 50, minimumDue: 5, apr: 0 })];
+    const before = structuredClone(cards);
+    const result = plan(cards, 30, 20, 'avalanche', decimals);
+    expect(cards).toEqual(before);
+    expect(result.result.totalPaid).toBeCloseTo(150 + result.result.totalInterest!, decimals);
+    expect(result.allocations.reduce((sum, card) => sum + card.lumpSum, 0) + result.unusedLumpSum).toBe(20);
+    expect(result.allocations.reduce((sum, card) => sum + card.firstMonthly, 0) + result.firstMonthUnused).toBe(30);
+  });
+
+  it('ignores newer bills until their actual timestamp and never revives older paid debt', () => {
+    const current = paymentStatement({ id: 'oct', totalDue: 1200 });
+    const next = paymentStatement({ id: 'nov', totalDue: 9000, statementDate: new Date(2026, 10, 1, 12) });
+    expect(repaymentCardsFromStatements([next, current], anchor).map(card => card.balance)).toEqual([1200]);
+    expect(repaymentCardsFromStatements([next, { ...current, isPaid: true }], anchor)).toEqual([]);
+    expect(repaymentCardsFromStatements([current, next], new Date(2026, 10, 1, 12))[0].balance).toBe(9000);
+  });
+
+  it('selects latest statements, respects confirmed-paid cards and carries APR provenance', () => {
+    const old = paymentStatement({ id: 'old', statementDate: new Date(2026, 8, 2), totalDue: 5000 });
+    const latest = paymentStatement({ id: 'latest', totalDue: 1000, apr: undefined });
+    expect(repaymentCardsFromStatements([old, latest], anchor)).toEqual([expect.objectContaining({ balance: 1000, aprAssumed: true })]);
+    expect(repaymentCardsFromStatements([old, { ...latest, isPaid: true }], anchor)).toEqual([]);
+    expect(repaymentCardsFromStatements([{ ...latest, apr: 0 }], anchor)[0]).toMatchObject({ apr: 0, aprAssumed: false });
+  });
+});

@@ -49,6 +49,12 @@ describe('DueDatesList follows saved payment status while mounted', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Paid' }));
     act(() => useCreditCardStore.getState().addStatement(statement({ id: 'nov',
       statementDate: new Date(2026, 10, 2), paymentDueDate: new Date(2026, 10, 22), totalDue: 2500 })));
+    expect(screen.queryByRole('button', { name: 'Paid' })).toBeNull();
+    expect(screen.queryByText('All statements are up to date')).toBeNull();
+    act(() => {
+      vi.setSystemTime(new Date(2026, 10, 2, 9));
+      window.dispatchEvent(new Event('focus'));
+    });
     expect(screen.getByText('₹2,500')).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Paid' })).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Paid' }));
