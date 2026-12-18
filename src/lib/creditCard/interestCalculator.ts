@@ -1,175 +1,60 @@
-/**
- * Interest Calculator - Credit Card Interest Projections
- *
- * Calculates payoff scenarios including:
- * - Minimum payment payoff timeline
- * - Fixed payment scenarios
- * - Interest cost projections
- */
+import type { PayoffResult } from '@/types/creditCard';
+import { decimalParts } from '@/lib/decimalParts';
+import { MONTHS_IN_YEAR } from './constants';
 
-import { CreditCardStatement, InterestProjection } from '@/types/creditCard';
-import {
-  DEFAULT_MIN_PAYMENT_PERCENT,
-  DEFAULT_MIN_PAYMENT_FLOOR,
-  MONTHS_IN_YEAR,
-} from './constants';
+const MAX_MONTHS = 600;
 
-/** Maximum months to simulate (prevents infinite loops) */
-const MAX_MONTHS = 600; // 50 years
+/** Saved amounts must already fit the currency. Only calculated interest is rounded.
+ * Reading the decimal representation avoids rejecting valid amounts such as 0.29
+ * whose binary product with 100 is slightly less than 29. */
+export function repaymentUnits(amount: number, digits: number): number | 'unsupported_precision' | 'invalid_input' {
+  if (!Number.isFinite(amount) || amount < 0 || !Number.isInteger(digits) || digits < 0 || digits > 4) {
+    return 'invalid_input';
+  }
+  const { coefficient, exponent } = decimalParts(amount);
+  const power = exponent + digits;
+  if (power < 0) return 'unsupported_precision';
+  const units = Number(coefficient * BigInt(10) ** BigInt(power));
+  return Number.isSafeInteger(units) && units / 10 ** digits === amount ? units : 'invalid_input';
+}
 
-/**
- * Calculate payoff timeline with declining minimum payments
- * Each month the minimum payment decreases as the balance decreases
- */
-export function calculateMinimumPayoff(
-  balance: number,
-  apr: number,
-  minPercent: number = DEFAULT_MIN_PAYMENT_PERCENT,
-  minFloor: number = DEFAULT_MIN_PAYMENT_FLOOR
-): { months: number; totalInterest: number; totalPaid: number } {
-  let currentBalance = balance;
+/** Prepare an exact monthly interest calculation for a validated non-negative APR. */
+export function monthlyInterestForApr(apr: number): (balanceInMinorUnits: number) => number {
+  if (apr === 0) return () => 0;
+  const { coefficient, exponent } = decimalParts(apr);
+  const numerator = coefficient * BigInt(10) ** BigInt(Math.max(0, exponent));
+  const denominator = BigInt(MONTHS_IN_YEAR) * BigInt(10) ** BigInt(Math.max(0, -exponent));
+  // The denominator is even. Adding its exact half before integer division rounds ties up.
+  const half = denominator / BigInt(2);
+  return balanceInMinorUnits => Number((BigInt(balanceInMinorUnits) * numerator + half) / denominator);
+}
+
+/** Hypothetical fixed monthly payments; no new spending/fees, unchanged APR. */
+export function calculateFixedPayoff(balance: number, apr: number, monthlyPayment: number,
+  decimalPlaces = 2): PayoffResult {
+  let remaining = repaymentUnits(balance, decimalPlaces);
+  const payment = repaymentUnits(monthlyPayment, decimalPlaces);
+  if (typeof remaining !== 'number' || typeof payment !== 'number' || !Number.isFinite(apr) || apr < 0) {
+    return { status: 'invalid_input', months: null, totalInterest: null, totalPaid: null };
+  }
+  const scale = 10 ** decimalPlaces;
+  const monthlyInterest = monthlyInterestForApr(apr);
   let totalInterest = 0;
   let totalPaid = 0;
   let months = 0;
-
-  const monthlyRate = apr / MONTHS_IN_YEAR;
-
-  while (currentBalance > 0 && months < MAX_MONTHS) {
-    // Calculate interest for this month
-    const monthlyInterest = currentBalance * monthlyRate;
-    totalInterest += monthlyInterest;
-    currentBalance += monthlyInterest;
-
-    // Calculate minimum payment
-    const percentBased = currentBalance * minPercent;
-    const minPayment = Math.max(percentBased, minFloor);
-
-    // Apply payment
-    const payment = Math.min(minPayment, currentBalance);
-    currentBalance -= payment;
-    totalPaid += payment;
-    months++;
-
-    // Safety check for very small balances
-    if (currentBalance < 1) {
-      totalPaid += currentBalance;
-      currentBalance = 0;
+  while (remaining > 0 && months < MAX_MONTHS) {
+    const interest = monthlyInterest(remaining);
+    if (!Number.isSafeInteger(remaining + interest) || !Number.isSafeInteger(totalInterest + interest)) {
+      return { status: 'invalid_input', months: null, totalInterest: null, totalPaid: null };
     }
-  }
-
-  return { months, totalInterest, totalPaid };
-}
-
-/**
- * Calculate payoff timeline with fixed monthly payment
- */
-export function calculateFixedPayoff(
-  balance: number,
-  apr: number,
-  monthlyPayment: number
-): { months: number; totalInterest: number; totalPaid: number } {
-  let currentBalance = balance;
-  let totalInterest = 0;
-  let totalPaid = 0;
-  let months = 0;
-
-  const monthlyRate = apr / MONTHS_IN_YEAR;
-
-  // Check if payment is enough to cover interest
-  if (monthlyPayment <= balance * monthlyRate) {
-    return { months: -1, totalInterest: Infinity, totalPaid: Infinity };
-  }
-
-  while (currentBalance > 0 && months < MAX_MONTHS) {
-    // Calculate interest for this month
-    const monthlyInterest = currentBalance * monthlyRate;
-    totalInterest += monthlyInterest;
-    currentBalance += monthlyInterest;
-
-    // Apply fixed payment
-    const payment = Math.min(monthlyPayment, currentBalance);
-    currentBalance -= payment;
-    totalPaid += payment;
+    if (payment <= interest) return { status: 'not_repaying', months: null, totalInterest: null, totalPaid: null };
+    const paid = Math.min(payment, remaining + interest);
+    remaining += interest - paid;
+    totalInterest += interest;
+    totalPaid += paid;
+    if (!Number.isSafeInteger(totalPaid)) return { status: 'invalid_input', months: null, totalInterest: null, totalPaid: null };
     months++;
-
-    // Safety check for very small balances
-    if (currentBalance < 1) {
-      totalPaid += currentBalance;
-      currentBalance = 0;
-    }
   }
-
-  return { months, totalInterest, totalPaid };
-}
-
-/**
- * Generate a complete interest projection for a statement
- */
-export function generateProjection(
-  statement: CreditCardStatement,
-  apr: number
-): InterestProjection {
-  const balance = statement.totalDue;
-  const minPercent = statement.minimumPaymentPercent ?? DEFAULT_MIN_PAYMENT_PERCENT;
-  const minFloor = statement.minimumPaymentFloor ?? DEFAULT_MIN_PAYMENT_FLOOR;
-
-  // Calculate minimum payment payoff
-  const minimumPayoff = calculateMinimumPayoff(balance, apr, minPercent, minFloor);
-
-  // Generate fixed payment scenarios (10%, 25%, 50% more than minimum)
-  const baseMinPayment = Math.max(balance * minPercent, minFloor);
-  const fixedPaymentScenarios = [
-    { label: '10% more', multiplier: 1.1 },
-    { label: '25% more', multiplier: 1.25 },
-    { label: '50% more', multiplier: 1.5 },
-    { label: 'Double', multiplier: 2 },
-  ].map(({ label, multiplier }) => {
-    const payment = Math.ceil(baseMinPayment * multiplier);
-    const result = calculateFixedPayoff(balance, apr, payment);
-    return {
-      label,
-      monthlyPayment: payment,
-      monthsToPayoff: result.months,
-      totalInterest: result.totalInterest,
-      totalPaid: result.totalPaid,
-    };
-  }).filter((s) => s.monthsToPayoff > 0);
-
-  // Calculate savings from paying in full now vs minimum payments
-  const fullPaySavings = minimumPayoff.totalInterest;
-
-  return {
-    cardIssuer: statement.cardIssuer,
-    cardLastFour: statement.cardLastFour,
-    currentBalance: balance,
-    apr,
-    minimumDue: statement.minimumDue,
-    minimumPayoff: {
-      monthsToPayoff: minimumPayoff.months,
-      totalInterest: minimumPayoff.totalInterest,
-      totalPaid: minimumPayoff.totalPaid,
-    },
-    fixedPaymentScenarios,
-    fullPaySavings,
-  };
-}
-
-/**
- * Format months to a human-readable string
- */
-export function formatPayoffTime(months: number): string {
-  if (months < 0) return 'Never (payment too low)';
-  if (months === 0) return 'Paid off';
-  if (months >= MAX_MONTHS) return '50+ years';
-
-  const years = Math.floor(months / 12);
-  const remainingMonths = months % 12;
-
-  if (years === 0) {
-    return `${remainingMonths} month${remainingMonths !== 1 ? 's' : ''}`;
-  } else if (remainingMonths === 0) {
-    return `${years} year${years !== 1 ? 's' : ''}`;
-  } else {
-    return `${years} year${years !== 1 ? 's' : ''} ${remainingMonths} month${remainingMonths !== 1 ? 's' : ''}`;
-  }
+  return remaining > 0 ? { status: 'horizon_exceeded', months: null, totalInterest: null, totalPaid: null }
+    : { status: 'paid_off', months, totalInterest: totalInterest / scale, totalPaid: totalPaid / scale };
 }

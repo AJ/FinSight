@@ -31,7 +31,7 @@ import { isKnownAmount, sumKnownAmounts, type AmountCoverage } from '@/lib/state
 import { readStatementDate, statementDateEvidence, selectLatestStatement } from '@/lib/statements/statementDates';
 import { monthKey } from '@/lib/dateFormatter';
 import { summarizeStatementPayments } from '@/lib/creditCard/paymentAssessment';
-import { repaymentDecimalPlaces } from '@/lib/creditCard/repaymentMoney';
+import { currencyDecimalPlaces } from '@/lib/currencyPrecision';
 import { useSettingsStore } from './settingsStore';
 import { cardStatementKey, hasMalformedCardIdentity, identityText } from '@/lib/statements/identity';
 import { checkRewardDetails } from '@/lib/creditCard/rewardDetails';
@@ -302,7 +302,7 @@ export const useCreditCardStore = create<CreditCardStore>()(
             (readStatementDate(b.paymentDueDate)?.getTime() ?? Infinity) || 0);
       },
 
-      getPaymentRecommendations: (availableAmount, strategy, decimalPlaces = repaymentDecimalPlaces(useSettingsStore.getState().currency.code)) => {
+      getPaymentRecommendations: (availableAmount, strategy, decimalPlaces = currencyDecimalPlaces(useSettingsStore.getState().currency.code)) => {
         const cardsWithDebt = mostRecentPerCard(get().statements).flatMap(recent => {
           const balance = outstandingOf(recent);
           const apr = getAPRForIssuer(recent.cardIssuer, recent.apr);

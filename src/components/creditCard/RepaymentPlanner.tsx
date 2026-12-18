@@ -12,7 +12,9 @@ import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group';
 import { useCreditCardStore } from '@/lib/store/creditCardStore';
 import { useSettingsStore } from '@/lib/store/settingsStore';
 import { calculateRepaymentPlan, repaymentCardsFromStatements, type RepaymentPlan } from '@/lib/creditCard/repaymentPlanner';
-import { formatRepaymentAmount, repaymentDecimalPlaces } from '@/lib/creditCard/repaymentMoney';
+import { formatCurrency } from '@/lib/currencyFormatter';
+import { currencyDecimalPlaces } from '@/lib/currencyPrecision';
+import { repaymentUnits } from '@/lib/creditCard/interestCalculator';
 import type { Currency } from '@/types';
 import type { PaymentStrategy, PayoffResult } from '@/types/creditCard';
 
@@ -28,7 +30,7 @@ function WholeAmountInput({ label, value, onChange, currency, optional, descript
 }) {
   const id = useId();
   const [error, setError] = useState<string | null>(null);
-  const digits = repaymentDecimalPlaces(currency.code);
+  const digits = currencyDecimalPlaces(currency.code);
   function change(text: string) {
     if (!/^\d*$/.test(text)) {
       setError('Enter whole currency units only, without punctuation.'); onInvalid(true); return;
@@ -64,7 +66,7 @@ function WholeAmountInput({ label, value, onChange, currency, optional, descript
 function Scenario({ title, context, result, date, currency, lumpSum }: {
   title: string; context?: string; result: PayoffResult; date: Date | null; currency: Currency; lumpSum?: number;
 }) {
-  const money = (amount: number) => formatRepaymentAmount(amount, currency);
+  const money = (amount: number) => formatCurrency(amount, currency);
   return <section aria-label={title} className="space-y-4">
     <div className="space-y-1"><h3 className="text-base font-semibold">{title}</h3>{context && <p className="text-sm text-muted-foreground">{context}</p>}</div>
     {result.status === 'paid_off' ? <>
@@ -97,7 +99,8 @@ function EstimateExplanation() {
 }
 
 function PlanResults({ plan, currency, minimum, lumpSum, inputInvalid }: { plan: RepaymentPlan | null; currency: Currency; minimum: number | null; lumpSum: number; inputInvalid: boolean }) {
-  const money = (amount: number | null) => formatRepaymentAmount(amount, currency);
+  const money = (amount: number | null) => formatCurrency(amount, currency);
+  if (plan?.status === 'unsupported_precision') return <p role="status" className="text-sm text-muted-foreground">Repayment estimate unavailable. A saved balance or minimum payment has more decimal places than {currency.code} allows. Check the amounts on your card statements.</p>;
   if (!plan) return <p role="status" className="text-sm text-muted-foreground">{inputInvalid ? 'Your repayment estimate will appear here once the highlighted input is corrected.' : 'Enter a monthly budget to see your repayment estimate.'}</p>;
   if (plan.status === 'identity_unavailable') return <p role="status" className="text-sm text-muted-foreground">Repayment estimate unavailable — some saved statements have invalid card identification, so their balances cannot be grouped reliably. Individual statement balances remain visible in Your Cards.</p>;
   if (plan.status === 'missing_inputs') return <div role="status" className="space-y-2 text-sm"><p>A complete plan needs every card’s recorded balance and minimum payment.</p>{plan.missingCards.map(card => <p key={card} className="text-muted-foreground">{card}: balance or minimum unavailable.</p>)}</div>;
@@ -135,15 +138,29 @@ function Planner({ currency }: { currency: Currency }) {
   const [lumpInvalid, setLumpInvalid] = useState(false);
   const [strategy, setStrategy] = useState<PaymentStrategy>('avalanche');
   const strategyId = useId();
-  const decimals = repaymentDecimalPlaces(currency.code);
+  const decimals = currencyDecimalPlaces(currency.code);
   const identityUnavailable = cards.some(card => card.identityUnavailable);
   const plan = useMemo(() => identityUnavailable ? calculateRepaymentPlan(cards, 1, 0, strategy, decimals, anchor)
     : monthly === '' || monthlyInvalid || lumpInvalid ? null
     : calculateRepaymentPlan(cards, Number(monthly), Number(lump || 0), strategy, decimals, anchor),
   [cards, monthly, lump, strategy, decimals, anchor, monthlyInvalid, lumpInvalid, identityUnavailable]);
-  const money = (amount: number | null) => formatRepaymentAmount(amount, currency);
-  const total = !identityUnavailable && cards.every(card => card.balance !== null) ? cards.reduce((sum, card) => sum + (card.balance ?? 0), 0) : null;
-  const minimum = !identityUnavailable && cards.every(card => card.minimumDue !== null) ? cards.reduce((sum, card) => sum + (card.minimumDue ?? 0), 0) : null;
+  const money = (amount: number | null) => formatCurrency(amount, currency);
+  // The totals are visible before a budget is entered. Don't display a rounded
+  // amount that the subsequent estimate cannot use.
+  function recordedTotal(field: 'balance' | 'minimumDue') {
+    if (identityUnavailable) return null;
+    let totalUnits = 0;
+    for (const card of cards) {
+      const amount = card[field];
+      if (amount === null) return null;
+      const units = repaymentUnits(amount, decimals);
+      if (typeof units !== 'number') return null;
+      totalUnits += units;
+    }
+    return Number.isSafeInteger(totalUnits) ? totalUnits / 10 ** decimals : null;
+  }
+  const total = recordedTotal('balance');
+  const minimum = recordedTotal('minimumDue');
   return <Card className="@container gap-4">
     <CardHeader className="gap-3"><CardTitle className="flex items-center gap-2 text-base"><Calculator aria-hidden="true" className="size-4 text-primary" />Repayment Planner</CardTitle>
       <p className="text-sm leading-relaxed text-muted-foreground">Choose a monthly budget to see when your cards could be cleared. An optional lump sum reduces the balance before monthly payments begin.</p>

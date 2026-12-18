@@ -2,7 +2,7 @@ import { addMonths, startOfDay } from 'date-fns';
 import type { CreditCardStatement, PaymentStrategy, PayoffResult } from '@/types/creditCard';
 import { mostRecentPerCard, outstandingOf } from '@/lib/analytics';
 import { getAPRForIssuer } from './constants';
-import { calculateFixedPayoff, monthlyInterestForApr } from './interestCalculator';
+import { calculateFixedPayoff, monthlyInterestForApr, repaymentUnits } from './interestCalculator';
 import type { CardForStrategy } from './paymentStrategy';
 import { cardStatementKey, hasMalformedCardIdentity, identityText } from '@/lib/statements/identity';
 
@@ -17,7 +17,7 @@ export interface RepaymentAllocation {
   issuer: string; lastFour: string; balance: number; minimumDue: number;
   apr: number; aprAssumed: boolean; lumpSum: number; firstMonthly: number;
 }
-type FailureStatus = 'invalid_input' | 'missing_inputs' | 'insufficient_funds' | 'identity_unavailable';
+type FailureStatus = 'invalid_input' | 'missing_inputs' | 'insufficient_funds' | 'identity_unavailable' | 'unsupported_precision';
 type PlanFailure = { [Status in FailureStatus]: {
   status: Status;
   minimumTotal: number | null; shortfall: number | null; missingCards: string[];
@@ -142,16 +142,22 @@ export function calculateRepaymentPlan(cards: CardForStrategy[], monthlyBudget: 
     .map(card => `${card.issuer} ****${card.lastFour}`);
   if (missingCards.length) return { status: 'missing_inputs', minimumTotal: null, shortfall: null, missingCards };
   const known: ReadyCard[] = [];
+  const states: UnitCard[] = [];
   for (const card of active) {
     if (card.balance === null || card.minimumDue === null || ![card.balance, card.minimumDue, card.apr].every(Number.isFinite) ||
       card.balance < 0 || card.minimumDue < 0 || card.minimumDue > card.balance || card.apr < 0) return invalid();
-    known.push({ ...card, balance: card.balance, minimumDue: card.minimumDue });
+    const balance = repaymentUnits(card.balance, decimals);
+    const minimum = repaymentUnits(card.minimumDue, decimals);
+    if (balance === 'unsupported_precision' || minimum === 'unsupported_precision') {
+      return { ...invalid(), status: 'unsupported_precision' };
+    }
+    if (balance === 'invalid_input' || minimum === 'invalid_input') return invalid();
+    const recorded = { ...card, balance: card.balance, minimumDue: card.minimumDue };
+    known.push(recorded);
+    states.push({ card: recorded, balance, minimum, lumpSum: 0, firstMonthly: 0,
+      monthlyInterest: monthlyInterestForApr(card.apr) });
   }
-  const states = known.map(card => ({ card, balance: Math.round(card.balance * scale),
-    minimum: Math.round(card.minimumDue * scale), lumpSum: 0, firstMonthly: 0,
-    monthlyInterest: monthlyInterestForApr(card.apr) }));
-  if (!states.every(card => [card.balance, card.minimum].every(Number.isSafeInteger)) ||
-    !Number.isSafeInteger(states.reduce((sum, card) => sum + card.balance, 0))) return invalid();
+  if (!Number.isSafeInteger(states.reduce((sum, card) => sum + card.balance, 0))) return invalid();
   const unusedLumpSum = allocateExtra(states, lump, strategy, 'lumpSum');
   // A partial lump sum does not proportionally reduce a recorded minimum. Cap only
   // at the debt owed in the first monthly cycle, including that cycle's interest.

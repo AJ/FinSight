@@ -14,6 +14,17 @@ function plan(cards = [card()], monthly = 4280, lump = 5000, strategy: 'avalanch
 }
 
 describe('recurring repayment planner', () => {
+  it.each([[10.075, 1, 2], [10, 1.005, 2], [0.004, 0, 2], [1.5, 1, 0], [10, 0.0001, 3]])(
+    'blocks the whole plan for balance %s and minimum %s at precision %i, even with a large lump sum',
+    (balance, minimumDue, digits) => {
+      const bad = card({ balance, minimumDue, lastFour: '9999' });
+      const result = calculateRepaymentPlan([card(), bad], 5000, 60000, 'snowball', digits, anchor);
+      expect(result.status).toBe('unsupported_precision');
+      expect(result).not.toHaveProperty('allocations');
+      expect(result).not.toHaveProperty('payoffDate');
+      expect(bad).toMatchObject({ balance, minimumDue });
+    });
+
   it('uses the same half-up charge for the first minimum cap and the recurring result', () => {
     const result = plan([card({ balance: 24.50, minimumDue: 20 })], 13, 12);
     // The lump sum leaves 12.50, so the first month owes 12.50 + 0.43.
