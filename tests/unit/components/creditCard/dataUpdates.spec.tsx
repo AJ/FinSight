@@ -6,7 +6,7 @@ import { RewardsSummaryCard } from '@/components/creditCard/RewardsSummaryCard';
 import { CreditCardsGrid } from '@/components/creditCard/CreditCardDisplay';
 import { PaymentBehaviorCard } from '@/components/creditCard/PaymentBehaviorCard';
 import { DebtTrapWarningCard } from '@/components/creditCard/DebtTrapWarningCard';
-import { PaymentStrategyCard } from '@/components/creditCard/PaymentStrategyCard';
+import { RepaymentPlanner } from '@/components/creditCard/RepaymentPlanner';
 import { TotalOutstandingWidget } from '@/components/creditCard/TotalOutstandingWidget';
 import { useCreditCardStore } from '@/lib/store/creditCardStore';
 import { useSettingsStore } from '@/lib/store/settingsStore';
@@ -135,13 +135,17 @@ describe('statement consumers update while mounted', () => {
 
   it('payment planning retains the entered amount and updates the eligible debt after payment status changes', () => {
     useCreditCardStore.getState().addStatement(statement());
-    const { container } = render(<PaymentStrategyCard />);
-    fireEvent.change(screen.getByLabelText('Amount Available for Payment'), { target: { value: '300' } });
-    const initial = container.textContent;
+    render(<RepaymentPlanner />);
+    const monthly = () => screen.getByRole<HTMLInputElement>('textbox', { name: 'Monthly payment budget' });
+    fireEvent.change(monthly(), { target: { value: '300' } });
+    const result = () => screen.queryByRole('region', { name: 'Your estimated result' });
+    const initial = result()?.textContent;
+    expect(initial).toContain('Debt-free by');
     act(() => useCreditCardStore.getState().markStatementPaid('first', new Date(), 1000));
-    expect(container.textContent).not.toBe(initial);
+    expect(result()).toBeNull();
+    expect(screen.getByRole('status').textContent).toContain('paid or zero');
     act(() => useCreditCardStore.getState().updateStatement('first', { isPaid: false }));
-    expect(container.textContent).toBe(initial);
-    expect((screen.getByLabelText('Amount Available for Payment') as HTMLInputElement).value).toBe('300');
+    expect(result()?.textContent).toBe(initial);
+    expect(monthly().value).toBe('300');
   });
 });

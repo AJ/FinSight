@@ -12,7 +12,6 @@ export { PeriodComparisonView } from "./PeriodComparisonView";
 // New components
 export { StatementHistoryCard } from "./StatementHistoryCard";
 export { RepaymentPlanner } from "./RepaymentPlanner";
-export { PaymentStrategyCard } from "./PaymentStrategyCard";
 export { DebtTrapWarningCard } from "./DebtTrapWarningCard";
 export { CashbackSummaryCard } from "./CashbackSummaryCard";
 export { RewardPointsCard } from "./RewardPointsCard";

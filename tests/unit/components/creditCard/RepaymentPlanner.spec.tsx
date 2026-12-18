@@ -98,13 +98,33 @@ it('shows full prose assumptions and clear one-time/monthly allocation headings'
   expect(screen.getByText(/including a residual below one unit/)).toBeTruthy();
 });
 
-it('updates when statements change and does not invent partial forecasts for unknown card inputs', () => {
+it('distinguishes unavailable savings from zero interest after correcting the APR', () => {
+  useCreditCardStore.setState({ statements: [paymentStatement({ totalDue: 100, minimumDue: 1, apr: 0.36 })] });
+  render(<RepaymentPlanner />);
+  fireEvent.change(monthly(), { target: { value: '1' } });
+  expect(within(results()).queryByText('Debt-free by')).toBeNull();
+  expect(screen.getByText(/Payment breakdown/)).toBeTruthy();
+  fireEvent.change(lump(), { target: { value: '90' } });
+  expect(within(results()).getByText('Debt-free by')).toBeTruthy();
+  expect(results().textContent).toContain('require both scenarios to complete');
+  act(() => useCreditCardStore.getState().updateStatement('statement', { apr: 0 }));
+  expect(results().textContent).not.toContain('require both scenarios to complete');
+  expect(screen.getByLabelText('Plan comparison').textContent).toContain('₹0');
+  fireEvent.click(screen.getByText(/Payment breakdown/));
+  expect(screen.getByText('0.0%')).toBeTruthy();
+  expect(screen.queryByText(/assumed/i, { selector: 'td' })).toBeNull();
+});
+
+it('updates when statements change and does not invent partial forecasts for unknown card inputs', async () => {
   render(<RepaymentPlanner />);
   fireEvent.change(monthly(), { target: { value: '4280' } });
   act(() => useCreditCardStore.getState().updateStatement('statement', { minimumDue: null }));
   expect(within(results()).getByText(/complete plan needs every card/)).toBeTruthy();
   expect(screen.queryByRole('region', { name: 'Your estimated result' })).toBeNull();
   act(() => useCreditCardStore.getState().updateStatement('statement', { minimumDue: 2140, apr: undefined }));
+  await act(async () => { await useCreditCardStore.persist.rehydrate(); });
+  expect(monthly().value).toBe('4280');
+  expect(within(results()).getByRole('region', { name: 'Your estimated result' })).toBeTruthy();
   fireEvent.click(screen.getByText(/Payment breakdown/));
   expect(screen.getByText(/40.8% \(assumed\)/)).toBeTruthy();
 });

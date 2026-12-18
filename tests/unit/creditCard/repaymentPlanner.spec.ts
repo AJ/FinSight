@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { calculateRepaymentPlan, repaymentCardsFromStatements } from '@/lib/creditCard/repaymentPlanner';
-import type { CardForStrategy } from '@/lib/creditCard/paymentStrategy';
+import { calculateRepaymentPlan, repaymentCardsFromStatements, type CardForStrategy } from '@/lib/creditCard/repaymentPlanner';
 import { paymentStatement } from './paymentFixture';
 
 const anchor = new Date(2026, 9, 22);
@@ -14,6 +13,75 @@ function plan(cards = [card()], monthly = 4280, lump = 5000, strategy: 'avalanch
 }
 
 describe('recurring repayment planner', () => {
+  it.each(['avalanche', 'snowball'] as const)('reserves both minimums and repeats the budget under %s', strategy => {
+    const high = card({ issuer: 'High', balance: 1000, minimumDue: 500, apr: 0.4 });
+    const small = card({ issuer: 'Small', lastFour: '5678', balance: 500, minimumDue: 50, apr: 0.1 });
+    const cards = [high, small];
+    const before = structuredClone(cards);
+    expect(calculateRepaymentPlan(cards, 549, 0, strategy)).toMatchObject({
+      status: 'insufficient_funds', shortfall: 1, minimumTotal: 550,
+    });
+    expect(plan(cards, 550, 0, strategy).allocations.map(a => a.firstMonthly)).toEqual([500, 50]);
+    const funded = plan(cards, 650, 0, strategy);
+    const avalanche = strategy === 'avalanche';
+    expect(funded.allocations.map(a => a.firstMonthly)).toEqual(avalanche ? [600, 50] : [500, 150]);
+    // Monthly interest on the two remaining balances combined, in paise:
+    // Avalanche 3750 + 1822 + 213. Snowball 3750 + 2073 + 215.
+    expect(funded.result).toEqual({ status: 'paid_off', months: 3,
+      totalInterest: avalanche ? 57.85 : 60.38, totalPaid: avalanche ? 1557.85 : 1560.38 });
+    const reversed = plan([small, high], 650, 0, strategy);
+    expect(reversed.result).toEqual(funded.result);
+    expect(reversed.allocations.slice().reverse()).toEqual(funded.allocations);
+    expect(cards).toEqual(before);
+  });
+
+  it.each(['avalanche', 'snowball'] as const)('accounts for every minor unit under %s', strategy => {
+    for (const digits of [0, 2, 3, 4]) {
+      const unit = 1 / 10 ** digits;
+      const cards = [card({ balance: 2 * unit, minimumDue: unit, apr: 0 }),
+        card({ issuer: 'Other', balance: 5 * unit, minimumDue: unit, apr: 0 })];
+      const result = plan(cards, 10, 0, strategy, digits);
+      expect(result.allocations.map(a => a.firstMonthly)).toEqual([2 / 10 ** digits, 5 / 10 ** digits]);
+      expect(result.firstMonthUnused).toBe((10 * 10 ** digits - 7) / 10 ** digits);
+      expect(result.result.totalPaid).toBe(7 / 10 ** digits);
+      expect(result.interestSaved).toBe(0);
+    }
+  });
+
+  it('keeps minimum-only forecasts independent when cards clear in different months', () => {
+    const cards = [card({ balance: 100, minimumDue: 60, apr: 0.12 }),
+      card({ issuer: 'Second', balance: 80, minimumDue: 30, apr: 0.24 })];
+    // First card incurs 1 + 0.41. Second incurs 1.60 + 1.03 + 0.45.
+    expect(plan(cards, 90, 0).baseline).toEqual({ status: 'paid_off', months: 3, totalInterest: 4.49, totalPaid: 184.49 });
+  });
+
+  it('recalculates interest and savings as the lump sum changes without repeating it', () => {
+    const cards = [card({ balance: 100, minimumDue: 60, apr: 0.12 })];
+    const date = new Date(2025, 0, 31, 15, 30);
+    expect(plan(cards, 60, 60, 'avalanche', 2, date)).toMatchObject({
+      result: { months: 1, totalInterest: 0.4, totalPaid: 100.4 }, interestSaved: 1.01, payoffDate: new Date(2025, 1, 28),
+    });
+    expect(plan(cards, 60, 80).interestSaved).toBe(1.21);
+    expect(date).toEqual(new Date(2025, 0, 31, 15, 30));
+  });
+
+  it('counts only payments actually made through month 600 and preserves calendar boundaries', () => {
+    const cards = [card({ balance: 602, minimumDue: 1, apr: 0 })];
+    const run = (lump: number, date = new Date(2025, 0, 31)) => plan(cards, 1, lump, 'snowball', 2, date);
+    expect(run(1)).toMatchObject({ result: { status: 'horizon_exceeded' }, payoffDate: null });
+    expect(run(2)).toMatchObject({ result: { months: 600, totalPaid: 602 },
+      payoffDate: new Date(2075, 0, 31), interestSaved: null });
+    expect(run(600).payoffDate).toEqual(new Date(2025, 2, 31));
+    expect(run(601, new Date(2025, 11, 31)).payoffDate).toEqual(new Date(2026, 0, 31));
+    expect(run(601, new Date(8640000000000000)).payoffDate).toBeNull();
+  });
+
+  it('withholds comparisons for unsafe combined lifetime totals or interest', () => {
+    const cards = ['First', 'Second'].map(issuer => card({ issuer, balance: 3e13, minimumDue: 3e12, apr: 1 }));
+    expect(plan(cards, 6e12, 0)).toMatchObject({ baseline: { status: 'invalid_input' }, interestSaved: null });
+    expect(plan([card({ balance: 1000, minimumDue: 1, apr: 12000 })], 1, 0))
+      .toMatchObject({ result: { status: 'not_repaying' }, payoffDate: null, interestSaved: null });
+  });
   it.each([[10.075, 1, 2], [10, 1.005, 2], [0.004, 0, 2], [1.5, 1, 0], [10, 0.0001, 3]])(
     'blocks the whole plan for balance %s and minimum %s at precision %i, even with a large lump sum',
     (balance, minimumDue, digits) => {

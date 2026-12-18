@@ -3,8 +3,19 @@ import type { CreditCardStatement, PaymentStrategy, PayoffResult } from '@/types
 import { mostRecentPerCard, outstandingOf } from '@/lib/analytics';
 import { getAPRForIssuer } from './constants';
 import { calculateFixedPayoff, monthlyInterestForApr, repaymentUnits } from './interestCalculator';
-import type { CardForStrategy } from './paymentStrategy';
 import { cardStatementKey, hasMalformedCardIdentity, identityText } from '@/lib/statements/identity';
+
+/** A current card bill. Unknown amounts block the estimate across all cards. */
+export interface CardForStrategy {
+  identityKey?: string;
+  identityUnavailable?: boolean;
+  issuer: string;
+  lastFour: string;
+  balance: number | null;
+  minimumDue: number | null;
+  apr: number;
+  aprAssumed?: boolean;
+}
 
 const MAX_MONTHS = 600;
 type ReadyCard = CardForStrategy & { balance: number; minimumDue: number };

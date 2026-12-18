@@ -5,6 +5,9 @@
 import { Currency } from '@/types';
 import { Transaction, TransactionSubType } from '@/models/Transaction';
 import { VerificationReport } from '@/lib/verification/verificationEngine';
+import type { AmountCoverage } from '@/lib/statements/amountCoverage';
+import type { DateEvidence } from '@/lib/statements/statementDates';
+import type { ReportedRewardDetails } from './rewards';
 
 // Statement type enumeration
 export type StatementType = 'bank' | 'credit_card';
@@ -24,21 +27,22 @@ export interface CreditCardStatement {
   cardIssuer: string;
   cardHolder?: string;
   statementPeriod: {
-    start: Date;
-    end: Date;
+    start: Date | null;
+    end: Date | null;
   };
-  statementDate: Date;
-  paymentDueDate: Date;
-  totalDue: number;
-  minimumDue: number;
-  creditLimit: number;
-  availableCredit: number;
-  previousBalance: number;
-  paymentsReceived: number;
-  purchasesAndCharges: number;
-  interestCharged?: number;
-  lateFee?: number;
-  otherCharges?: number;
+  statementDate: Date | null;
+  paymentDueDate: Date | null;
+  lastTransactionDate?: Date | null;
+  totalDue: number | null;
+  minimumDue: number | null;
+  creditLimit: number | null;
+  availableCredit: number | null;
+  previousBalance: number | null;
+  paymentsReceived: number | null;
+  purchasesAndCharges: number | null;
+  interestCharged?: number | null;
+  lateFee?: number | null;
+  otherCharges?: number | null;
   addonCards?: AddonCard[];
   // Payment status (Feature 1)
   isPaid: boolean;
@@ -50,14 +54,14 @@ export interface CreditCardStatement {
   minimumPaymentPercent?: number;
   minimumPaymentFloor?: number;
   // Cashback (Feature 6)
-  cashbackEarned?: number;
+  cashbackEarned?: number | null;
   // Reward Points (Feature 7)
-  rewardPoints?: {
-    openingBalance: number;
-    earned: number;
-    redeemed: number;
-    expired: number;
-    closingBalance: number;
+  rewardPoints?: ReportedRewardDetails & {
+    openingBalance: number | null;
+    earned: number | null;
+    redeemed: number | null;
+    expired: number | null;
+    closingBalance: number | null;
     expiringNext?: number;
     expiringNextDate?: Date;
   };
@@ -80,10 +84,25 @@ export interface CCTransactionExtension {
 }
 
 // Payment behavior metrics
+export interface PaymentEvidenceSummary {
+  userConfirmedCount: number;
+  noBalanceCount: number;
+  unknownSettlementCount: number;
+  noLateFeeCount: number;
+  lateFeeCount: number;
+  unknownLateFeeCount: number;
+}
+
 export interface PaymentBehavior {
-  fullPayRate: number;
-  onTimeRate: number;
-  totalInterestPaid: number;
+  paymentEvidence: PaymentEvidenceSummary;
+  fullPayRate: number | null;
+  onTimeRate: number | null;
+  undatedStatementCount: number;
+  unknownDueDateCount: number;
+  totalInterestPaid: number | null;
+  interestCoverage: AmountCoverage;
+  fullPayEligibleCount: number;
+  onTimeEligibleCount: number;
   statementCount: number;
   period: {
     start: Date;
@@ -165,31 +184,39 @@ export interface CCExtractedTransaction {
 
 // Due date item for display
 export interface DueDateItem {
+  statementId?: string;
   cardIssuer: string;
   cardLastFour: string;
-  dueDate: Date;
-  totalDue: number;
-  minimumDue: number;
-  daysUntilDue: number;
+  dueDate: Date | null;
+  totalDue: number | null;
+  minimumDue: number | null;
+  daysUntilDue: number | null;
   isOverdue: boolean;
 }
 
 // Utilization result
 export interface UtilizationResult {
-  perCard: Map<string, { issuer: string; lastFour: string; utilization: number; totalDue: number; creditLimit: number }>;
-  aggregate: number;
-  totalDue: number;
-  totalLimit: number;
+  identityUnavailable?: boolean;
+  perCard: Map<string, { issuer: string; lastFour: string; utilization: number | null; totalDue: number | null; creditLimit: number | null; reason?: string; dateEvidence: DateEvidence; ambiguous: boolean }>;
+  aggregate: number | null;
+  totalDue: number | null;
+  totalLimit: number | null;
+  eligibleCount: number;
+  missingIds: string[];
 }
 
 // Card comparison data
 export interface CardComparison {
+  key: string;
   cardIssuer: string;
   cardLastFour: string;
   cardLabel: string;
   totalSpend: number;
   transactionCount: number;
-  utilization: number;
+  utilization: number | null;
+  utilizationDate: DateEvidence;
+  utilizationNote?: string;
+  cashback: number;
   categoryBreakdown: Record<string, number>;
 }
 
@@ -231,25 +258,12 @@ export interface ComparisonMetric {
 // Feature 3: Interest Calculator Types
 // ─────────────────────────────────────────────────────────────
 
-export interface InterestProjection {
-  cardIssuer: string;
-  cardLastFour: string;
-  currentBalance: number;
-  apr: number;
-  minimumDue: number;
-  minimumPayoff: {
-    monthsToPayoff: number;
-    totalInterest: number;
-    totalPaid: number;
-  };
-  fixedPaymentScenarios: {
-    monthlyPayment: number;
-    monthsToPayoff: number;
-    totalInterest: number;
-    totalPaid: number;
-  }[];
-  fullPaySavings: number;
-}
+export type PayoffResult = {
+  status: 'paid_off'; months: number; totalInterest: number; totalPaid: number;
+} | {
+  status: 'not_repaying' | 'horizon_exceeded' | 'invalid_input';
+  months: null; totalInterest: null; totalPaid: null;
+};
 
 // ─────────────────────────────────────────────────────────────
 // Feature 4: Payment Strategy Types
@@ -257,46 +271,33 @@ export interface InterestProjection {
 
 export type PaymentStrategy = 'avalanche' | 'snowball';
 
-export interface CardPaymentRecommendation {
-  cardIssuer: string;
-  cardLastFour: string;
-  balance: number;
-  apr: number;
-  recommendedPayment: number;
-  priority: number;
-  reason: string;
-}
-
-export interface PaymentRecommendation {
-  strategy: PaymentStrategy;
-  totalDebt: number;
-  availableForPayment: number;
-  cardPayments: CardPaymentRecommendation[];
-  projectedSavings: number;
-  debtFreeDate: Date;
-}
-
 // ─────────────────────────────────────────────────────────────
 // Feature 5: Revolving Balance Detection Types
 // ─────────────────────────────────────────────────────────────
 
 export interface RevolvingBalanceStatus {
+  identityKey?: string;
   cardIssuer: string;
   cardLastFour: string;
-  isRevolving: boolean;
-  paysMinimumOnly: boolean;
+  /** Null means payment-to-bill attribution is unavailable, not no revolving debt. */
+  isRevolving: boolean | null;
+  paysMinimumOnly: boolean | null;
+  paymentEvidence: PaymentEvidenceSummary;
   balanceIncreasing: boolean;
-  averageBalance: number;
-  balanceTrend: number;
-  consecutiveMonthsRevolving: number;
-  riskLevel: 'none' | 'low' | 'medium' | 'high';
+  averageBalance: number | null;
+  balanceTrend: number | null;
+  unknownAmountCount: number;
+  undatedStatementCount: number;
+  /** At least two distinct dates are needed to establish a chronological trend. */
+  hasDatedTrend: boolean;
+  consecutiveMonthsRevolving: number | null;
+  riskLevel: 'none' | 'low' | 'medium' | 'high' | 'unassessed';
   warnings: string[];
 }
 
 export interface DebtTrapAnalysis {
   cards: RevolvingBalanceStatus[];
-  totalRevolvingDebt: number;
-  overallRiskLevel: 'none' | 'low' | 'medium' | 'high' | 'critical';
+  overallRiskLevel: 'none' | 'low' | 'medium' | 'high' | 'critical' | 'unassessed';
   recommendations: string[];
 }
 
@@ -305,20 +306,22 @@ export interface DebtTrapAnalysis {
 // ─────────────────────────────────────────────────────────────
 
 export interface CashbackSummary {
+  identityKey?: string;
   cardIssuer: string;
   cardLastFour: string;
-  totalCashback: number;
+  totalCashback: number | null;
+  coverage: AmountCoverage;
   cashbackByPeriod: {
     period: string;
-    cashback: number;
+    cashback: number | null;
+    coverage: AmountCoverage;
   }[];
-  averageCashbackRate: number;
 }
 
 export interface CashbackAnalysis {
-  totalCashbackAllCards: number;
+  totalCashbackAllCards: number | null;
+  coverage: AmountCoverage;
   byCard: CashbackSummary[];
-  bestCard: { issuer: string; lastFour: string; rate: number } | null;
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -326,17 +329,25 @@ export interface CashbackAnalysis {
 // ─────────────────────────────────────────────────────────────
 
 export interface RewardPointsSummary {
+  identityKey?: string;
   cardIssuer: string;
   cardLastFour: string;
-  currentBalance: number;
-  totalEarned: number;
-  totalRedeemed: number;
-  totalExpired: number;
-  earningRate: number;
+  currentBalance: number | null;
+  totalEarned: number | null;
+  totalRedeemed: number | null;
+  totalExpired: number | null;
+  earnedCoverage: AmountCoverage;
+  redeemedCoverage: AmountCoverage;
+  expiredCoverage: AmountCoverage;
+  expiryKnown: boolean;
+  reportedDetails?: ReportedRewardDetails;
+  reportedStatementDate?: Date | null;
 }
 
 export interface RewardPointsAnalysis {
-  totalPointsAllCards: number;
+  identityUnavailable?: boolean;
+  totalPointsAllCards: number | null;
+  coverage: AmountCoverage;
   byCard: RewardPointsSummary[];
   expiringSoon: {
     cardIssuer: string;

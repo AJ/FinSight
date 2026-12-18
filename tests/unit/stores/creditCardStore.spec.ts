@@ -3,6 +3,7 @@ import { describe, it, expect, beforeEach } from 'vitest';
 import { useCreditCardStore, createCreditCardStatement } from '@/lib/store/creditCardStore';
 import type { CreditCardStatement } from '@/types/creditCard';
 import { groupStatementsByCard } from '@/lib/creditCard/statementGrouping';
+import { calculateRepaymentPlan, repaymentCardsFromStatements } from '@/lib/creditCard/repaymentPlanner';
 import { makeTransaction } from '@tests/unit/factories';
 import { SourceType, Category } from '@/types';
 
@@ -524,7 +525,8 @@ describe('creditCardStore', () => {
     });
   });
 
-  describe('getPaymentRecommendations', () => {
+  describe('repayment planning with saved statements', () => {
+    const currentCards = () => repaymentCardsFromStatements(useCreditCardStore.getState().statements, new Date('2024-07-01'));
     it('blocks recommendations for unknown inputs while ignoring zero and paid balances', () => {
       useCreditCardStore.getState().addStatements([
         makeStatement({ id: 'unknown', totalDue: null }),
@@ -532,33 +534,20 @@ describe('creditCardStore', () => {
         makeStatement({ id: 'zero', cardLastFour: '9012', totalDue: 0, minimumDue: null }),
         makeStatement({ id: 'paid', cardLastFour: '3456', totalDue: null, minimumDue: null, isPaid: true }),
       ]);
-      const recommendation = useCreditCardStore.getState().getPaymentRecommendations(100, 'avalanche');
+      const cards = currentCards();
+      expect(cards.map(card => card.lastFour).sort()).toEqual(['1234', '5678']);
+      const recommendation = calculateRepaymentPlan(cards, 100, 0, 'avalanche');
       expect(recommendation.status).toBe('missing_inputs');
       expect(recommendation.missingCards).toEqual(['HDFC ****1234', 'HDFC ****5678']);
-      expect(recommendation.cardPayments).toEqual([]);
-      expect(recommendation.totalDebt).toBe(100);
+      expect(recommendation).not.toHaveProperty('allocations');
+      expect(cards.find(card => card.lastFour === '5678')?.balance).toBe(100);
     });
 
-    it('allocates full payment to single card via avalanche', () => {
+    it.each(['avalanche', 'snowball'] as const)('allocates the whole monthly budget to one card under %s', strategy => {
       useCreditCardStore.getState().addStatement(makeStatement({ totalDue: 50000 }));
-
-      const result = useCreditCardStore.getState().getPaymentRecommendations(10000, 'avalanche');
-
-      expect(result.strategy).toBe('avalanche');
-      expect(result.totalDebt).toBe(50000);
-      expect(result.availableForPayment).toBe(10000);
-      expect(result.cardPayments).toHaveLength(1);
-      expect(result.cardPayments[0].recommendedPayment).toBe(10000);
-    });
-
-    it('allocates full payment to single card via snowball', () => {
-      useCreditCardStore.getState().addStatement(makeStatement({ totalDue: 50000 }));
-
-      const result = useCreditCardStore.getState().getPaymentRecommendations(10000, 'snowball');
-
-      expect(result.strategy).toBe('snowball');
-      expect(result.cardPayments).toHaveLength(1);
-      expect(result.cardPayments[0].recommendedPayment).toBe(10000);
+      const result = calculateRepaymentPlan(currentCards(), 10000, 0, strategy);
+      expect(result).toMatchObject({ status: 'ready', firstMonthUnused: 0,
+        allocations: [{ balance: 50000, firstMonthly: 10000, lumpSum: 0 }] });
     });
   });
 

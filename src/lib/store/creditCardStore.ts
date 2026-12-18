@@ -7,8 +7,6 @@ import {
   DueDateItem,
   UtilizationResult,
   CardComparison,
-  PaymentStrategy,
-  PaymentRecommendation,
   DebtTrapAnalysis,
   CashbackAnalysis,
   RewardPointsAnalysis,
@@ -16,24 +14,15 @@ import {
 } from '@/types/creditCard';
 import { Transaction, SourceType } from '@/types';
 import {
-  calculateAvalanche,
-  calculateSnowball,
-} from '@/lib/creditCard/paymentStrategy';
-import {
   calculateDebtTrapAnalysis,
 } from '@/lib/creditCard/revolvingDetector';
-import {
-  getAPRForIssuer,
-} from '@/lib/creditCard/constants';
 import { getDaysUntilDue } from '@/lib/creditCard/dueDateUrgency';
 import { outstandingOf, mostRecentPerCard, computeUtilization, rolesOf, spendingContributionOf, cardAmountCoverage } from '@/lib/analytics';
 import { isKnownAmount, sumKnownAmounts, type AmountCoverage } from '@/lib/statements/amountCoverage';
 import { readStatementDate, statementDateEvidence, selectLatestStatement } from '@/lib/statements/statementDates';
 import { monthKey } from '@/lib/dateFormatter';
 import { summarizeStatementPayments } from '@/lib/creditCard/paymentAssessment';
-import { currencyDecimalPlaces } from '@/lib/currencyPrecision';
-import { useSettingsStore } from './settingsStore';
-import { cardStatementKey, hasMalformedCardIdentity, identityText } from '@/lib/statements/identity';
+import { cardStatementKey, hasMalformedCardIdentity } from '@/lib/statements/identity';
 import { checkRewardDetails } from '@/lib/creditCard/rewardDetails';
 
 /** Ensure a value is a proper Date object */
@@ -95,7 +84,6 @@ interface CreditCardStore {
   getCardComparison: (transactions: Transaction[], periodStart: Date, periodEnd: Date) => CardComparison[];
   // New queries
   getUnpaidStatements: () => CreditCardStatement[];
-  getPaymentRecommendations: (availableAmount: number, strategy: PaymentStrategy, decimalPlaces?: number) => PaymentRecommendation & { missingCards: string[] };
   getDebtTrapAnalysis: () => DebtTrapAnalysis;
   getCashbackAnalysis: () => CashbackAnalysis;
   getRewardPointsAnalysis: (now?: Date) => RewardPointsAnalysis;
@@ -300,19 +288,6 @@ export const useCreditCardStore = create<CreditCardStore>()(
           .filter((s) => !s.isPaid)
           .sort((a, b) => (readStatementDate(a.paymentDueDate)?.getTime() ?? Infinity) -
             (readStatementDate(b.paymentDueDate)?.getTime() ?? Infinity) || 0);
-      },
-
-      getPaymentRecommendations: (availableAmount, strategy, decimalPlaces = currencyDecimalPlaces(useSettingsStore.getState().currency.code)) => {
-        const cardsWithDebt = mostRecentPerCard(get().statements).flatMap(recent => {
-          const balance = outstandingOf(recent);
-          const apr = getAPRForIssuer(recent.cardIssuer, recent.apr);
-          return balance === null || balance > 0 ? [{ issuer: identityText(recent.cardIssuer), lastFour: identityText(recent.cardLastFour), balance,
-            identityUnavailable: hasMalformedCardIdentity(recent),
-            minimumDue: recent.minimumDue,
-            apr, aprAssumed: recent.apr !== apr }] : [];
-        });
-        return strategy === 'avalanche' ? calculateAvalanche(cardsWithDebt, availableAmount, decimalPlaces)
-          : calculateSnowball(cardsWithDebt, availableAmount, decimalPlaces);
       },
 
       getDebtTrapAnalysis: () => {
