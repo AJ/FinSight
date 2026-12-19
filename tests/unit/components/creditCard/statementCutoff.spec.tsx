@@ -1,23 +1,39 @@
 import { describe, it, expect, afterEach, vi } from 'vitest';
-import { render, screen } from '@testing-library/react';
+import { fireEvent, render, screen, within } from '@testing-library/react';
 import { useTransactionStore } from '@/lib/store/transactionStore';
 import { seed, makeStmt, makeBankSummary } from './balanceFixtures';
 import { makeTransaction } from '@tests/unit/factories';
 import { SourceType, TransactionType, Category } from '@/types';
-import { PaymentBehaviorCard } from '@/components/creditCard/PaymentBehaviorCard';
+import { CardFeesAndCharges } from '@/components/creditCard/CardFeesAndCharges';
 import { FinancialHealthCard } from '@/components/dashboard/FinancialHealthCard';
 import { FinancialHealthScoreCard } from '@/components/creditCard/FinancialHealthScoreCard';
 
 
 describe('Payment and health statement cutoffs', () => {
   afterEach(() => { seed({}); });
-  it('payment history includes past times today without including a future time today', () => {
+  it('keeps missing fees separate from zero and excludes future, undated and out-of-period bills', () => {
     vi.useFakeTimers({ now: new Date(2026, 9, 28, 12) });
     try {
-      seed({ cc: [makeStmt({ id: 'past', statementDate: new Date(2026, 9, 28, 6) }),
-        makeStmt({ id: 'future', cardLastFour: '5678', statementDate: new Date(2026, 9, 28, 18) })] });
-      const view = render(<PaymentBehaviorCard />);
-      expect(screen.getByText('Statements in period').parentElement?.lastElementChild?.textContent).toBe('1');
+      const statements = [
+        makeStmt({ id: 'past', statementDate: new Date(2026, 9, 28, 6), interestCharged: 12, lateFee: null }),
+        makeStmt({ id: 'future', statementDate: new Date(2026, 9, 28, 18), interestCharged: 999 }),
+        makeStmt({ id: 'start', statementDate: new Date(2026, 9, 1), interestCharged: null, lateFee: 0 }),
+        makeStmt({ id: 'previous', statementDate: new Date(2026, 8, 30), interestCharged: 0, lateFee: 25 }),
+        makeStmt({ id: 'undated', statementDate: null, statementPeriod: { start: null, end: null }, interestCharged: 777 }),
+      ];
+      const figures = (month: number) => <CardFeesAndCharges transactions={[]} statements={statements}
+        period={{ start: new Date(2026, month, 1), end: new Date(2026, month + 1, 0, 23, 59, 59, 999) }}
+        periodLabel={month === 9 ? 'Oct 2026' : 'Sep 2026'} />;
+      const view = render(figures(9));
+      fireEvent.click(screen.getByRole('button', { name: 'Statement figures' }));
+      const values = (label: string) => within(screen.getByRole('dialog')).getAllByText(label)
+        .map(node => node.nextElementSibling?.textContent);
+      expect(values('Interest')).toEqual(['Not recorded', '₹12']);
+      expect(values('Late fee')).toEqual(['₹0', 'Not recorded']);
+      expect(screen.getByText(/1 undated statement/)).toBeTruthy();
+      view.rerender(figures(8));
+      expect(values('Interest')).toEqual(['₹0']);
+      expect(values('Late fee')).toEqual(['₹25']);
       view.unmount();
     } finally { vi.useRealTimers(); }
   });

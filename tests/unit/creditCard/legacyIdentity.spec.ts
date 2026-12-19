@@ -56,7 +56,6 @@ describe('malformed saved identity is read safely without a storage repair', () 
     expect(store.getRewardPointsAnalysis().byCard).toHaveLength(2);
     expect(store.getRewardPointsAnalysis().totalPointsAllCards).toBeNull();
     expect(store.getRewardPointsAnalysis().byCard.map(card => card.currentBalance)).toEqual([1, 1]);
-    expect(store.getDebtTrapAnalysis().cards).toHaveLength(2);
     expect(mostRecentPerCard(store.statements).map(statement => statement.id).sort()).toEqual(['one', 'two']);
     expect(groupStatementsByCard(store.statements).size).toBe(2);
     const cards = repaymentCardsFromStatements(store.statements);

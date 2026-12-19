@@ -83,33 +83,6 @@ export interface CCTransactionExtension {
   transactionSubType?: TransactionSubType;
 }
 
-// Payment behavior metrics
-export interface PaymentEvidenceSummary {
-  userConfirmedCount: number;
-  noBalanceCount: number;
-  unknownSettlementCount: number;
-  noLateFeeCount: number;
-  lateFeeCount: number;
-  unknownLateFeeCount: number;
-}
-
-export interface PaymentBehavior {
-  paymentEvidence: PaymentEvidenceSummary;
-  fullPayRate: number | null;
-  onTimeRate: number | null;
-  undatedStatementCount: number;
-  unknownDueDateCount: number;
-  totalInterestPaid: number | null;
-  interestCoverage: AmountCoverage;
-  fullPayEligibleCount: number;
-  onTimeEligibleCount: number;
-  statementCount: number;
-  period: {
-    start: Date;
-    end: Date;
-  };
-}
-
 // Financial health score
 export interface FinancialHealthScore {
   score: number;
@@ -270,36 +243,6 @@ export type PayoffResult = {
 // ─────────────────────────────────────────────────────────────
 
 export type PaymentStrategy = 'avalanche' | 'snowball';
-
-// ─────────────────────────────────────────────────────────────
-// Feature 5: Revolving Balance Detection Types
-// ─────────────────────────────────────────────────────────────
-
-export interface RevolvingBalanceStatus {
-  identityKey?: string;
-  cardIssuer: string;
-  cardLastFour: string;
-  /** Null means payment-to-bill attribution is unavailable, not no revolving debt. */
-  isRevolving: boolean | null;
-  paysMinimumOnly: boolean | null;
-  paymentEvidence: PaymentEvidenceSummary;
-  balanceIncreasing: boolean;
-  averageBalance: number | null;
-  balanceTrend: number | null;
-  unknownAmountCount: number;
-  undatedStatementCount: number;
-  /** At least two distinct dates are needed to establish a chronological trend. */
-  hasDatedTrend: boolean;
-  consecutiveMonthsRevolving: number | null;
-  riskLevel: 'none' | 'low' | 'medium' | 'high' | 'unassessed';
-  warnings: string[];
-}
-
-export interface DebtTrapAnalysis {
-  cards: RevolvingBalanceStatus[];
-  overallRiskLevel: 'none' | 'low' | 'medium' | 'high' | 'critical' | 'unassessed';
-  recommendations: string[];
-}
 
 // ─────────────────────────────────────────────────────────────
 // Feature 6: Cashback Tracking Types

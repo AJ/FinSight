@@ -3,25 +3,19 @@ import { persist } from 'zustand/middleware';
 import { v4 as uuidv4 } from 'uuid';
 import {
   CreditCardStatement,
-  PaymentBehavior,
   DueDateItem,
   UtilizationResult,
   CardComparison,
-  DebtTrapAnalysis,
   CashbackAnalysis,
   RewardPointsAnalysis,
   RewardPointsSummary,
 } from '@/types/creditCard';
 import { Transaction, SourceType } from '@/types';
-import {
-  calculateDebtTrapAnalysis,
-} from '@/lib/creditCard/revolvingDetector';
 import { getDaysUntilDue } from '@/lib/creditCard/dueDateUrgency';
 import { outstandingOf, mostRecentPerCard, computeUtilization, rolesOf, spendingContributionOf, cardAmountCoverage } from '@/lib/analytics';
 import { isKnownAmount, sumKnownAmounts, type AmountCoverage } from '@/lib/statements/amountCoverage';
 import { readStatementDate, statementDateEvidence, selectLatestStatement } from '@/lib/statements/statementDates';
 import { monthKey } from '@/lib/dateFormatter';
-import { summarizeStatementPayments } from '@/lib/creditCard/paymentAssessment';
 import { cardStatementKey, hasMalformedCardIdentity } from '@/lib/statements/identity';
 import { checkRewardDetails } from '@/lib/creditCard/rewardDetails';
 
@@ -80,11 +74,9 @@ interface CreditCardStore {
   getTotalCreditLimit: () => AmountCoverage;
   getUtilization: (asOf?: Date) => UtilizationResult;
   getDueDates: (now?: Date) => DueDateItem[];
-  getPaymentBehavior: (months: number, now?: Date, endingMonth?: Date) => PaymentBehavior;
   getCardComparison: (transactions: Transaction[], periodStart: Date, periodEnd: Date) => CardComparison[];
   // New queries
   getUnpaidStatements: () => CreditCardStatement[];
-  getDebtTrapAnalysis: () => DebtTrapAnalysis;
   getCashbackAnalysis: () => CashbackAnalysis;
   getRewardPointsAnalysis: (now?: Date) => RewardPointsAnalysis;
 }
@@ -160,62 +152,6 @@ export const useCreditCardStore = create<CreditCardStore>()(
         return dueDates.sort((a, b) => (a.daysUntilDue ?? Infinity) - (b.daysUntilDue ?? Infinity) || 0);
       },
 
-      getPaymentBehavior: (months, now = new Date(), endingMonth = now) => {
-        if (!Number.isInteger(months) || months <= 0 ||
-          !Number.isFinite(now.getTime()) || !Number.isFinite(endingMonth.getTime())) {
-          throw new Error('Payment history requires positive whole months and valid dates');
-        }
-        const { statements } = get();
-        const cutoffDate = new Date(endingMonth.getFullYear(), endingMonth.getMonth() - months + 1, 1);
-        const nextMonth = new Date(endingMonth.getFullYear(), endingMonth.getMonth() + 1, 1);
-        // Calendar selection and evidence cutoff are separate: future instants stay excluded.
-        const periodEnd = new Date(nextMonth.getTime() - 1);
-
-        const undatedStatementCount = statements.filter(s => !statementDateEvidence(s).date).length;
-        const recentStatements = statements.filter(s => {
-          const date = statementDateEvidence(s).date;
-          return date && date >= cutoffDate && date <= periodEnd && date <= now;
-        });
-
-        if (recentStatements.length === 0) {
-          return {
-            paymentEvidence: summarizeStatementPayments([]),
-            fullPayRate: null,
-            onTimeRate: null,
-            undatedStatementCount,
-            unknownDueDateCount: 0,
-            totalInterestPaid: 0,
-            interestCoverage: sumKnownAmounts([]),
-            fullPayEligibleCount: 0,
-            onTimeEligibleCount: 0,
-            statementCount: 0,
-            period: { start: cutoffDate, end: periodEnd },
-          };
-        }
-
-        // Summary credits concern earlier debt and can include refunds/cashback.
-        // No saved allocation establishes full payment or actual payment timing.
-        const paymentEvidence = summarizeStatementPayments(recentStatements);
-        const knownDueStatements = recentStatements.filter(s => readStatementDate(s.paymentDueDate));
-
-        // Calculate total interest paid
-        const interestCoverage = sumKnownAmounts(recentStatements.map(s => ({ id: s.id, amount: s.interestCharged })));
-
-        return {
-          paymentEvidence,
-          fullPayRate: null,
-          onTimeRate: null,
-          undatedStatementCount,
-          unknownDueDateCount: recentStatements.length - knownDueStatements.length,
-          totalInterestPaid: interestCoverage.value,
-          interestCoverage,
-          fullPayEligibleCount: 0,
-          onTimeEligibleCount: 0,
-          statementCount: recentStatements.length,
-          period: { start: cutoffDate, end: periodEnd },
-        };
-      },
-
       getCardComparison: (transactions, periodStart, periodEnd) => {
         if (!Number.isFinite(periodStart.getTime()) || !Number.isFinite(periodEnd.getTime()) || periodStart > periodEnd) {
           throw new Error('Card comparison requires a valid ordered period');
@@ -288,11 +224,6 @@ export const useCreditCardStore = create<CreditCardStore>()(
           .filter((s) => !s.isPaid)
           .sort((a, b) => (readStatementDate(a.paymentDueDate)?.getTime() ?? Infinity) -
             (readStatementDate(b.paymentDueDate)?.getTime() ?? Infinity) || 0);
-      },
-
-      getDebtTrapAnalysis: () => {
-        const { statements } = get();
-        return calculateDebtTrapAnalysis(statements);
       },
 
       getCashbackAnalysis: () => {

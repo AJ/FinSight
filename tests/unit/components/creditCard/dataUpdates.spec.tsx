@@ -4,8 +4,6 @@ import { CashbackSummaryCard } from '@/components/creditCard/CashbackSummaryCard
 import { RewardPointsCard } from '@/components/creditCard/RewardPointsCard';
 import { RewardsSummaryCard } from '@/components/creditCard/RewardsSummaryCard';
 import { CreditCardsGrid } from '@/components/creditCard/CreditCardDisplay';
-import { PaymentBehaviorCard } from '@/components/creditCard/PaymentBehaviorCard';
-import { DebtTrapWarningCard } from '@/components/creditCard/DebtTrapWarningCard';
 import { RepaymentPlanner } from '@/components/creditCard/RepaymentPlanner';
 import { TotalOutstandingWidget } from '@/components/creditCard/TotalOutstandingWidget';
 import { useCreditCardStore } from '@/lib/store/creditCardStore';
@@ -72,32 +70,26 @@ describe('statement consumers update while mounted', () => {
     expect(screen.getByText('Rewards').parentElement?.textContent).toContain('Not available');
   });
 
-  it.each([
-    { name: 'cashback', Component: CashbackSummaryCard, query: 'getCashbackAnalysis' as const },
-    { name: 'points', Component: RewardPointsCard, query: 'getRewardPointsAnalysis' as const },
-    { name: 'combined rewards', Component: RewardsSummaryCard, query: 'getRewardPointsAnalysis' as const },
-    { name: 'payment behavior', Component: PaymentBehaviorCard, query: 'getPaymentBehavior' as const },
-    { name: 'debt warnings', Component: DebtTrapWarningCard, query: 'getDebtTrapAnalysis' as const },
-  ])('$name recomputes after addition, edit, paid/unpaid changes and collection clear', ({ Component, query }) => {
-    const calculation = vi.spyOn(useCreditCardStore.getState(), query);
-    const { container } = render(<Component />);
-    const checkUpdate = (change: () => void) => {
-      const count = calculation.mock.calls.length;
-      act(change);
-      expect(calculation.mock.calls.length).toBeGreaterThan(count);
-    };
-    checkUpdate(() => useCreditCardStore.getState().addStatement(statement()));
-    checkUpdate(() => useCreditCardStore.getState().updateStatement('first', { totalDue: 1500, cashbackEarned: 250 }));
-    checkUpdate(() => useCreditCardStore.getState().markStatementPaid('first', new Date(), 1500));
-    checkUpdate(() => useCreditCardStore.getState().updateStatement('first', { isPaid: false, paidAmount: undefined }));
-    checkUpdate(() => useCreditCardStore.getState().addStatement(statement({ id: 'latest',
-      statementDate: new Date(2026, 9, 2), totalDue: 2000, cashbackEarned: 50 })));
-    if (query === 'getPaymentBehavior') {
-      act(() => useCreditCardStore.setState({ statements: [] }));
-      expect(container.textContent).toBe('');
-    } else {
-      checkUpdate(() => useCreditCardStore.setState({ statements: [] }));
-    }
+  it('refreshes displayed rewards after a correction, a later bill and clearing the history', () => {
+    const { container } = render(<RewardsSummaryCard />);
+    act(() => useCreditCardStore.getState().addStatement(statement()));
+    expect(container.textContent).toContain('₹125');
+    expect(container.textContent).toContain('1.0K');
+    act(() => useCreditCardStore.getState().updateStatement('first', { cashbackEarned: 250 }));
+    expect(container.textContent).toContain('₹250');
+    expect(container.textContent).not.toContain('₹125');
+    act(() => useCreditCardStore.getState().addStatement(statement({ id: 'latest',
+      statementDate: new Date(2026, 9, 2), cashbackEarned: 50,
+      rewardPoints: { openingBalance: 1000, earned: 1000, redeemed: 0, expired: 0, closingBalance: 2000 } })));
+    expect(container.textContent).toContain('₹300');
+    expect(container.textContent).toContain('2.0K');
+    const rewards = container.textContent;
+    act(() => useCreditCardStore.getState().markStatementPaid('latest', new Date(), 1000));
+    expect(container.textContent).toBe(rewards);
+    act(() => useCreditCardStore.getState().updateStatement('latest', { isPaid: false }));
+    expect(container.textContent).toBe(rewards);
+    act(() => useCreditCardStore.getState().clearStatements());
+    expect(container.textContent).toBe('');
   });
 
   it.each(['INR', 'USD'])('summary money uses configured %s while points stay non-monetary', code => {
@@ -127,7 +119,13 @@ describe('statement consumers update while mounted', () => {
     expect(screen.getByTestId('cards').textContent).toContain('Paid');
     act(() => useCreditCardStore.getState().updateStatement('first', { isPaid: false }));
     expect(debt.textContent).toContain(`${currency.symbol}1,500`);
+    act(() => useCreditCardStore.getState().addStatement(statement({ id: 'next',
+      statementDate: new Date(2026, 9, 2), cashbackEarned: 50,
+      rewardPoints: { openingBalance: 2000, earned: 1000, redeemed: 0, expired: 0, closingBalance: 3000 } })));
+    expect(cashback.textContent).toContain(`${currency.symbol}300`);
+    expect(points.textContent).toContain('3.0K');
     act(() => useCreditCardStore.setState({ statements: [] }));
+    expect(within(points).getByText('No Reward Points Data')).toBeTruthy();
     expect(debt.textContent).toBe('');
     expect(within(cashback).getByText('No Cashback Data')).toBeTruthy();
     expect(screen.getByTestId('cards').textContent).toBe('');

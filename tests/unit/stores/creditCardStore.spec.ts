@@ -62,10 +62,6 @@ describe('creditCardStore', () => {
       expect(useCreditCardStore.getState().getCashbackAnalysis().byCard[0].cashbackByPeriod).toEqual([{ period: 'Date unknown', cashback: 50,
         coverage: { value: 50, knownCount: 1, totalCount: 1, missingIds: [] } }]);
     });
-    it('does not claim an on-time payment rate when all deadlines are unknown', () => {
-      useCreditCardStore.getState().addStatement(makeStatement({ statementDate: new Date(), paymentDueDate: null, paymentsReceived: 50000 }));
-      expect(useCreditCardStore.getState().getPaymentBehavior(6)).toMatchObject({ fullPayRate: null, onTimeRate: null, unknownDueDateCount: 1 });
-    });
   });
   describe('addStatement', () => {
     it('appends a statement', () => {
@@ -355,134 +351,6 @@ describe('creditCardStore', () => {
     });
   });
 
-  describe('getPaymentBehavior', () => {
-    it('includes exactly the selected calendar months and excludes both adjacent boundary rows', () => {
-      const entries: [string, Date, number, boolean, number][] = [
-        ['before', new Date(2025, 6, 31, 23, 59, 59, 999), 1000, true, 100],
-        ['start', new Date(2025, 7, 1), 1, true, 0],
-        ['middle', new Date(2025, 8, 15), 2, false, 5],
-        ['end', new Date(2025, 9, 31, 23, 59, 59, 999), 4, false, 0],
-        ['after', new Date(2025, 10, 1), 2000, true, 200],
-      ];
-      useCreditCardStore.getState().addStatements(entries.map(([id, statementDate, interestCharged, isPaid, lateFee], index) =>
-        makeStatement({ id, cardLastFour: String(1000 + index), statementDate, interestCharged, isPaid, lateFee })));
-      const result = useCreditCardStore.getState().getPaymentBehavior(3, new Date(2026, 9, 29), new Date(2025, 9, 15));
-      expect(result.period).toEqual({ start: new Date(2025, 7, 1), end: new Date(2025, 9, 31, 23, 59, 59, 999) });
-      expect(result).toMatchObject({ statementCount: 3, totalInterestPaid: 7,
-        interestCoverage: { knownCount: 3, totalCount: 3 },
-        paymentEvidence: { userConfirmedCount: 1, unknownSettlementCount: 2, lateFeeCount: 1, noLateFeeCount: 2 } });
-    });
-
-    it('keeps future instants excluded even within a selected current or future calendar month', () => {
-      const now = new Date(2026, 9, 29, 12);
-      useCreditCardStore.getState().addStatements([
-        makeStatement({ id: 'past', statementDate: new Date(2026, 9, 29, 11), interestCharged: 3 }),
-        makeStatement({ id: 'exact-now', statementDate: now, interestCharged: 5 }),
-        makeStatement({ id: 'future', statementDate: new Date(now.getTime() + 1), interestCharged: 999 }),
-        makeStatement({ id: 'next-month', statementDate: new Date(2026, 10, 1), interestCharged: 999 }),
-      ]);
-      expect(useCreditCardStore.getState().getPaymentBehavior(1, now)).toMatchObject({ statementCount: 2, totalInterestPaid: 8 });
-      const future = useCreditCardStore.getState().getPaymentBehavior(1, now, new Date(2026, 10, 1));
-      expect(future.statementCount).toBe(0);
-      expect(future.period).toEqual({ start: new Date(2026, 10, 1), end: new Date(2026, 10, 30, 23, 59, 59, 999) });
-    });
-
-    it.each([
-      [1, new Date(2024, 1, 29), new Date(2024, 1, 1), new Date(2024, 1, 29, 23, 59, 59, 999)],
-      [3, new Date(2025, 0, 31), new Date(2024, 10, 1), new Date(2025, 0, 31, 23, 59, 59, 999)],
-      [12, new Date(2025, 11, 1), new Date(2025, 0, 1), new Date(2025, 11, 31, 23, 59, 59, 999)],
-    ] as const)('uses calendar boundaries for %i months across leap/year boundaries', (months, ending, start, end) => {
-      expect(useCreditCardStore.getState().getPaymentBehavior(months, new Date(2026, 9, 29), ending).period).toEqual({ start, end });
-    });
-
-    it.each([0, -1, 1.5, NaN, Infinity])('rejects invalid duration %s', months => {
-      expect(() => useCreditCardStore.getState().getPaymentBehavior(months)).toThrow('positive whole months');
-    });
-
-    it('rejects invalid date anchors and retains undated evidence outside an empty selected month', () => {
-      expect(() => useCreditCardStore.getState().getPaymentBehavior(3, new Date(NaN))).toThrow('valid dates');
-      expect(() => useCreditCardStore.getState().getPaymentBehavior(3, new Date(), new Date(NaN))).toThrow('valid dates');
-      useCreditCardStore.getState().addStatement(makeStatement({ statementDate: null, statementPeriod: { start: null, end: null }, lastTransactionDate: null }));
-      expect(useCreditCardStore.getState().getPaymentBehavior(1, new Date(2026, 9, 29), new Date(2025, 9, 1)))
-        .toMatchObject({ statementCount: 0, undatedStatementCount: 1, fullPayRate: null, onTimeRate: null });
-    });
-
-    it('counts manual confirmation separately across cards, periods and persisted reloads', async () => {
-      const now = new Date();
-      useCreditCardStore.getState().addStatements([
-        makeStatement({ id: 'paid', statementDate: now, cardLastFour: '1111' }),
-        makeStatement({ id: 'other-card', statementDate: now, cardLastFour: '2222' }),
-        makeStatement({ id: 'old', statementDate: new Date(2000, 0, 1), isPaid: true }),
-      ]);
-      useCreditCardStore.getState().markStatementPaid('paid', now, 50000);
-      await useCreditCardStore.persist.rehydrate();
-      const result = useCreditCardStore.getState().getPaymentBehavior(6);
-      expect(result).toMatchObject({ fullPayRate: null, onTimeRate: null, statementCount: 2,
-        paymentEvidence: { userConfirmedCount: 1, unknownSettlementCount: 1 } });
-      useCreditCardStore.getState().updateStatement('paid', { isPaid: false });
-      expect(useCreditCardStore.getState().getPaymentBehavior(6).paymentEvidence)
-        .toMatchObject({ userConfirmedCount: 0, unknownSettlementCount: 2 });
-    });
-    it('uses only known payment and fee observations, without interpreting absence as timely payment', () => {
-      const now = new Date();
-      const statementDate = new Date(now.getFullYear(), now.getMonth(), 1);
-      useCreditCardStore.getState().addStatements([
-        makeStatement({ id: 'known-zero', statementDate, totalDue: 100, paymentsReceived: 100, lateFee: 0,
-          interestCharged: 0 }),
-        makeStatement({ id: 'unknown-payment', statementDate, cardLastFour: '5678', paymentsReceived: null,
-          lateFee: null, interestCharged: null }),
-      ]);
-      expect(useCreditCardStore.getState().getPaymentBehavior(6)).toMatchObject({
-        fullPayRate: null, onTimeRate: null, fullPayEligibleCount: 0, onTimeEligibleCount: 0,
-        paymentEvidence: { noLateFeeCount: 1, unknownLateFeeCount: 1, unknownSettlementCount: 2 },
-        statementCount: 2, totalInterestPaid: 0,
-        interestCoverage: { value: 0, knownCount: 1, totalCount: 2, missingIds: ['unknown-payment'] },
-      });
-      useCreditCardStore.getState().updateStatement('known-zero', { paymentsReceived: null, lateFee: null, interestCharged: null });
-      expect(useCreditCardStore.getState().getPaymentBehavior(6)).toMatchObject({
-        fullPayRate: null, onTimeRate: null, fullPayEligibleCount: 0, onTimeEligibleCount: 0, totalInterestPaid: null,
-      });
-    });
-    it('does not assign payment rates when there is no statement evidence', () => {
-      const result = useCreditCardStore.getState().getPaymentBehavior(6);
-      expect(result.statementCount).toBe(0);
-      expect(result.fullPayRate).toBeNull();
-      expect(result.onTimeRate).toBeNull();
-    });
-
-    it('does not compare prior-cycle credits with the new bill', () => {
-      useCreditCardStore.getState().addStatements([
-        makeStatement({ id: 's1', totalDue: 50000, paymentsReceived: 50000, statementDate: new Date() }),
-        makeStatement({ id: 's2', totalDue: 30000, paymentsReceived: 15000, statementDate: new Date() }),
-      ]);
-
-      const result = useCreditCardStore.getState().getPaymentBehavior(6);
-      expect(result.fullPayRate).toBeNull();
-      expect(result.fullPayEligibleCount).toBe(0);
-    });
-
-    it('keeps late-fee observations separate from payment timing', () => {
-      useCreditCardStore.getState().addStatements([
-        makeStatement({ id: 's1', lateFee: 0, statementDate: new Date() }),
-        makeStatement({ id: 's2', lateFee: 500, statementDate: new Date() }),
-      ]);
-
-      const result = useCreditCardStore.getState().getPaymentBehavior(6);
-      expect(result.onTimeRate).toBeNull();
-      expect(result.paymentEvidence).toMatchObject({ noLateFeeCount: 1, lateFeeCount: 1 });
-    });
-
-    it('calculates total interest paid', () => {
-      useCreditCardStore.getState().addStatements([
-        makeStatement({ id: 's1', interestCharged: 1500, statementDate: new Date() }),
-        makeStatement({ id: 's2', interestCharged: 2000, statementDate: new Date() }),
-      ]);
-
-      const result = useCreditCardStore.getState().getPaymentBehavior(6);
-      expect(result.totalInterestPaid).toBe(3500);
-    });
-  });
-
   describe('getCashbackAnalysis', () => {
     it('calculates total cashback across cards', () => {
       useCreditCardStore.getState().addStatements([
@@ -548,22 +416,6 @@ describe('creditCardStore', () => {
       const result = calculateRepaymentPlan(currentCards(), 10000, 0, strategy);
       expect(result).toMatchObject({ status: 'ready', firstMonthUnused: 0,
         allocations: [{ balance: 50000, firstMonthly: 10000, lumpSum: 0 }] });
-    });
-  });
-
-  describe('getDebtTrapAnalysis', () => {
-    it('cannot establish payment health from credits matching the new bill', () => {
-      useCreditCardStore.getState().addStatements([
-        makeStatement({ id: 's1', statementDate: new Date('2024-01-15'), totalDue: 50000, paymentsReceived: 50000 }),
-        makeStatement({ id: 's2', statementDate: new Date('2024-02-15'), totalDue: 50000, paymentsReceived: 50000 }),
-      ]);
-
-      const result = useCreditCardStore.getState().getDebtTrapAnalysis();
-
-      expect(result.cards).toHaveLength(1);
-      expect(result.cards[0].riskLevel).toBe('unassessed');
-      expect(result.overallRiskLevel).toBe('unassessed');
-      expect(result).not.toHaveProperty('totalRevolvingDebt');
     });
   });
 

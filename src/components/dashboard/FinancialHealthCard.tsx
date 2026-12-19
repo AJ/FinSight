@@ -25,7 +25,6 @@ export function FinancialHealthCard() {
   const getUtilization = useCreditCardStore((state) => state.getUtilization);
   const getAllUniqueCards = useCreditCardStore((state) => state.getAllUniqueCards);
   const statements = useCreditCardStore((state) => state.statements);
-  const getPaymentBehavior = useCreditCardStore((state) => state.getPaymentBehavior);
   const today = useLocalCalendarDay();
 
   const monthlyData = useMemo(() => {
@@ -35,14 +34,13 @@ export function FinancialHealthCard() {
     const utilization = getUtilization(asOf);
     const position = analyzeNetPosition(bankSummaries, statements, asOf, { allowUndatedBank: true });
     const netPosition = position.incomplete || currency.code !== baseCurrency.code ? undefined : position.value;
-    const paymentBehavior = hasCCData ? getPaymentBehavior(12, asOf) : undefined;
+    // Statement credits and Paid flags cannot establish full or on-time payment.
+    // Omit both rates so the shared scorer keeps payment history unavailable.
     return computeMonthlyFinancials(
       transactions, utilization.missingIds.length ? undefined : utilization.aggregate ?? undefined, hasCCData,
       netPosition,
-      paymentBehavior?.fullPayRate ?? undefined,
-      paymentBehavior?.onTimeRate ?? undefined,
     );
-  }, [transactions, bankSummaries, getUtilization, getAllUniqueCards, statements, getPaymentBehavior, readiness, currency.code, baseCurrency.code, today]);
+  }, [transactions, bankSummaries, getUtilization, getAllUniqueCards, statements, readiness, currency.code, baseCurrency.code, today]);
 
   if (readiness.status === 'blocked') return <Card className="h-full"><CardContent className="space-y-3 p-4">
     <h2 className="text-base font-semibold">Financial Health</h2><MonetaryNotice readiness={readiness} />
