@@ -1,182 +1,116 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { isSameMonth } from 'date-fns';
+import { useState } from 'react';
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
-import { ArrowUp, ArrowDown, Minus, Calendar, TrendingUp, TrendingDown } from "lucide-react";
-import { useTransactionStore } from "@/lib/store/transactionStore";
-import { useCreditCardStore } from "@/lib/store/creditCardStore";
+import { BarChart3, Calendar, TableIcon } from "lucide-react";
+import { Button } from '@/components/ui/button';
+import { TooltipProvider } from '@/components/ui/tooltip';
+import type { Currency } from '@/types';
 import { useSettingsStore } from "@/lib/store/settingsStore";
 import { formatCurrency } from "@/lib/currencyFormatter";
-import { getCategoryDisplay } from "@/components/transactions/CategoryBadge";
+import { comparableMoney, comparisonMoneyCurrency, formatCheckedMoney } from '@/lib/analytics/monetaryPresentation';
+import { MonetaryNotice } from '@/components/shared/MonetaryNotice';
+import { CategoryComparisonTable, PercentageChange, comparisonReason } from './CategoryComparisonTable';
+import { CategoryComparisonChart } from './CategoryComparisonChart';
 import {
-  computePeriodComparison,
-  computeChangePercent,
   formatPeriodLabel,
+  type PeriodComparisonResult,
 } from "./periodComparison";
 
-export function PeriodComparisonView() {
-  const transactions = useTransactionStore((state) => state.transactions);
-  const getAllUniqueCards = useCreditCardStore((state) => state.getAllUniqueCards);
+function ComparisonChange({ comparison, currency }: { comparison: PeriodComparisonResult; currency: Currency }) {
+  const { amountChange, change, previousData, currentData } = comparison;
+  if (amountChange === null) return <PercentageChange previous={previousData.total} percent={null}
+    reason={comparisonReason(currentData, previousData)} />;
+  return (
+    <div className={`text-center font-mono ${amountChange > 0 ? 'text-destructive' : amountChange < 0 ? 'text-success' : 'text-muted-foreground'}`}>
+      <div className="break-all">{amountChange > 0 ? '+' : ''}{formatCurrency(amountChange, currency)}</div>
+      <div className="text-sm"><PercentageChange previous={previousData.total} percent={change} /></div>
+    </div>
+  );
+}
+
+export function PeriodComparisonView({ comparison }: { comparison: PeriodComparisonResult | null }) {
   const currency = useSettingsStore((state) => state.currency);
-
-  const hasCCData = useMemo(() => getAllUniqueCards().length > 0, [getAllUniqueCards]);
-
-  const [periodMonths, setPeriodMonths] = useState<string>("1");
-
-  const { currentPeriod, previousPeriod, currentData, previousData, change, sortedCategories } =
-    useMemo(() => {
-      return computePeriodComparison(transactions, parseInt(periodMonths));
-    }, [transactions, periodMonths]);
-
-  if (!hasCCData) {
-    return null;
+  const [view, setView] = useState<'table' | 'chart'>('table');
+  if (!comparison) {
+    return <Card>
+      <CardHeader><CardTitle className="text-base">Period Comparison</CardTitle></CardHeader>
+      <CardContent><p className="text-sm text-muted-foreground">No dated card transactions available for comparison.</p></CardContent>
+    </Card>;
   }
+  const { currentPeriod, previousPeriod, currentData, previousData,
+    currentTransactionCount, previousTransactionCount } = comparison;
+  const currentMoney = currentData.money;
+  const previousMoney = previousData.money;
+  const canCompare = comparableMoney(currentMoney, previousMoney);
+  const comparisonCurrency = comparisonMoneyCurrency(currentMoney, previousMoney, currency);
 
   return (
+    <TooltipProvider>
     <Card>
       <CardHeader className="pb-2">
-        <div className="flex items-center justify-between">
+        <div className="flex flex-wrap items-center justify-between gap-4">
           <CardTitle className="flex items-center gap-2 text-base">
             <Calendar className="w-4 h-4 text-primary" />
             Period Comparison
           </CardTitle>
-          <Select value={periodMonths} onValueChange={setPeriodMonths}>
-            <SelectTrigger className="w-[120px] h-8 text-xs">
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value="1">1 month</SelectItem>
-              <SelectItem value="3">3 months</SelectItem>
-              <SelectItem value="6">6 months</SelectItem>
-            </SelectContent>
-          </Select>
+          <div className="space-y-1">
+            <p id="comparison-visualization-label" className="text-sm text-muted-foreground">Visualization</p>
+            <div role="group" aria-labelledby="comparison-visualization-label" className="flex h-11 rounded-md border p-1">
+              <Button variant={view === 'chart' ? 'default' : 'ghost'} aria-pressed={view === 'chart'} className="h-full gap-2" onClick={() => setView('chart')}><BarChart3 aria-hidden="true" className="size-4" />Bar chart</Button>
+              <Button variant={view === 'table' ? 'default' : 'ghost'} aria-pressed={view === 'table'} className="h-full gap-2" onClick={() => setView('table')}><TableIcon aria-hidden="true" className="size-4" />Table</Button>
+            </div>
+          </div>
         </div>
       </CardHeader>
       <CardContent className="space-y-4">
+        <p className="text-sm text-muted-foreground">Net card spending across all cards, by calendar period. Imported records may not cover every month.</p>
         {/* Summary */}
-        <div className="grid grid-cols-3 gap-4 pb-4 border-b">
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 pb-4 border-b items-start">
           {/* Previous Period */}
           <div className="text-center">
-            <p className="text-xs text-muted-foreground mb-1">Previous</p>
+            <p className="text-sm text-muted-foreground mb-1">Previous net spending</p>
             <p className="text-xs text-muted-foreground">
               {formatPeriodLabel(previousPeriod.start, previousPeriod.end)}
             </p>
             <p className="font-mono font-semibold mt-1">
-              {formatCurrency(previousData.total, currency)}
+              {previousTransactionCount > 0 ? formatCheckedMoney(previousData.total, previousMoney, currency) : <span className="font-sans text-sm font-normal text-muted-foreground">No spending recorded</span>}
             </p>
+            <MonetaryNotice readiness={previousMoney} />
           </div>
 
           {/* Change */}
           <div className="text-center">
-            <p className="text-xs text-muted-foreground mb-1">Change</p>
-            <div
-              className={`flex items-center justify-center gap-1 ${
-                change > 0
-                  ? "text-destructive"
-                  : change < 0
-                  ? "text-success"
-                  : "text-muted-foreground"
-              }`}
-            >
-              {change > 0 ? (
-                <TrendingUp className="w-4 h-4" />
-              ) : change < 0 ? (
-                <TrendingDown className="w-4 h-4" />
-              ) : (
-                <Minus className="w-4 h-4" />
-              )}
-              <span className="font-mono font-semibold">
-                {change > 0 ? "+" : ""}
-                {change.toFixed(1)}%
-              </span>
+            <p className="text-sm text-muted-foreground mb-1">Change</p>
+            <p className="hidden sm:block text-xs text-muted-foreground invisible" aria-hidden="true">{formatPeriodLabel(currentPeriod.start, currentPeriod.end)}</p>
+            <div className="mt-1 font-semibold">
+              <ComparisonChange comparison={comparison} currency={comparisonCurrency} />
             </div>
+            {!canCompare && currentMoney.status === 'ready' && previousMoney.status === 'ready' && <p className="mt-2 text-sm text-muted-foreground">Different billed currencies; no conversion applied.</p>}
           </div>
 
           {/* Current Period */}
           <div className="text-center">
-            <p className="text-xs text-muted-foreground mb-1">Current</p>
+            <p className="text-sm text-muted-foreground mb-1">Current net spending</p>
             <p className="text-xs text-muted-foreground">
               {formatPeriodLabel(currentPeriod.start, currentPeriod.end)}
             </p>
             <p className="font-mono font-semibold mt-1">
-              {formatCurrency(currentData.total, currency)}
+              {currentTransactionCount > 0 ? formatCheckedMoney(currentData.total, currentMoney, currency) : <span className="font-sans text-sm font-normal text-muted-foreground">No spending recorded</span>}
             </p>
+            <MonetaryNotice readiness={currentMoney} />
+            {isSameMonth(currentPeriod.end, new Date()) && <p className="mt-2 text-xs text-amber-600 dark:text-amber-400">Month in progress</p>}
           </div>
         </div>
 
-        {/* Category Comparison */}
-        <div className="space-y-2">
-          <p className="text-xs text-muted-foreground font-medium">
-            Category Comparison
-          </p>
-          {sortedCategories.map((catId) => {
-            const current = currentData.byCategory.get(catId) || 0;
-            const previous = previousData.byCategory.get(catId) || 0;
-            const catChange = computeChangePercent(current, previous);
-            const display = getCategoryDisplay(catId);
-            const IconComponent = display.icon;
-
-            return (
-              <div
-                key={catId}
-                className="flex items-center justify-between p-2 rounded bg-muted/30"
-              >
-                <div className="flex items-center gap-2">
-                  <IconComponent
-                    className="w-4 h-4"
-                    style={{ color: display.color }}
-                  />
-                  <span className="text-sm">{display.name}</span>
-                </div>
-                <div className="flex items-center gap-4">
-                  <span className="font-mono text-xs text-muted-foreground w-20 text-right">
-                    {formatCurrency(previous, currency)}
-                  </span>
-                  <div
-                    className={`w-16 text-right font-mono text-xs ${
-                      catChange > 0
-                        ? "text-destructive"
-                        : catChange < 0
-                        ? "text-success"
-                        : "text-muted-foreground"
-                    }`}
-                  >
-                    {catChange > 0 ? (
-                      <span className="flex items-center justify-end gap-1">
-                        <ArrowUp className="w-3 h-3" />+
-                        {catChange.toFixed(0)}%
-                      </span>
-                    ) : catChange < 0 ? (
-                      <span className="flex items-center justify-end gap-1">
-                        <ArrowDown className="w-3 h-3" />
-                        {catChange.toFixed(0)}%
-                      </span>
-                    ) : (
-                      <span>—</span>
-                    )}
-                  </div>
-                  <span className="font-mono text-sm w-20 text-right">
-                    {formatCurrency(current, currency)}
-                  </span>
-                </div>
-              </div>
-            );
-          })}
-
-          {sortedCategories.length === 0 && (
-            <p className="text-center text-sm text-muted-foreground py-4">
-              No data for comparison
-            </p>
-          )}
+        <div className={`h-96 min-w-0 ${view === 'chart' ? 'md:h-[36rem]' : ''}`}>
+          {view === 'table' ? <CategoryComparisonTable current={currentData} previous={previousData} currency={currency} className="h-full" />
+            : canCompare ? <CategoryComparisonChart comparison={comparison} currency={comparisonCurrency} />
+              : <p role="status" className="text-sm text-muted-foreground">A combined comparison chart cannot use incompatible or invalid monetary inputs. Use Table to inspect the recorded groups.</p>}
         </div>
       </CardContent>
     </Card>
+    </TooltipProvider>
   );
 }
