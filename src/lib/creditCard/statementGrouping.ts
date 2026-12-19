@@ -5,27 +5,26 @@
  */
 
 export interface StatementLike {
+  id?: string;
   cardIssuer: string;
   cardLastFour: string;
-  statementDate: Date | string;
+  statementDate: Date | string | null;
+  statementPeriod?: { end: Date | string | null };
+  lastTransactionDate?: Date | string | null;
 }
 
-import { parseDate } from "@/lib/parsers/dateParser";
-
-export function toDate(v: Date | string): Date {
-  if (v instanceof Date) return v;
-  // Parse via the shared parser; fall back to a raw Date so this never returns Invalid for
-  // inputs parseDate rejects (preserving the original never-null contract).
-  return parseDate(v) ?? new Date(v);
-}
+import { statementDateEvidence } from "@/lib/statements/statementDates";
+import { cardStatementKey, hasMalformedCardIdentity } from '@/lib/statements/identity';
 
 export function groupStatementsByCard<T extends StatementLike>(
   statements: T[],
 ): Map<string, T[]> {
   const groups = new Map<string, T[]>();
 
-  for (const stmt of statements) {
-    const key = `${stmt.cardIssuer}-${stmt.cardLastFour}`;
+  for (const [index, stmt] of statements.entries()) {
+    const key = hasMalformedCardIdentity(stmt)
+      ? cardStatementKey({ ...stmt, id: stmt.id ?? `unidentified-row-${index}` })
+      : JSON.stringify([stmt.cardIssuer, stmt.cardLastFour]);
     if (!groups.has(key)) {
       groups.set(key, []);
     }
@@ -34,7 +33,8 @@ export function groupStatementsByCard<T extends StatementLike>(
 
   for (const [, stmts] of groups) {
     stmts.sort(
-      (a, b) => toDate(b.statementDate).getTime() - toDate(a.statementDate).getTime(),
+      (a, b) => (statementDateEvidence(b).date?.getTime() ?? -Infinity) -
+        (statementDateEvidence(a).date?.getTime() ?? -Infinity) || 0,
     );
   }
 

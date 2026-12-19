@@ -57,12 +57,12 @@ describe('what saved statements establish about payments', () => {
     const group = (issuer: string, digits: string) =>
       screen.getByRole('button', { name: new RegExp('^' + issuer + ' .*' + digits) });
     fireEvent.click(group('North-West Bank', '0001'));
-    fireEvent.click(screen.getByRole('button', { name: 'Paid' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Mark as Paid for North-West Bank ****0001, Statement date: 02 Oct 2026' }));
     await act(async () => { await useCreditCardStore.persist.rehydrate(); });
     expect(group('North-West Bank', '0001').textContent).toContain('1/1 Paid');
     expect(group('North Bank', '0001').textContent).toContain('0/1 Paid');
     expect(group('North-West Bank', '1234').textContent).toContain('0/1 Paid');
-    fireEvent.click(screen.getByRole('button', { name: 'Unpaid' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Mark as Unpaid for North-West Bank ****0001, Statement date: 02 Oct 2026' }));
     await act(async () => { await useCreditCardStore.persist.rehydrate(); });
     expect(group('North-West Bank', '0001').textContent).toContain('0/1 Paid');
     const target = useCreditCardStore.getState().statements.find(row => row.id === 'target');

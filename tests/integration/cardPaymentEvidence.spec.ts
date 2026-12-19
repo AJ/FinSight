@@ -20,6 +20,8 @@ test('refunds, cashback and marking a bill Paid do not establish a payment score
     await expect(page.getByText('Score not available', { exact: true })).toBeVisible();
     await expect(page.getByText('Payments', { exact: true })).toHaveCount(0);
   };
+  const paymentAction = (action: 'Paid' | 'Unpaid') =>
+    page.getByRole('button', { name: new RegExp('^Mark as ' + action + ' for HDFC .*1234, Statement date:') });
   const checkHistory = async (paid: boolean) => {
     await page.goto('/credit-cards');
     await expect(page.getByText('Payment history cannot be established.', { exact: true })).toBeVisible();
@@ -27,7 +29,7 @@ test('refunds, cashback and marking a bill Paid do not establish a payment score
     const group = page.getByRole('button', { name: /HDFC.*1234/ });
     await expect(group).toContainText(paid ? '1/1 Paid' : '0/1 Paid');
     await group.click();
-    await expect(page.getByRole('button', { name: paid ? 'Unpaid' : 'Paid', exact: true })).toBeVisible();
+    await expect(paymentAction(paid ? 'Unpaid' : 'Paid')).toBeVisible();
   };
   await checkDashboard();
   await checkHistory(false);
@@ -36,14 +38,14 @@ test('refunds, cashback and marking a bill Paid do not establish a payment score
   await expect(dialog.getByText('Interest', { exact: true }).locator('..')).toContainText('Not recorded');
   await expect(dialog.getByText('Late fee', { exact: true }).locator('..')).toContainText('₹0');
   await page.keyboard.press('Escape');
-  await page.getByRole('button', { name: 'Paid', exact: true }).click();
-  await expect(page.getByRole('button', { name: 'Unpaid', exact: true })).toBeVisible();
+  await paymentAction('Paid').click();
+  await expect(paymentAction('Unpaid')).toBeVisible();
   await page.reload();
   await checkHistory(true);
   await checkDashboard();
   await checkHistory(true);
-  await page.getByRole('button', { name: 'Unpaid', exact: true }).click();
-  await expect(page.getByRole('button', { name: 'Paid', exact: true })).toBeVisible();
+  await paymentAction('Unpaid').click();
+  await expect(paymentAction('Paid')).toBeVisible();
   await checkHistory(false);
   await checkDashboard();
 });

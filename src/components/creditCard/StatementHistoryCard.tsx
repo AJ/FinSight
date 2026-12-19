@@ -1,6 +1,7 @@
 "use client";
+import { identityText } from '@/lib/statements/identity';
 
-import { useMemo, useState } from "react";
+import { useId, useMemo, useState } from "react";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -16,7 +17,8 @@ import { useCreditCardStore } from "@/lib/store/creditCardStore";
 import { useSettingsStore } from "@/lib/store/settingsStore";
 import { formatCurrency } from "@/lib/currencyFormatter";
 import { format } from "date-fns";
-import { toDate, groupStatementsByCard } from "@/lib/creditCard/statementGrouping";
+import { groupStatementsByCard } from "@/lib/creditCard/statementGrouping";
+import { readStatementDate, statementDateEvidence, describeDateEvidence } from "@/lib/statements/statementDates";
 
 /**
  * Statement History Card
@@ -29,6 +31,7 @@ export function StatementHistoryCard() {
   const markStatementPaid = useCreditCardStore((state) => state.markStatementPaid);
   const updateStatement = useCreditCardStore((state) => state.updateStatement);
   const currency = useSettingsStore((state) => state.currency);
+  const historyId = useId();
   const [expandedCards, setExpandedCards] = useState<Set<string>>(new Set());
 
   // Group statements by card
@@ -53,9 +56,9 @@ export function StatementHistoryCard() {
     });
   };
 
-  const handleMarkPaid = (statementId: string, paid: boolean, totalDue: number) => {
+  const handleMarkPaid = (statementId: string, paid: boolean, totalDue: number | null) => {
     if (paid) {
-      markStatementPaid(statementId, new Date(), totalDue);
+      markStatementPaid(statementId, new Date(), totalDue ?? undefined);
     } else {
       updateStatement(statementId, { isPaid: false, paidDate: undefined, paidAmount: undefined });
     }
@@ -75,10 +78,15 @@ export function StatementHistoryCard() {
             {paidStatements}/{totalStatements} Paid
           </Badge>
         </CardTitle>
+        <p className="text-xs text-muted-foreground">All imported statements</p>
       </CardHeader>
       <CardContent className="space-y-3">
-        {Array.from(statementsByCard.entries()).map(([cardKey, cardStatements]) => {
-          const [issuer, lastFour] = cardKey.split("-");
+        {Array.from(statementsByCard.entries()).map(([cardKey, cardStatements], index) => {
+          const listId = `${historyId}-statements-${index}`;
+          const firstStatement = cardStatements[0];
+          if (!firstStatement) return null;
+          const { cardIssuer: issuer, cardLastFour: lastFour } = firstStatement;
+          const cardLabel = `${identityText(issuer)} ****${identityText(lastFour)}`;
           const isExpanded = expandedCards.has(cardKey);
           const cardPaidCount = cardStatements.filter((s) => s.isPaid).length;
 
@@ -86,19 +94,22 @@ export function StatementHistoryCard() {
             <div key={cardKey} className="border rounded-lg overflow-hidden">
               {/* Card Header - Always visible */}
               <button
+                type="button"
+                aria-expanded={isExpanded}
+                aria-controls={listId}
                 onClick={() => toggleExpanded(cardKey)}
-                className="w-full flex items-center justify-between p-3 bg-muted/30 hover:bg-muted/50 transition-colors"
+                className="w-full flex flex-wrap items-center justify-between gap-2 p-3 text-left bg-muted/30 hover:bg-muted/50 transition-colors"
               >
-                <div className="flex items-center gap-2">
+                <div className="flex min-w-0 flex-wrap items-center gap-2">
                   <FileText className="w-4 h-4 text-muted-foreground" />
-                  <span className="text-sm font-medium">
-                    {issuer} ****{lastFour}
+                  <span className="min-w-0 text-sm font-medium [overflow-wrap:anywhere]">
+                    {cardLabel}
                   </span>
                   <Badge variant="outline" className="text-xs">
                     {cardStatements.length} statements
                   </Badge>
                 </div>
-                <div className="flex items-center gap-2">
+                <div className="ml-auto flex items-center gap-2">
                   <Badge
                     variant={cardPaidCount === cardStatements.length ? "secondary" : "outline"}
                     className="text-xs"
@@ -114,54 +125,61 @@ export function StatementHistoryCard() {
               </button>
 
               {/* Statement List - Expandable */}
-              {isExpanded && (
-                <div className="divide-y">
-                  {cardStatements.map((stmt) => (
+              <div id={listId} hidden={!isExpanded} className="divide-y">
+                {isExpanded && cardStatements.map((stmt) => {
+                  const statementLabel = describeDateEvidence(statementDateEvidence(stmt));
+                  const dueDate = readStatementDate(stmt.paymentDueDate);
+                  const action = stmt.isPaid ? "Unpaid" : "Paid";
+                  return (
                     <div
                       key={stmt.id}
-                      className={`flex items-center justify-between p-3 border-l-2 ${
+                      className={`@container flex flex-wrap items-center justify-between gap-3 p-3 border-l-2 ${
                         stmt.isPaid ? "bg-muted/30 border-l-success" : "border-l-transparent"
                       }`}
                     >
                       <div className="space-y-1">
                         <div className="text-sm font-medium">
-                          {format(toDate(stmt.statementDate), "MMM yyyy")}
+                          {statementLabel}
                         </div>
                         <div className="text-xs text-muted-foreground">
-                          Due: {format(toDate(stmt.paymentDueDate), "MMM dd, yyyy")}
+                          {dueDate
+                            ? `Due: ${format(dueDate, "MMM dd, yyyy")}` : 'Due date not available'}
                         </div>
                       </div>
-                      <div className="flex items-center gap-3">
-                        <div className="font-mono text-sm font-semibold">
+                      <div className="ml-auto flex min-w-0 flex-wrap items-center justify-end gap-3">
+                        <div className="font-mono text-sm font-semibold [overflow-wrap:anywhere]">
                           {formatCurrency(stmt.totalDue, currency)}
                         </div>
-                        {stmt.isPaid ? (
-                          <Badge variant="secondary" className="text-xs">
-                            <Check className="w-3 h-3 mr-1 text-success" />
-                            Paid
-                          </Badge>
-                        ) : (
-                          <Badge variant="outline" className="text-xs">
-                            <Clock className="w-3 h-3 mr-1" />
-                            Unpaid
-                          </Badge>
-                        )}
-                        <div className="flex items-center gap-1 text-xs">
-                          <span className="text-muted-foreground">Mark as</span>
-                          <Button
-                            size="sm"
-                            variant={stmt.isPaid ? "default" : "outline"}
-                            className="h-6 px-2 text-xs"
-                            onClick={() => handleMarkPaid(stmt.id, !stmt.isPaid, stmt.totalDue)}
-                          >
-                            {stmt.isPaid ? "Unpaid" : "Paid"}
-                          </Button>
+                        <div className="flex items-center gap-1 @[13rem]:gap-3">
+                          {stmt.isPaid ? (
+                            <Badge variant="secondary" className="text-xs">
+                              <Check className="hidden @[13rem]:block w-3 h-3 mr-1 text-success" />
+                              Paid
+                            </Badge>
+                          ) : (
+                            <Badge variant="outline" className="text-xs">
+                              <Clock className="hidden @[13rem]:block w-3 h-3 mr-1" />
+                              Unpaid
+                            </Badge>
+                          )}
+                          <div className="flex items-center gap-1 text-xs">
+                            <span className="whitespace-nowrap text-muted-foreground">Mark as</span>
+                            <Button
+                              aria-label={`Mark as ${action} for ${cardLabel}, ${statementLabel}`}
+                              size="sm"
+                              variant={stmt.isPaid ? "default" : "outline"}
+                              className="h-6 px-2 text-xs"
+                              onClick={() => handleMarkPaid(stmt.id, !stmt.isPaid, stmt.totalDue)}
+                            >
+                              {action}
+                            </Button>
+                          </div>
                         </div>
                       </div>
                     </div>
-                  ))}
-                </div>
-              )}
+                  );
+                })}
+              </div>
             </div>
           );
         })}
