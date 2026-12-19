@@ -262,6 +262,7 @@ export interface CashbackSummary {
 }
 
 export interface CashbackAnalysis {
+  excludedFutureCount: number;
   totalCashbackAllCards: number | null;
   coverage: AmountCoverage;
   byCard: CashbackSummary[];
@@ -272,6 +273,9 @@ export interface CashbackAnalysis {
 // ─────────────────────────────────────────────────────────────
 
 export interface RewardPointsSummary {
+  snapshotConflict: boolean;
+  evidence: DateEvidence;
+  ambiguous: boolean;
   identityKey?: string;
   cardIssuer: string;
   cardLastFour: string;
@@ -288,6 +292,7 @@ export interface RewardPointsSummary {
 }
 
 export interface RewardPointsAnalysis {
+  excludedFutureCount: number;
   identityUnavailable?: boolean;
   totalPointsAllCards: number | null;
   coverage: AmountCoverage;

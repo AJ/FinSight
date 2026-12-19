@@ -3,7 +3,8 @@ import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { CreditUtilizationCard } from '@/components/creditCard/CreditUtilizationCard';
 import { TotalOutstandingWidget } from '@/components/creditCard/TotalOutstandingWidget';
 import { NetPositionWidget } from '@/components/creditCard/NetPositionWidget';
-import { RewardsSummaryCard } from '@/components/creditCard/RewardsSummaryCard';
+import { CashbackSummaryCard } from '@/components/creditCard/CashbackSummaryCard';
+import { RewardPointsCard } from '@/components/creditCard/RewardPointsCard';
 import { useCreditCardStore } from '@/lib/store/creditCardStore';
 import { useTransactionStore } from '@/lib/store/transactionStore';
 import { useSettingsStore } from '@/lib/store/settingsStore';
@@ -25,14 +26,17 @@ beforeEach(() => {
 afterEach(() => { cleanup(); vi.useRealTimers(); });
 
 describe('missing statement amounts in actual mounted components', () => {
-  it('the combined rewards component retains unknown values without positive numeric styling', () => {
+  it('the Rewards tab retains unknown values without positive numeric styling', () => {
     useCreditCardStore.getState().addStatement(statement({ cashbackEarned: null }));
-    const { container } = render(<RewardsSummaryCard />);
+    const { container } = render(<><CashbackSummaryCard /><RewardPointsCard /></>);
     expect(container.textContent).toContain('Known cashback subtotal');
     expect(container.textContent).toContain('Not available');
     expect(container.textContent).toContain('Points balance unavailable');
-    expect(container.textContent).toContain('Expiry information unavailable.');
-    expect(container.querySelectorAll('span.text-green-600')).toHaveLength(0);
+    expect(container.textContent).toContain('Expiry information not reported.');
+    for (const amount of screen.getAllByText('Not available')) {
+      expect(amount.classList.contains('text-success')).toBe(false);
+    }
+    expect(container.textContent).not.toMatch(/₹0|0 pts/);
   });
   it('outstanding retains unknown cards and updates without remounting', () => {
     vi.useFakeTimers({ toFake: ['Date'], now: new Date(2026, 3, 2) });

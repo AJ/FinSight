@@ -2,7 +2,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { CashbackSummaryCard } from '@/components/creditCard/CashbackSummaryCard';
 import { RewardPointsCard } from '@/components/creditCard/RewardPointsCard';
-import { RewardsSummaryCard } from '@/components/creditCard/RewardsSummaryCard';
 import { CreditCardsGrid } from '@/components/creditCard/CreditCardDisplay';
 import { RepaymentPlanner } from '@/components/creditCard/RepaymentPlanner';
 import { TotalOutstandingWidget } from '@/components/creditCard/TotalOutstandingWidget';
@@ -71,10 +70,10 @@ describe('statement consumers update while mounted', () => {
   });
 
   it('refreshes displayed rewards after a correction, a later bill and clearing the history', () => {
-    const { container } = render(<RewardsSummaryCard />);
+    const { container } = render(<><CashbackSummaryCard /><RewardPointsCard /></>);
     act(() => useCreditCardStore.getState().addStatement(statement()));
     expect(container.textContent).toContain('₹125');
-    expect(container.textContent).toContain('1.0K');
+    expect(container.textContent).toContain('1,000 pts');
     act(() => useCreditCardStore.getState().updateStatement('first', { cashbackEarned: 250 }));
     expect(container.textContent).toContain('₹250');
     expect(container.textContent).not.toContain('₹125');
@@ -82,14 +81,30 @@ describe('statement consumers update while mounted', () => {
       statementDate: new Date(2026, 9, 2), cashbackEarned: 50,
       rewardPoints: { openingBalance: 1000, earned: 1000, redeemed: 0, expired: 0, closingBalance: 2000 } })));
     expect(container.textContent).toContain('₹300');
-    expect(container.textContent).toContain('2.0K');
+    expect(container.textContent).toContain('2,000 pts');
     const rewards = container.textContent;
     act(() => useCreditCardStore.getState().markStatementPaid('latest', new Date(), 1000));
     expect(container.textContent).toBe(rewards);
     act(() => useCreditCardStore.getState().updateStatement('latest', { isPaid: false }));
     expect(container.textContent).toBe(rewards);
     act(() => useCreditCardStore.getState().clearStatements());
-    expect(container.textContent).toBe('');
+    expect(screen.getByText('No Cashback Data')).toBeTruthy();
+    expect(screen.getByText('No Reward Points Data')).toBeTruthy();
+    expect(container.textContent).not.toMatch(/₹300|2,000 pts/);
+  });
+
+  it('excludes future rewards until the statement day and refreshes both cards at midnight', () => {
+    useCreditCardStore.getState().addStatements([statement(), statement({ id: 'next',
+      statementDate: new Date(2026, 9, 18), cashbackEarned: 14,
+      rewardPoints: { openingBalance: 1000, earned: 34, redeemed: 0, expired: null, closingBalance: 1034 } })]);
+    const { container } = render(<><CashbackSummaryCard /><RewardPointsCard /></>);
+    expect(container.textContent).toContain('₹125');
+    expect(container.textContent).toContain('1,000 pts');
+    expect(container.textContent).toMatch(/future.dated/i);
+    act(() => { vi.advanceTimersByTime(12 * 60 * 60 * 1000); });
+    expect(container.textContent).toContain('₹139');
+    expect(container.textContent).toContain('1,034 pts');
+    expect(container.textContent).not.toMatch(/future.dated/i);
   });
 
   it.each(['INR', 'USD'])('summary money uses configured %s while points stay non-monetary', code => {
@@ -105,13 +120,13 @@ describe('statement consumers update while mounted', () => {
     const debt = screen.getByTestId('debt');
     expect(cashback.textContent).toContain(`${currency.symbol}125`);
     expect(debt.textContent).toContain(`${currency.symbol}1,000`);
-    expect(points.textContent).toContain('1.0K');
+    expect(points.textContent).toContain('1,000 pts');
     expect(points.textContent).not.toContain(currency.symbol);
     act(() => useCreditCardStore.getState().updateStatement('first', { totalDue: 1500,
       cashbackEarned: 250, rewardPoints: { openingBalance: 800, earned: 1250, redeemed: 50, expired: 0, closingBalance: 2000 } }));
     expect(cashback.textContent).toContain(`${currency.symbol}250`);
     expect(debt.textContent).toContain(`${currency.symbol}1,500`);
-    expect(points.textContent).toContain('2.0K');
+    expect(points.textContent).toContain('2,000 pts');
     const beforeRewards = [cashback.textContent, points.textContent];
     act(() => useCreditCardStore.getState().markStatementPaid('first', new Date(), 1500));
     expect(debt.textContent).toContain(`${currency.symbol}0`);
@@ -123,7 +138,7 @@ describe('statement consumers update while mounted', () => {
       statementDate: new Date(2026, 9, 2), cashbackEarned: 50,
       rewardPoints: { openingBalance: 2000, earned: 1000, redeemed: 0, expired: 0, closingBalance: 3000 } })));
     expect(cashback.textContent).toContain(`${currency.symbol}300`);
-    expect(points.textContent).toContain('3.0K');
+    expect(points.textContent).toContain('3,000 pts');
     act(() => useCreditCardStore.setState({ statements: [] }));
     expect(within(points).getByText('No Reward Points Data')).toBeTruthy();
     expect(debt.textContent).toBe('');

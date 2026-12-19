@@ -1,12 +1,10 @@
 "use client";
+import { identityText } from '@/lib/statements/identity';
 
+import { useLocalCalendarDay } from '@/lib/useLocalCalendarDay';
 import { useMemo } from "react";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import {
-  Wallet,
-  Star,
-  Percent,
-} from "lucide-react";
+import { Wallet } from "lucide-react";
 import { useCreditCardStore } from "@/lib/store/creditCardStore";
 import { useSettingsStore } from "@/lib/store/settingsStore";
 import { formatCurrency } from "@/lib/currencyFormatter";
@@ -17,13 +15,14 @@ import { formatCurrency } from "@/lib/currencyFormatter";
  * Shows cashback earned across all cards with per-card breakdown.
  */
 export function CashbackSummaryCard() {
-  const getCashbackAnalysis = useCreditCardStore((state) => state.getCashbackAnalysis);
+  const cardState = useCreditCardStore();
   const currency = useSettingsStore((state) => state.currency);
 
-  const analysis = useMemo(() => getCashbackAnalysis(), [getCashbackAnalysis]);
+  const today = useLocalCalendarDay();
+  const analysis = useMemo(() => today ? cardState.getCashbackAnalysis() : null, [cardState, today]);
+  if (!analysis) return null;
 
-  const hasCashback = analysis.totalCashbackAllCards > 0 || analysis.byCard.some(c => c.totalCashback > 0);
-  const formatPercent = (rate: number) => `${(rate * 100).toFixed(2)}%`;
+  const hasCashback = analysis.byCard.length > 0;
 
   return (
     <Card>
@@ -33,50 +32,46 @@ export function CashbackSummaryCard() {
           Cashback Earned
         </CardTitle>
       </CardHeader>
-      <CardContent className="space-y-4">
+      <CardContent className="space-y-4 [overflow-wrap:anywhere]">
+        {analysis.excludedFutureCount > 0 && <p className="text-sm text-muted-foreground">
+          Excluded {analysis.excludedFutureCount} future-dated statement{analysis.excludedFutureCount === 1 ? '' : 's'}.
+        </p>}
+        {analysis.coverage.missingIds.length > 0 && <p className="text-sm text-muted-foreground">
+          Incomplete cashback total — amount missing for {analysis.coverage.missingIds.length} statement(s).</p>}
+        {analysis.byCard.flatMap(card => card.cashbackByPeriod.filter(period => period.period === 'Date unknown')
+          .map(period => <p key={card.identityKey ?? `${card.cardIssuer}-${card.cardLastFour}`} className="text-sm text-muted-foreground">
+            {identityText(card.cardIssuer)} ****{identityText(card.cardLastFour)}: {formatCurrency(period.cashback, currency)} cashback has no known statement period.
+          </p>))}
         {hasCashback ? (
           <>
             {/* Total */}
             <div className="p-3 bg-muted/50 rounded-lg border border-border">
-              <div className="text-sm text-muted-foreground">Total Cashback</div>
-              <div className="font-mono text-2xl font-bold text-success">
+              <div className="text-sm text-muted-foreground">{analysis.coverage.missingIds.length ? 'Known cashback subtotal' : 'Total Cashback'}</div>
+              <div className={`font-mono text-2xl font-bold ${analysis.totalCashbackAllCards === null ? 'text-muted-foreground' : 'text-success'}`}>
                 {formatCurrency(analysis.totalCashbackAllCards, currency)}
               </div>
             </div>
 
-            {/* Best card */}
-            {analysis.bestCard && (
-              <div className="flex items-center gap-2 p-2 bg-muted/50 rounded-lg">
-                <Star className="w-4 h-4 text-warning" />
-                <span className="text-sm">
-                  Best rate: <strong>{analysis.bestCard.issuer} ****{analysis.bestCard.lastFour}</strong> at {formatPercent(analysis.bestCard.rate)}
-                </span>
-              </div>
-            )}
-
             {/* Per-card breakdown */}
             <div className="space-y-2">
               {analysis.byCard
-                .filter((c) => c.totalCashback > 0)
-                .sort((a, b) => b.totalCashback - a.totalCashback)
+                .sort((a, b) => (b.totalCashback ?? -Infinity) - (a.totalCashback ?? -Infinity))
                 .map((card) => (
                   <div
-                    key={`${card.cardIssuer}-${card.cardLastFour}`}
-                    className="flex items-center justify-between p-2 bg-muted/30 rounded-lg"
+                    key={card.identityKey ?? `${card.cardIssuer}-${card.cardLastFour}`}
+                    className="flex flex-wrap items-center justify-between gap-2 p-2 bg-muted/30 rounded-lg"
                   >
                     <div className="space-y-0.5">
                       <div className="text-sm font-medium">
-                        {card.cardIssuer} ****{card.cardLastFour}
-                      </div>
-                      <div className="flex items-center gap-1 text-xs text-muted-foreground">
-                        <Percent className="w-3 h-3" />
-                        {formatPercent(card.averageCashbackRate)} rate
+                        {identityText(card.cardIssuer)} ****{identityText(card.cardLastFour)}
                       </div>
                     </div>
                     <div className="text-right">
-                      <div className="font-mono text-sm font-semibold text-success">
+                      <div className={`font-mono text-sm font-semibold ${card.totalCashback === null ? 'text-muted-foreground' : 'text-success'}`}>
                         {formatCurrency(card.totalCashback, currency)}
                       </div>
+                      {card.coverage.missingIds.length > 0 && <p className="text-sm text-muted-foreground">
+                        {card.coverage.knownCount} of {card.coverage.totalCount} statements report cashback.</p>}
                       {card.cashbackByPeriod.length > 1 && (
                         <div className="text-xs text-muted-foreground">
                           {card.cashbackByPeriod.length} periods

@@ -1,11 +1,6 @@
-/**
- * Shared formatting for reward points display.
- *
- * Used by both RewardsSummaryCard and RewardPointsCard.
- */
+const pointsFormatter = new Intl.NumberFormat(undefined, { maximumSignificantDigits: 21 });
 
-export function formatPoints(pts: number): string {
-  if (pts >= 1_000_000) return `${(pts / 1_000_000).toFixed(1)}M`;
-  if (pts >= 1_000) return `${(pts / 1_000).toFixed(1)}K`;
-  return pts.toLocaleString();
+export function formatPoints(pts: number | null | undefined): string {
+  if (pts == null || !Number.isFinite(pts)) return 'Not available';
+  return pointsFormatter.format(pts);
 }

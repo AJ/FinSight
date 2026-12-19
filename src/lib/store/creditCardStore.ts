@@ -15,9 +15,10 @@ import { getDaysUntilDue } from '@/lib/creditCard/dueDateUrgency';
 import { outstandingOf, mostRecentPerCard, computeUtilization, rolesOf, spendingContributionOf, cardAmountCoverage } from '@/lib/analytics';
 import { isKnownAmount, sumKnownAmounts, type AmountCoverage } from '@/lib/statements/amountCoverage';
 import { readStatementDate, statementDateEvidence, selectLatestStatement } from '@/lib/statements/statementDates';
-import { monthKey } from '@/lib/dateFormatter';
+import { addDays, isSameDay, startOfDay } from 'date-fns';
+import { calendarDateKey, monthKey } from '@/lib/dateFormatter';
 import { cardStatementKey, hasMalformedCardIdentity } from '@/lib/statements/identity';
-import { checkRewardDetails } from '@/lib/creditCard/rewardDetails';
+import { checkRewardDetails, rewardCollectionSignature } from '@/lib/creditCard/rewardDetails';
 
 /** Ensure a value is a proper Date object */
 function toDate(v: Date | string): Date {
@@ -47,13 +48,53 @@ function rehydrateStatement(stmt: CreditCardStatement): CreditCardStatement {
 
   // Rehydrate rewardPoints.expiringNextDate if present
   if (stmt.rewardPoints?.expiringNextDate) {
+    const raw: unknown = stmt.rewardPoints.expiringNextDate;
+    const dated = raw instanceof Date || (typeof raw === 'string' && /^\d{4}-\d{2}-\d{2}(?:T|$)/.test(raw));
     rehydrated.rewardPoints = {
       ...stmt.rewardPoints,
-      expiringNextDate: readStatementDate(stmt.rewardPoints.expiringNextDate) ?? undefined,
+      expiringNextDate: dated ? readStatementDate(raw) ?? undefined : undefined,
     };
+    if (!dated && typeof raw === 'string' && raw.trim() && stmt.rewardPoints.expiry == null) {
+      rehydrated.rewardPoints.expiry = [{ label: raw.trim(), date: null, days: null,
+        basis: 'unspecified', points: stmt.rewardPoints.expiringNext ?? null }];
+    }
   }
 
   return rehydrated;
+}
+
+function groupRewardStatements(history: CreditCardStatement[], now: Date) {
+  const statements: CreditCardStatement[] = [];
+  const byCard = new Map<string, CreditCardStatement[]>();
+  for (const statement of history) {
+    const date = statementDateEvidence(statement).date;
+    if (date && date > now) continue;
+    statements.push(statement);
+    const key = cardStatementKey(statement);
+    const group = byCard.get(key);
+    if (group) group.push(statement);
+    else byCard.set(key, [statement]);
+  }
+  return { statements, byCard, excludedFutureCount: history.length - statements.length };
+}
+
+// Compare only the current snapshot. Activity is summed over the statement history.
+function pointsSnapshot({ rewardPoints: rewards }: CreditCardStatement) {
+  const balance = isKnownAmount(rewards?.closingBalance) ? rewards.closingBalance : null;
+  const details = checkRewardDetails({ changes: rewards?.changes, expiry: rewards?.expiry }).data;
+  const legacyDate = readStatementDate(rewards?.expiringNextDate);
+  const legacyPoints = rewards?.expiringNext;
+  if (details.expiry == null && isKnownAmount(legacyPoints)) {
+    if (legacyPoints === 0) details.expiry = [];
+    else if (legacyDate && legacyPoints > 0) {
+      details.expiry = [{ label: 'Expires', points: legacyPoints, date: calendarDateKey(legacyDate),
+        days: null, basis: 'unspecified' }];
+    }
+  }
+  const signature = JSON.stringify([balance,
+    details.changes && rewardCollectionSignature(details.changes),
+    details.expiry && rewardCollectionSignature(details.expiry)]);
+  return { balance, details, signature };
 }
 
 interface CreditCardStore {
@@ -77,7 +118,7 @@ interface CreditCardStore {
   getCardComparison: (transactions: Transaction[], periodStart: Date, periodEnd: Date) => CardComparison[];
   // New queries
   getUnpaidStatements: () => CreditCardStatement[];
-  getCashbackAnalysis: () => CashbackAnalysis;
+  getCashbackAnalysis: (now?: Date) => CashbackAnalysis;
   getRewardPointsAnalysis: (now?: Date) => RewardPointsAnalysis;
 }
 
@@ -226,13 +267,8 @@ export const useCreditCardStore = create<CreditCardStore>()(
             (readStatementDate(b.paymentDueDate)?.getTime() ?? Infinity) || 0);
       },
 
-      getCashbackAnalysis: () => {
-        const { statements } = get();
-        const byCard = new Map<string, CreditCardStatement[]>();
-        for (const stmt of statements) {
-          const key = cardStatementKey(stmt);
-          byCard.set(key, [...(byCard.get(key) ?? []), stmt]);
-        }
+      getCashbackAnalysis: (now = new Date()) => {
+        const { statements, byCard, excludedFutureCount } = groupRewardStatements(get().statements, now);
         const amounts = (rows: CreditCardStatement[]) => sumKnownAmounts(rows.map(s => ({ id: s.id, amount: s.cashbackEarned })));
         const byCardArray = Array.from(byCard.values()).map(history => {
           const periods = new Map<string, CreditCardStatement[]>();
@@ -255,56 +291,53 @@ export const useCreditCardStore = create<CreditCardStore>()(
         });
         const coverage = amounts(statements);
         return {
-          totalCashbackAllCards: coverage.value,
+          excludedFutureCount,
+          totalCashbackAllCards: statements.length === 0 && excludedFutureCount ? null : coverage.value,
           coverage,
           byCard: byCardArray,
         };
       },
 
       getRewardPointsAnalysis: (now = new Date()) => {
-        const { statements } = get();
+        const { statements, byCard, excludedFutureCount } = groupRewardStatements(get().statements, now);
         const expiringSoon: RewardPointsAnalysis['expiringSoon'] = [];
-        const rewardStatements = new Map<string, CreditCardStatement[]>();
-        for (const statement of statements) {
-          const key = cardStatementKey(statement);
-          rewardStatements.set(key, [...(rewardStatements.get(key) ?? []), statement]);
-        }
-        const horizon = new Date(now); horizon.setDate(horizon.getDate() + 90);
-        const byCardArray: RewardPointsSummary[] = Array.from(rewardStatements.values()).map(history => {
-          const latest = selectLatestStatement(history).statement!;
-          const rewards = latest.rewardPoints;
-          const reportedDetails = checkRewardDetails({ changes: rewards?.changes, expiry: rewards?.expiry }).data;
+        const today = startOfDay(now);
+        const horizon = addDays(today, 90);
+        const byCardArray: RewardPointsSummary[] = Array.from(byCard.values()).map(history => {
+          const { statement: latest, evidence, ambiguous } = selectLatestStatement(history);
+          const snapshot = pointsSnapshot(latest);
+          // Time of day and record ID cannot resolve two reports for the same statement day.
+          const snapshotConflict = history.some(row => {
+            if (row === latest) return false;
+            const date = statementDateEvidence(row).date;
+            const tied = date && evidence.date ? isSameDay(date, evidence.date) : date === evidence.date;
+            return tied && pointsSnapshot(row).signature !== snapshot.signature;
+          });
+          const reportedDetails = snapshotConflict ? undefined : snapshot.details;
           const earnedCoverage = sumKnownAmounts(history.map(s => ({ id: s.id, amount: s.rewardPoints?.earned })));
           const redeemedCoverage = sumKnownAmounts(history.map(s => ({ id: s.id, amount: s.rewardPoints?.redeemed })));
           const expiredCoverage = sumKnownAmounts(history.map(s => ({ id: s.id, amount: s.rewardPoints?.expired })));
-          const expiryDate = readStatementDate(rewards?.expiringNextDate);
-          const expiryKnown = reportedDetails.expiry != null
-            || (isKnownAmount(rewards?.expiringNext) && (rewards.expiringNext === 0 || expiryDate !== null));
-          if (reportedDetails.expiry != null) {
-            for (const entry of reportedDetails.expiry) {
-              const date = readStatementDate(entry.date);
-              // Only a printed exact date supports a current expiry alert.
-              // Relative/undated buckets remain visible as statement information.
-              if (date && entry.points !== null && entry.points > 0 && date >= now && date <= horizon) {
-                expiringSoon.push({ cardIssuer: latest.cardIssuer, cardLastFour: latest.cardLastFour,
-                  points: entry.points, expiryDate: date });
-              }
+          const expiryKnown = reportedDetails?.expiry != null;
+          for (const entry of reportedDetails?.expiry ?? []) {
+            const date = readStatementDate(entry.date);
+            if (date && entry.points !== null && entry.points > 0 && date >= today && date <= horizon) {
+              expiringSoon.push({ cardIssuer: latest.cardIssuer, cardLastFour: latest.cardLastFour,
+                points: entry.points, expiryDate: date });
             }
-          } else if (expiryDate && rewards && isKnownAmount(rewards.expiringNext) && rewards.expiringNext > 0 && expiryDate >= now && expiryDate <= horizon) {
-            expiringSoon.push({ cardIssuer: latest.cardIssuer, cardLastFour: latest.cardLastFour,
-              points: rewards.expiringNext, expiryDate });
           }
           return { identityKey: cardStatementKey(latest), cardIssuer: latest.cardIssuer, cardLastFour: latest.cardLastFour,
-            currentBalance: isKnownAmount(rewards?.closingBalance) ? rewards.closingBalance : null,
+            snapshotConflict, evidence, ambiguous, currentBalance: snapshotConflict ? null : snapshot.balance,
             totalEarned: earnedCoverage.value, totalRedeemed: redeemedCoverage.value, totalExpired: expiredCoverage.value,
             earnedCoverage, redeemedCoverage, expiredCoverage, expiryKnown,
             reportedDetails, reportedStatementDate: readStatementDate(latest.statementDate) };
         });
         const coverage = sumKnownAmounts(byCardArray.map(c => ({ id: `${c.cardIssuer} ****${c.cardLastFour}`, amount: c.currentBalance })));
+        const identityUnavailable = statements.some(hasMalformedCardIdentity);
+        const totalPointsAllCards = identityUnavailable || (!statements.length && excludedFutureCount) ? null : coverage.value;
         return {
-          totalPointsAllCards: statements.some(hasMalformedCardIdentity) ? null : coverage.value,
-          coverage: statements.some(hasMalformedCardIdentity) ? { ...coverage, value: null } : coverage,
-          identityUnavailable: statements.some(hasMalformedCardIdentity),
+          excludedFutureCount, totalPointsAllCards,
+          coverage: { ...coverage, value: totalPointsAllCards },
+          identityUnavailable,
           byCard: byCardArray,
           expiringSoon: expiringSoon.sort((a, b) => a.expiryDate.getTime() - b.expiryDate.getTime()),
         };
