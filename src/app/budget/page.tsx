@@ -1,6 +1,6 @@
 'use client';
 
-import { Suspense, useState, useMemo, useCallback } from 'react';
+import { Suspense, useState, useMemo, useCallback, useEffect, useRef } from 'react';
 import { useSearchParams, useRouter } from 'next/navigation';
 import { useTransactionStore } from '@/lib/store/transactionStore';
 import { useBudgetStore } from '@/lib/store/budgetStore';
@@ -17,14 +17,26 @@ import { computeAutoFill } from '@/lib/budget/autoFill';
 import { computeTemplateAllocation } from '@/lib/budget/templateApply';
 import { computeAllocationSummary, computeSummaryTotals } from '@/lib/budget/progressCalculation';
 import { findCarryForwardState, isBudgetDirty } from '@/lib/budget/carryForward';
-import { calculateMedianMonthlyIncome } from '@/lib/forecaster';
-import { format, startOfMonth } from 'date-fns';
+import { suggestMonthlyBudget } from '@/lib/budget/suggestion';
+import { BudgetHistoryError } from '@/lib/budget/historyMoney';
+import { BudgetAmountError, wholeBudgetDraftIssue } from '@/lib/budget/allocationMoney';
+import { parseBudgetMonth } from '@/lib/budget/budgetMonth';
+import { startOfMonth } from 'date-fns';
+import { monthKey } from '@/lib/dateFormatter';
 import { cn } from '@/lib/utils';
+import { APP_HISTORY_REQUEST, APP_NAVIGATION_REQUEST } from '@/lib/utils/appNavigation';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from '@/components/ui/dialog';
 
 type TemplateId = '50/30/20' | '60/20/20' | '70/20/10';
+type BudgetTab = 'track' | 'plan';
+type BudgetLocation = { tab: BudgetTab; month: string };
+type PendingTransition = { href: string; source: 'control' | 'history' };
+
+function budgetUrl(location: BudgetLocation): string {
+  return `/budget?tab=${location.tab}&month=${location.month}`;
+}
 
 function BudgetPageContent() {
   const router = useRouter();
@@ -33,19 +45,38 @@ function BudgetPageContent() {
   const currency = useSettingsStore((s) => s.currency);
   const budgetStore = useBudgetStore();
 
-  const initialTab = searchParams.get('tab') === 'plan' ? 'plan' : 'track';
-  const initialMonth = searchParams.get('month') || format(startOfMonth(new Date()), 'yyyy-MM');
-  const [tab, setTab] = useState(initialTab);
+  const routeTab: BudgetTab = searchParams.get('tab') === 'plan' ? 'plan' : 'track';
+  const routeMonth = searchParams.get('month');
+  const routeMonthValid = routeMonth !== null && parseBudgetMonth(routeMonth) !== null;
+  const currentMonth = monthKey(startOfMonth(new Date()));
+  const initialMonth = routeMonthValid && routeMonth ? routeMonth : currentMonth;
+  const [tab, setTab] = useState<BudgetTab>(routeTab);
   const [selectedMonth, setSelectedMonth] = useState(initialMonth);
+  const approvedRoute = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (routeMonthValid) return;
+    router.replace(budgetUrl({ tab: routeTab, month: currentMonth }), { scroll: false });
+    if (routeMonth !== null) {
+      toast.error('Invalid budget month in the link. Showing the current month.', { id: 'invalid-budget-month' });
+    }
+  }, [routeMonth, routeMonthValid, routeTab, currentMonth, router]);
 
   const period = budgetStore.getPeriod(selectedMonth);
-  const medianIncome = useMemo(
-    () => Math.round(calculateMedianMonthlyIncome(transactions)),
-    [transactions]
+  const { suggestion, suggestionIssue } = useMemo(
+    () => {
+      try {
+        return { suggestion: suggestMonthlyBudget(selectedMonth, budgetStore.periods, transactions, currency) };
+      } catch (error) {
+        if (!(error instanceof BudgetHistoryError)) throw error;
+        return { suggestion: null, suggestionIssue: error.message };
+      }
+    },
+    [selectedMonth, budgetStore.periods, transactions, currency]
   );
 
   const monthTransactions = useMemo(
-    () => transactions.filter(t => format(t.date, 'yyyy-MM') === selectedMonth),
+    () => transactions.filter(t => monthKey(t.date) === selectedMonth),
     [transactions, selectedMonth]
   );
 
@@ -61,149 +92,185 @@ function BudgetPageContent() {
   const hasBudget = !!period;
   const hasAnyData = hasBudget || monthTransactions.length > 0;
 
-  // Plan tab: local dirty state — use carry-forward when no period exists for this month
-  const initialCarryForward = useMemo(
-    () => findCarryForwardState({ month: selectedMonth, periods: useBudgetStore.getState().periods }),
-    [], // eslint-disable-line react-hooks/exhaustive-deps -- intentional: compute once on mount
-  );
-  const [localIncome, setLocalIncome] = useState<number>(period?.income ?? initialCarryForward.income);
-  const [localAllocations, setLocalAllocations] = useState<Record<string, number>>(
-    () => period?.allocations
-      ? Object.fromEntries(period.allocations.map(a => [a.categoryId, a.amount]))
-      : initialCarryForward.allocations,
-  );
-  const [localHidden, setLocalHidden] = useState<string[]>(period?.hiddenCategories ?? initialCarryForward.hidden);
-
-  // Reset local state when month changes (synchronous during render, no effect cascading)
-  const [prevMonth, setPrevMonth] = useState(selectedMonth);
-  if (prevMonth !== selectedMonth) {
-    setPrevMonth(selectedMonth);
-    const result = findCarryForwardState({ month: selectedMonth, periods: useBudgetStore.getState().periods });
-    setLocalIncome(result.income);
-    setLocalAllocations(result.allocations);
-    setLocalHidden(result.hidden);
+  const initialPlan = useMemo(() => findCarryForwardState({
+    month: selectedMonth,
+    periods: budgetStore.periods,
+  }), [selectedMonth, budgetStore.periods]);
+  const [editedPlan, setEditedPlan] = useState<typeof initialPlan | null>(null);
+  const [draftMonth, setDraftMonth] = useState(selectedMonth);
+  if (draftMonth !== selectedMonth) {
+    setDraftMonth(selectedMonth);
+    setEditedPlan(null);
   }
+  const plan = editedPlan ?? initialPlan;
+  const { income: localIncome, allocations: localAllocations, hidden: localHidden } = plan;
+  const isDirty = isBudgetDirty(plan, initialPlan);
+  const { isOverAllocated } = computeAllocationSummary(localIncome, localAllocations, currency);
+  const [pendingTransition, setPendingTransition] = useState<PendingTransition | null>(null);
+  const currentUrl = budgetUrl({ tab, month: selectedMonth });
+  const displayedLocation = `/budget${searchParams.size ? `?${searchParams}` : ''}`;
 
-  const loadMonthState = useCallback((month: string) => {
-    const allPeriods = useBudgetStore.getState().periods;
-    const result = findCarryForwardState({ month, periods: allPeriods });
-    setLocalIncome(result.income);
-    setLocalAllocations(result.allocations);
-    setLocalHidden(result.hidden);
-  }, []);
-
-  // Dirty tracking
-  const isDirty = useMemo(() =>
-    isBudgetDirty({ localIncome, localAllocations, localHidden, period }),
-  [localIncome, localAllocations, localHidden, period]);
-
-  const { isOverAllocated } = computeAllocationSummary(localIncome, localAllocations);
-
-  // Unsaved changes dialog
-  const [showDiscardDialog, setShowDiscardDialog] = useState(false);
-  const [pendingMonth, setPendingMonth] = useState<string | null>(null);
-
-  const handleMonthChange = useCallback((month: string) => {
-    if (isDirty && tab === 'plan') {
-      setPendingMonth(month);
-      setShowDiscardDialog(true);
+  useEffect(() => {
+    if (routeMonth !== null && !routeMonthValid) return;
+    const target = { tab: routeTab, month: initialMonth };
+    const targetUrl = budgetUrl(target);
+    const wasApproved = approvedRoute.current === targetUrl;
+    approvedRoute.current = null;
+    if (target.month !== selectedMonth && isDirty && !wasApproved) {
+      // eslint-disable-next-line react-hooks/set-state-in-effect -- The browser moved while an unsaved plan remains open.
+      setPendingTransition({ href: targetUrl, source: 'history' });
       return;
     }
-    setSelectedMonth(month);
-    router.push(`/budget?tab=${tab}&month=${month}`, { scroll: false });
-  }, [tab, router, isDirty]);
+    setPendingTransition(previous => previous?.source === 'history' ? null : previous);
+    setTab(target.tab);
+    setSelectedMonth(target.month);
+  }, [routeTab, routeMonth, routeMonthValid, initialMonth, selectedMonth, isDirty]);
+
+  useEffect(() => {
+    if (!isDirty) return;
+
+    const confirmPageExit = (event: Event) => {
+      if (!(event instanceof CustomEvent) || typeof event.detail !== 'string') return;
+      if (event.detail === '/budget') return;
+      event.preventDefault();
+      setPendingTransition({ href: event.detail, source: 'control' });
+    };
+    const handleHistory = (event: Event) => {
+      if (!(event instanceof CustomEvent) || typeof event.detail !== 'string') return;
+      if (window.location.pathname === '/budget') {
+        if (event.detail === displayedLocation) {
+          setPendingTransition(previous => previous?.source === 'history' ? null : previous);
+        }
+        return;
+      }
+      event.preventDefault();
+      setPendingTransition({ href: event.detail, source: 'history' });
+    };
+    const confirmDocumentExit = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = '';
+    };
+    window.addEventListener(APP_NAVIGATION_REQUEST, confirmPageExit);
+    window.addEventListener(APP_HISTORY_REQUEST, handleHistory);
+    window.addEventListener('beforeunload', confirmDocumentExit);
+    return () => {
+      window.removeEventListener(APP_NAVIGATION_REQUEST, confirmPageExit);
+      window.removeEventListener(APP_HISTORY_REQUEST, handleHistory);
+      window.removeEventListener('beforeunload', confirmDocumentExit);
+    };
+  }, [isDirty, displayedLocation]);
+
+  const requestTransition = useCallback((target: BudgetLocation) => {
+    if (target.month === selectedMonth && target.tab === tab) return;
+    const href = budgetUrl(target);
+    if (target.month !== selectedMonth && isDirty) {
+      setPendingTransition({ href, source: 'control' });
+      return;
+    }
+    router.push(href, { scroll: false });
+  }, [selectedMonth, tab, isDirty, router]);
+
+  const handleMonthChange = useCallback((month: string) => {
+    requestTransition({ tab, month });
+  }, [tab, requestTransition]);
 
   const confirmDiscard = () => {
-    setShowDiscardDialog(false);
-    if (pendingMonth) {
-      setSelectedMonth(pendingMonth);
-      router.push(`/budget?tab=${tab}&month=${pendingMonth}`, { scroll: false });
-      setPendingMonth(null);
+    if (!pendingTransition) return;
+    const { href, source } = pendingTransition;
+    setEditedPlan(null);
+    setPendingTransition(null);
+    approvedRoute.current = href;
+    if (source === 'history') {
+      router.replace(href, { scroll: false });
+    } else {
+      router.push(href, { scroll: false });
     }
   };
 
-  const handleTabChange = useCallback((value: string) => {
-    setTab(value);
-    router.push(`/budget?tab=${value}&month=${selectedMonth}`, { scroll: false });
-  }, [selectedMonth, router]);
+  const cancelDiscard = () => {
+    if (pendingTransition?.source === 'history') {
+      router.push(currentUrl, { scroll: false });
+    }
+    setPendingTransition(null);
+  };
+
+  const handleTabChange = useCallback((value: BudgetTab) => {
+    requestTransition({ tab: value, month: selectedMonth });
+  }, [selectedMonth, requestTransition]);
 
   const handleEditBudget = useCallback(() => {
-    setTab('plan');
-    router.push(`/budget?tab=plan&month=${selectedMonth}`, { scroll: false });
-  }, [selectedMonth, router]);
+    requestTransition({ tab: 'plan', month: selectedMonth });
+  }, [selectedMonth, requestTransition]);
 
   const handleSave = useCallback(() => {
-    const store = useBudgetStore.getState();
-    store.setIncome(selectedMonth, localIncome);
-
-    // Get current state to diff allocations
-    const currentPeriod = store.getPeriod(selectedMonth);
-    const currentAllocIds = new Set((currentPeriod?.allocations ?? []).map(a => a.categoryId));
-
-    for (const [catId, amount] of Object.entries(localAllocations)) {
-      store.setAllocation(selectedMonth, catId, amount);
+    const summary = computeAllocationSummary(localIncome, localAllocations, currency);
+    const issue = wholeBudgetDraftIssue(localIncome, localAllocations, currency) ?? summary.validationIssue;
+    if (localIncome <= 0 || issue || summary.isOverAllocated) {
+      toast.error(issue ?? 'Set a positive budget and keep allocations within it.');
+      return;
     }
-
-    // Remove allocations that are no longer present
-    for (const catId of currentAllocIds) {
-      if (!(catId in localAllocations)) {
-        store.removeAllocation(selectedMonth, catId);
-      }
+    try {
+      useBudgetStore.getState().savePlan(selectedMonth, {
+        income: localIncome,
+        allocations: Object.entries(localAllocations).map(([categoryId, amount]) => ({ categoryId, amount })),
+        hiddenCategories: localHidden,
+      });
+    } catch {
+      toast.error('Could not save this budget in browser storage. Your edits are still here. Check browser storage and try again.');
+      return;
     }
-
-    // Handle hidden categories
-    const currentHidden = currentPeriod?.hiddenCategories ?? [];
-    for (const catId of localHidden) {
-      if (!currentHidden.includes(catId)) store.hideCategory(selectedMonth, catId);
-    }
-    for (const catId of currentHidden) {
-      if (!localHidden.includes(catId)) store.addCategory(selectedMonth, catId);
-    }
-
-    store.savePeriod(selectedMonth);
+    setEditedPlan(null);
     toast.success(`Budget for ${selectedMonth} saved`);
     handleTabChange('track');
-  }, [selectedMonth, localIncome, localAllocations, localHidden, handleTabChange]);
+  }, [selectedMonth, localIncome, localAllocations, localHidden, handleTabChange, currency]);
 
-  const handleReset = useCallback(() => {
-    loadMonthState(selectedMonth);
-  }, [selectedMonth, loadMonthState]);
+  const handleReset = () => setEditedPlan(null);
 
   const handleAutoFill = useCallback(() => {
-    const result = computeAutoFill({ localIncome, medianIncome, transactions });
+    let result;
+    try {
+      result = computeAutoFill({ month: selectedMonth, localIncome, transactions, baseCurrency: currency });
+    } catch (error) {
+      if (!(error instanceof BudgetHistoryError) && !(error instanceof BudgetAmountError)) throw error;
+      toast.error(error.message);
+      return;
+    }
     if (!result) return;
-    setLocalIncome(result.income);
-    setLocalAllocations(result.allocations);
-    setLocalHidden(result.hidden);
-  }, [transactions, localIncome, medianIncome]);
+    setEditedPlan({ income: result.income, allocations: result.allocations, hidden: result.hidden });
+  }, [transactions, localIncome, currency, selectedMonth]);
 
   const handleApplyTemplate = useCallback((template: TemplateId) => {
-    const result = computeTemplateAllocation({ template, localIncome, medianIncome, transactions });
-    if (!result) return;
-    setLocalIncome(result.income);
-    setLocalAllocations(result.allocations);
-    setLocalHidden(result.hidden);
-  }, [localIncome, medianIncome, transactions]);
-
-  const handleAllocationChange = useCallback((categoryId: string, amount: number) => {
-    setLocalAllocations(prev => ({ ...prev, [categoryId]: amount }));
-  }, []);
-
-  const handleRemoveCategory = useCallback((categoryId: string) => {
-    setLocalAllocations(prev => {
-      const next = { ...prev };
-      delete next[categoryId];
-      return next;
-    });
-    setLocalHidden(prev => prev.includes(categoryId) ? prev : [...prev, categoryId]);
-  }, []);
-
-  const handleAddCategory = useCallback((categoryId: string) => {
-    setLocalHidden(prev => prev.filter(id => id !== categoryId));
-    if (!(categoryId in localAllocations)) {
-      setLocalAllocations(prev => ({ ...prev, [categoryId]: 0 }));
+    let result;
+    try {
+      result = computeTemplateAllocation({ month: selectedMonth, template, localIncome, transactions, baseCurrency: currency });
+    } catch (error) {
+      if (!(error instanceof BudgetAmountError)) throw error;
+      toast.error(error.message);
+      return;
     }
-  }, [localAllocations]);
+    if (!result) return;
+    if (result.historyIssue) toast.info(result.historyIssue);
+    setEditedPlan({ income: result.income, allocations: result.allocations, hidden: result.hidden });
+  }, [localIncome, transactions, currency, selectedMonth]);
+
+  const handleAllocationChange = (categoryId: string, amount: number) => {
+    setEditedPlan({ ...plan, allocations: { ...localAllocations, [categoryId]: amount } });
+  };
+
+  const handleRemoveCategory = (categoryId: string) => {
+    const allocations = { ...localAllocations };
+    delete allocations[categoryId];
+    const hidden = localHidden.includes(categoryId) ? localHidden : [...localHidden, categoryId];
+    setEditedPlan({ ...plan, allocations, hidden });
+  };
+
+  const handleAddCategory = (categoryId: string) => {
+    setEditedPlan({
+      ...plan,
+      allocations: { ...localAllocations, [categoryId]: localAllocations[categoryId] ?? 0 },
+      hidden: localHidden.filter(id => id !== categoryId),
+    });
+  };
 
   // Derived: visible and hidden category lists
   const allCategoryIds = getBudgetableCategoryIds();
@@ -216,7 +283,7 @@ function BudgetPageContent() {
         <div className="px-6 py-4 flex items-center justify-between">
           <div>
             <h1 className="text-xl font-bold">Budget</h1>
-            <p className="text-sm text-muted-foreground">Plan and track your monthly spending.</p>
+            <p className="text-sm text-muted-foreground">Plan and track monthly spending and investments.</p>
           </div>
           <BudgetMonthPicker selectedMonth={selectedMonth} onMonthChange={handleMonthChange} />
         </div>
@@ -252,7 +319,6 @@ function BudgetPageContent() {
         {tab === 'track' && !hasAnyData ? (
           <BudgetEmptyState
             selectedMonth={selectedMonth}
-            hasTransactions={monthTransactions.length > 0}
             onSetupBudget={handleEditBudget}
           />
         ) : tab === 'track' ? (
@@ -294,8 +360,9 @@ function BudgetPageContent() {
             transactions={transactions}
             isDirty={isDirty}
             isOverAllocated={isOverAllocated}
-            medianIncome={medianIncome}
-            onIncomeChange={setLocalIncome}
+            suggestion={suggestion}
+            suggestionIssue={suggestionIssue}
+            onIncomeChange={income => setEditedPlan({ ...plan, income })}
             onAllocationChange={handleAllocationChange}
             onRemoveCategory={handleRemoveCategory}
             onAddCategory={handleAddCategory}
@@ -308,16 +375,16 @@ function BudgetPageContent() {
       </div>
 
       {/* Unsaved changes dialog */}
-      <Dialog open={showDiscardDialog} onOpenChange={setShowDiscardDialog}>
+      <Dialog open={pendingTransition !== null} onOpenChange={open => { if (!open) cancelDiscard(); }}>
         <DialogContent>
           <DialogHeader>
             <DialogTitle>Unsaved changes</DialogTitle>
             <DialogDescription>
-              You have unsaved changes. Discard them and switch months?
+              Discard your unsaved budget changes before leaving?
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>
-            <Button variant="outline" onClick={() => setShowDiscardDialog(false)}>Cancel</Button>
+            <Button variant="outline" onClick={cancelDiscard}>Cancel</Button>
             <Button variant="destructive" onClick={confirmDiscard}>Discard</Button>
           </DialogFooter>
         </DialogContent>

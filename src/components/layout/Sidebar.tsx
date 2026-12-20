@@ -1,9 +1,10 @@
 'use client';
 
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useLayoutEffect } from 'react';
 import { usePathname, useRouter } from 'next/navigation';
 import Image from 'next/image';
 import { cn } from '@/lib/utils';
+import { APP_HISTORY_REQUEST, canNavigateTo } from '@/lib/utils/appNavigation';
 import { Button } from '@/components/ui/button';
 import {
   LayoutDashboard,
@@ -79,6 +80,25 @@ export function Sidebar() {
     };
   }, [mobileOpen]);
 
+  useLayoutEffect(() => {
+    // Register before Next processes browser history in its passive effect.
+    const checkNavigation = (event: PopStateEvent) => {
+      const href = window.location.pathname + window.location.search + window.location.hash;
+      const canNavigate = window.dispatchEvent(new CustomEvent<string>(APP_HISTORY_REQUEST, {
+        detail: href,
+        cancelable: true,
+      }));
+      if (!canNavigate) event.stopImmediatePropagation();
+    };
+    window.addEventListener('popstate', checkNavigation, true);
+    return () => window.removeEventListener('popstate', checkNavigation, true);
+  }, []);
+
+  const navigate = (href: string) => {
+    setMobileOpen(false);
+    if (canNavigateTo(href)) router.push(href);
+  };
+
   const isActive = (href: string) => {
     if (href === '/') return pathname === '/';
     return pathname.startsWith(href);
@@ -150,7 +170,7 @@ export function Sidebar() {
           return (
             <button
               key={item.href}
-              onClick={() => { setMobileOpen(false); router.push(item.href); }}
+              onClick={() => navigate(item.href)}
               aria-label={item.label}
               className={cn(
                 'w-full flex items-center gap-3 px-3 py-2 rounded-lg text-sm font-medium transition-colors',
@@ -209,7 +229,7 @@ export function Sidebar() {
           return (
             <button
               key={item.href}
-              onClick={() => { setMobileOpen(false); router.push(item.href); }}
+              onClick={() => navigate(item.href)}
               aria-label={item.label}
               className={cn(
                 'w-full flex items-center gap-3 px-3 py-2 rounded-lg text-sm font-medium transition-colors',

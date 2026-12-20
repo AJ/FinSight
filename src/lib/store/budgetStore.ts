@@ -1,9 +1,8 @@
-import { create } from 'zustand';
+import { create, type StateCreator } from 'zustand';
 import { persist } from 'zustand/middleware';
-import { BudgetPeriod, BudgetAllocation, BudgetProgress, Transaction } from '@/types';
-import { getApplicableNotification } from '@/lib/budget/notificationLogic';
+import { BudgetPeriod, BudgetAllocation, BudgetProgress, Transaction, type Currency } from '@/types';
 import { computeBudgetProgress } from '@/lib/budget/progressCalculation';
-import { format } from 'date-fns';
+import { wholeBudgetAmount, splitBudgetUnits, BudgetAmountError } from '@/lib/budget/allocationMoney';
 
 interface BudgetStore {
   periods: Record<string, BudgetPeriod>;
@@ -18,14 +17,27 @@ interface BudgetStore {
   removeAllocation: (month: string, categoryId: string) => void;
   addCategory: (month: string, categoryId: string) => void;
   hideCategory: (month: string, categoryId: string) => void;
+  savePlan: (month: string, plan: Pick<BudgetPeriod, 'income' | 'allocations' | 'hiddenCategories'>) => void;
   savePeriod: (month: string) => void;
   deletePeriod: (month: string) => void;
   clearAll: () => void;
-  carryForward: (fromMonth: string, toMonth: string) => void;
-  autoDistribute: (month: string, projectedSpending: Record<string, number>) => void;
+  autoDistribute: (month: string, projectedSpending: Record<string, number>, currency: Currency) => void;
   dismissNotification: (type: 'noBudget' | 'eom', month: string) => void;
-  getNotification: () => { type: 'noBudget' | 'eom'; month: string } | null;
   computeProgress: (month: string, transactions: Transaction[]) => BudgetProgress[];
+}
+
+type PersistedBudgetState = Pick<BudgetStore, 'periods' | 'notifications'>;
+
+const BUDGET_STORAGE_NAME = 'budget-storage';
+const BUDGET_STORAGE_VERSION = 0;
+
+/** Write the exact persisted Budget shape before publishing saved state. */
+function writeBudgetState(next: PersistedBudgetState): void {
+  if (typeof window === 'undefined') throw new Error('Budget browser storage is unavailable.');
+  window.localStorage.setItem(BUDGET_STORAGE_NAME, JSON.stringify({
+    state: next,
+    version: BUDGET_STORAGE_VERSION,
+  }));
 }
 
 const workingState: Record<string, Partial<BudgetPeriod>> = {};
@@ -43,9 +55,15 @@ function getOrCreateWorking(month: string, periods: Record<string, BudgetPeriod>
   };
 }
 
-export const useBudgetStore = create<BudgetStore>()(
-  persist(
-    (set, get) => ({
+const budgetCreator: StateCreator<BudgetStore, [], [['zustand/persist', BudgetStore]]> =
+  (rawSet, get, api) => {
+    // Zustand persist publishes before writing. Saved Budget changes do the reverse.
+    const commit = (next: PersistedBudgetState) => {
+      writeBudgetState(next);
+      rawSet(next);
+    };
+    return persist<BudgetStore>(
+      () => ({
       periods: {},
       notifications: {
         dismissedNoBudget: null,
@@ -79,42 +97,48 @@ export const useBudgetStore = create<BudgetStore>()(
         workingState[month] = working;
       },
 
-      savePeriod: (month) => {
-        const working = getOrCreateWorking(month, get().periods);
+      savePlan: (month, plan) => {
+        const { periods, notifications } = get();
+        const now = new Date().toISOString();
         const period: BudgetPeriod = {
           month,
-          income: working.income ?? null,
-          allocations: working.allocations ?? [],
-          hiddenCategories: working.hiddenCategories ?? [],
-          createdAt: working.createdAt ?? new Date().toISOString(),
-          updatedAt: new Date().toISOString(),
+          income: plan.income,
+          allocations: plan.allocations.map(allocation => ({ ...allocation })),
+          hiddenCategories: [...plan.hiddenCategories],
+          createdAt: periods[month]?.createdAt ?? now,
+          updatedAt: now,
         };
-        set((state) => ({
-          periods: { ...state.periods, [month]: period },
-        }));
+        commit({ periods: { ...periods, [month]: period }, notifications });
         delete workingState[month];
       },
 
-      deletePeriod: (month) => {
-        set((state) => {
-          const periods = { ...state.periods };
-          delete periods[month];
-          return { periods };
+      savePeriod: (month) => {
+        const working = getOrCreateWorking(month, get().periods);
+        get().savePlan(month, {
+          income: working.income ?? null,
+          allocations: working.allocations ?? [],
+          hiddenCategories: working.hiddenCategories ?? [],
         });
+      },
+
+      deletePeriod: (month) => {
+        const periods = { ...get().periods };
+        delete periods[month];
+        commit({ periods, notifications: get().notifications });
         delete workingState[month];
       },
 
       clearAll: () => {
+        commit({
+          periods: {},
+          notifications: { dismissedNoBudget: null, dismissedEOM: null },
+        });
         // Wipe every persisted period and notification, plus the in-memory
         // working-state drafts (workingState is module-level, not in the store,
         // so it has to be cleared explicitly or unsaved drafts would survive).
         for (const month of Object.keys(workingState)) {
           delete workingState[month];
         }
-        set({
-          periods: {},
-          notifications: { dismissedNoBudget: null, dismissedEOM: null },
-        });
       },
 
       addCategory: (month, categoryId) => {
@@ -132,68 +156,35 @@ export const useBudgetStore = create<BudgetStore>()(
         workingState[month] = working;
       },
 
-      carryForward: (fromMonth, toMonth) => {
-        const source = get().periods[fromMonth];
-        if (!source) return;
-
-        const target: BudgetPeriod = {
-          month: toMonth,
-          income: source.income,
-          allocations: source.allocations.map(a => ({ ...a })),
-          hiddenCategories: [...source.hiddenCategories],
-          createdAt: new Date().toISOString(),
-          updatedAt: new Date().toISOString(),
-        };
-
-        set((state) => ({
-          periods: { ...state.periods, [toMonth]: target },
-        }));
-        delete workingState[toMonth];
-      },
-
-      autoDistribute: (month, projectedSpending) => {
+      autoDistribute: (month, projectedSpending, currency) => {
         const working = getOrCreateWorking(month, get().periods);
         const income = working.income ?? 0;
-        const totalProjected = Object.values(projectedSpending).reduce((s, v) => s + v, 0);
-
-        if (totalProjected === 0 || income === 0) return;
-
-        const allocations: BudgetAllocation[] = Object.entries(projectedSpending).map(
-          ([categoryId, projected]) => ({
-            categoryId,
-            amount: Math.round(income * (projected / totalProjected)),
-          })
-        );
+        const entries = Object.entries(projectedSpending);
+        if (entries.some(([, value]) => !Number.isFinite(value) || value < 0)) {
+          throw new BudgetAmountError('Projected spending must be finite and non-negative.');
+        }
+        const weights = entries.filter(([, value]) => value > 0);
+        if (!weights.length || income === 0) return;
+        // Retained API has no current UI callers; it must not keep a second,
+        // independently rounded allocation path beside Budget-page Auto-fill.
+        const shares = splitBudgetUnits(wholeBudgetAmount(income, currency), weights);
+        const allocations: BudgetAllocation[] = entries.map(([categoryId]) => ({
+          categoryId, amount: shares[categoryId] ?? 0,
+        }));
 
         working.allocations = allocations;
         workingState[month] = working;
       },
 
       dismissNotification: (type, month) => {
-        set((state) => ({
+        commit({
+          periods: get().periods,
           notifications: {
-            ...state.notifications,
+            ...get().notifications,
             ...(type === 'noBudget'
               ? { dismissedNoBudget: month }
               : { dismissedEOM: month }),
           },
-        }));
-      },
-
-      getNotification: () => {
-        const { periods, notifications } = get();
-        const today = new Date();
-        const currentMonth = format(today, 'yyyy-MM');
-        const nextMonth = format(new Date(today.getFullYear(), today.getMonth() + 1, 1), 'yyyy-MM');
-
-        return getApplicableNotification({
-          today,
-          currentMonth,
-          nextMonth,
-          hasCurrentMonthBudget: currentMonth in periods,
-          hasNextMonthBudget: nextMonth in periods,
-          dismissedNoBudget: notifications.dismissedNoBudget,
-          dismissedEOM: notifications.dismissedEOM,
         });
       },
 
@@ -201,9 +192,12 @@ export const useBudgetStore = create<BudgetStore>()(
         const period = get().periods[month];
         return computeBudgetProgress(period, transactions, month);
       },
-    }),
-    {
-      name: 'budget-storage',
-    }
-  )
-);
+      }),
+      {
+        name: BUDGET_STORAGE_NAME,
+        version: BUDGET_STORAGE_VERSION,
+      },
+    )(rawSet, get, api);
+  };
+
+export const useBudgetStore = create<BudgetStore>()(budgetCreator);

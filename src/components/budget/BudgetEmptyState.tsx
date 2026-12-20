@@ -2,15 +2,15 @@
 
 import { format } from 'date-fns';
 import { BarChart3, Pencil } from 'lucide-react';
+import { budgetMonthDate } from '@/lib/budget/budgetMonth';
 
 interface BudgetEmptyStateProps {
   selectedMonth: string;
-  hasTransactions: boolean;
   onSetupBudget: () => void;
 }
 
-export function BudgetEmptyState({ selectedMonth, hasTransactions, onSetupBudget }: BudgetEmptyStateProps) {
-  const monthLabel = format(new Date(selectedMonth + '-01'), 'MMMM yyyy');
+export function BudgetEmptyState({ selectedMonth, onSetupBudget }: BudgetEmptyStateProps) {
+  const monthLabel = format(budgetMonthDate(selectedMonth), 'MMMM yyyy');
 
   return (
     <div className="flex items-center justify-center py-20">
@@ -21,9 +21,7 @@ export function BudgetEmptyState({ selectedMonth, hasTransactions, onSetupBudget
 
         <h2 className="text-2xl font-bold text-foreground mb-2">No Budget Set</h2>
         <p className="text-muted-foreground mb-8 leading-relaxed">
-          {hasTransactions
-            ? `You have transactions for ${monthLabel}, but no budget has been created yet. Set up a budget to start tracking your spending.`
-            : `No transactions or budget for ${monthLabel}.`}
+          No transactions or budget for {monthLabel}.
         </p>
 
         <button

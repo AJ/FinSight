@@ -64,7 +64,7 @@ describe('findCarryForwardState', () => {
     const result = findCarryForwardState({ month: '2026-04', periods });
 
     // Should carry from 2026-03, the most recent previous month
-    expect(result.income).toBe(50000);
+    expect(result.income).toBe(0);
     expect(result.allocations).toEqual({ groceries: 10000 });
     expect(result.hidden).toEqual(['travel', 'education']);
   });
@@ -90,7 +90,7 @@ describe('findCarryForwardState', () => {
     const result = findCarryForwardState({ month: '2026-04', periods });
 
     // Should carry from 2026-02 (skipping the gap to 2026-04)
-    expect(result.income).toBe(42000);
+    expect(result.income).toBe(0);
     expect(result.allocations).toEqual({ housing: 18000 });
   });
 
@@ -131,13 +131,10 @@ describe('findCarryForwardState', () => {
   it('returns 0 income when existing period has null income', () => {
     const period = makeBudgetPeriod({
       month: '2026-04',
-      income: undefined as unknown as number,
+      income: null,
       allocations: [{ categoryId: 'groceries', amount: 5000 }],
       hiddenCategories: [],
     });
-    // Ensure income is actually null/undefined on the object
-    period.income = undefined as unknown as number;
-
     const periods = periodMap(period);
     const result = findCarryForwardState({ month: '2026-04', periods });
 
@@ -149,12 +146,10 @@ describe('findCarryForwardState', () => {
   it('returns 0 income when carried-forward period has null income', () => {
     const period = makeBudgetPeriod({
       month: '2026-03',
-      income: undefined as unknown as number,
+      income: null,
       allocations: [{ categoryId: 'groceries', amount: 5000 }],
       hiddenCategories: [],
     });
-    period.income = undefined as unknown as number;
-
     const periods = periodMap(period);
     const result = findCarryForwardState({ month: '2026-04', periods });
 
@@ -224,79 +219,26 @@ describe('findCarryForwardState', () => {
     const result = findCarryForwardState({ month: '2026-02', periods });
 
     // Should carry from 2025-12 (string comparison: '2025-12' < '2026-02')
-    expect(result.income).toBe(48000);
+    expect(result.income).toBe(0);
     expect(result.allocations).toEqual({ groceries: 10000, dining: 5000 });
     expect(result.hidden).toEqual(['insurance']);
   });
 });
 
 describe('isBudgetDirty', () => {
-  it('returns false when local state matches period', () => {
-    const period = makeBudgetPeriod({
-      income: 50000,
-      allocations: [{ categoryId: 'groceries', amount: 10000 }],
-      hiddenCategories: ['travel'],
-    });
+  const initial = { income: 0, allocations: { groceries: 500, dining: 250 }, hidden: ['travel', 'shopping'] };
 
+  it('ignores order and treats carried-forward values as the initial plan', () => {
     expect(isBudgetDirty({
-      localIncome: 50000,
-      localAllocations: { groceries: 10000 },
-      localHidden: ['travel'],
-      period,
-    })).toBe(false);
+      income: 0, allocations: { dining: 250, groceries: 500 }, hidden: ['shopping', 'travel'],
+    }, initial)).toBe(false);
   });
 
-  it('returns true when income differs', () => {
-    const period = makeBudgetPeriod({ income: 50000 });
-
-    expect(isBudgetDirty({
-      localIncome: 60000,
-      localAllocations: {},
-      localHidden: [],
-      period,
-    })).toBe(true);
-  });
-
-  it('returns true when allocations differ', () => {
-    const period = makeBudgetPeriod({
-      allocations: [{ categoryId: 'groceries', amount: 10000 }],
-    });
-
-    expect(isBudgetDirty({
-      localIncome: 0,
-      localAllocations: { groceries: 15000 },
-      localHidden: [],
-      period,
-    })).toBe(true);
-  });
-
-  it('returns true when hidden categories differ', () => {
-    const period = makeBudgetPeriod({ hiddenCategories: ['travel'] });
-
-    expect(isBudgetDirty({
-      localIncome: 0,
-      localAllocations: {},
-      localHidden: [],
-      period,
-    })).toBe(true);
-  });
-
-  it('returns true when period is null and local state is non-default', () => {
-    expect(isBudgetDirty({
-      localIncome: 50000,
-      localAllocations: {},
-      localHidden: [],
-      period: null,
-    })).toBe(true);
-  });
-
-  it('returns false when period is null and local state is default', () => {
-    expect(isBudgetDirty({
-      localIncome: 0,
-      localAllocations: {},
-      localHidden: [],
-      period: null,
-    })).toBe(false);
+  it('detects changes to the total, allocations and hidden categories', () => {
+    expect(isBudgetDirty({ ...initial, income: 1000 }, initial)).toBe(true);
+    expect(isBudgetDirty({ ...initial, allocations: { groceries: 501, dining: 250 } }, initial)).toBe(true);
+    expect(isBudgetDirty({ ...initial, allocations: { groceries: 500 } }, initial)).toBe(true);
+    expect(isBudgetDirty({ ...initial, hidden: ['travel', 'education'] }, initial)).toBe(true);
   });
 });
 

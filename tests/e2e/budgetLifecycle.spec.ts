@@ -3,6 +3,32 @@ import { clearAllStorage } from '@tests/utils/storageHelpers';
 import { setupTestContext } from '@tests/e2e/helpers/e2eHelpers';
 
 test.describe('Budget Lifecycle', () => {
+  test('whole-unit budget and allocations save exactly and survive reload', async ({ page }) => {
+    await page.getByRole('button', { name: 'Plan', exact: true }).click();
+    const total = page.getByLabel('Total Budget', { exact: true });
+    await total.fill('101');
+    await total.press('End');
+    await total.press('.');
+    await expect(total).toHaveValue('101');
+    await page.getByRole('button', { name: /template/i }).click();
+    await page.getByRole('menuitem', { name: '50/30/20 (Needs/Wants/Saves)', exact: true }).click();
+    const save = page.getByRole('button', { name: 'Save', exact: true });
+    await expect(save).toBeEnabled();
+    await save.click();
+    const persisted = await page.evaluate(() => JSON.parse(localStorage.getItem('budget-storage') ?? 'null').state.periods);
+    const budgets = Object.values(persisted) as Array<{ income: number; allocations: Array<{ amount: number }> }>;
+    expect(budgets).toHaveLength(1);
+    expect(budgets[0].income).toBe(101);
+    expect(budgets[0].allocations.every(a => Number.isInteger(a.amount))).toBe(true);
+    expect(budgets[0].allocations.reduce((sum, a) => sum + a.amount, 0)).toBe(101);
+    await page.reload();
+    await page.getByRole('button', { name: 'Plan', exact: true }).click();
+    await expect(total).toHaveValue('101');
+    await total.fill('0');
+    await expect(save).toBeDisabled();
+    await expect(page.getByRole('button', { name: 'Auto-fill', exact: true })).toBeDisabled();
+    expect(await page.evaluate(() => JSON.parse(localStorage.getItem('budget-storage') ?? 'null').state.periods)).toEqual(persisted);
+  });
   test.beforeEach(async ({ page, context }) => {
     await clearAllStorage(context);
     await setupTestContext(context);
@@ -21,7 +47,7 @@ test.describe('Budget Lifecycle', () => {
     await page.getByRole('button', { name: 'Plan' }).click();
 
     // Verify the "Total Budget" label is visible.
-    await expect(page.getByText('Total Budget')).toBeVisible();
+    await expect(page.getByLabel('Total Budget', { exact: true })).toBeVisible();
 
     // Save should be disabled when there are no changes.
     const saveBtn = page.getByRole('button', { name: /save/i });
@@ -33,7 +59,7 @@ test.describe('Budget Lifecycle', () => {
     await page.getByRole('button', { name: 'Plan' }).click();
 
     // Fill the total budget input.
-    const budgetInput = page.locator('input[type="number"]').first();
+    const budgetInput = page.getByLabel('Total Budget');
     await budgetInput.fill('50000');
 
     // Save should now be enabled since income changed from 0 but we need categories.
@@ -60,7 +86,7 @@ test.describe('Budget Lifecycle', () => {
     await page.getByRole('button', { name: 'Plan' }).click();
 
     // Set budget.
-    const budgetInput = page.locator('input[type="number"]').first();
+    const budgetInput = page.getByLabel('Total Budget');
     await budgetInput.fill('60000');
 
     // Click Template dropdown and select 50/30/20.
@@ -86,7 +112,7 @@ test.describe('Budget Lifecycle', () => {
     await page.getByRole('button', { name: 'Plan' }).click();
 
     // Set budget to 50000 and save.
-    const budgetInput = page.locator('input[type="number"]').first();
+    const budgetInput = page.getByLabel('Total Budget');
     await budgetInput.fill('50000');
 
     // Need categories to save.
@@ -95,7 +121,10 @@ test.describe('Budget Lifecycle', () => {
     await page.getByRole('button', { name: /save/i }).click();
 
     // Save switches to Track tab — switch back to Plan for the reset test
+    await expect(page).toHaveURL(/tab=track/);
+    await expect(page.getByLabel('Total Budget')).toHaveCount(0);
     await page.getByRole('button', { name: 'Plan' }).click();
+    await expect(page).toHaveURL(/tab=plan/);
 
     // Change budget to 70000.
     await budgetInput.fill('70000');
@@ -113,16 +142,16 @@ test.describe('Budget Lifecycle', () => {
     await page.getByRole('button', { name: 'Plan' }).click();
 
     // Set budget to 50000 but don't save.
-    const budgetInput = page.locator('input[type="number"]').first();
+    const budgetInput = page.getByLabel('Total Budget');
     await budgetInput.fill('50000');
 
     // Click the next-month arrow in the month picker.
-    const nextMonthBtn = page.locator('button').filter({ has: page.locator('svg.lucide-chevron-right') });
+    const nextMonthBtn = page.getByRole('button', { name: 'Next month' });
     await nextMonthBtn.click();
 
     // Verify a dialog appears with "Unsaved changes" heading.
     await expect(page.getByRole('heading', { name: 'Unsaved changes' })).toBeVisible();
-    await expect(page.getByText('Discard them and switch months?')).toBeVisible();
+    await expect(page.getByText('Discard your unsaved budget changes before leaving?')).toBeVisible();
 
     // Click "Discard".
     await page.getByRole('button', { name: 'Discard' }).click();
@@ -136,7 +165,7 @@ test.describe('Budget Lifecycle', () => {
     await page.getByRole('button', { name: 'Plan' }).click();
 
     // Set budget to 50000 and save.
-    const budgetInput = page.locator('input[type="number"]').first();
+    const budgetInput = page.getByLabel('Total Budget');
     await budgetInput.fill('50000');
 
     // Need categories to save.
@@ -145,10 +174,17 @@ test.describe('Budget Lifecycle', () => {
     await page.getByRole('button', { name: /save/i }).click();
 
     // Click the next-month arrow.
-    const nextMonthBtn = page.locator('button').filter({ has: page.locator('svg.lucide-chevron-right') });
+    await expect(page).toHaveURL(/tab=track&month=/);
+    const savedMonth = new URL(page.url()).searchParams.get('month');
+    const nextMonthBtn = page.getByRole('button', { name: 'Next month' });
     await nextMonthBtn.click();
 
     // Verify NO dialog appears and month changes immediately.
     await expect(page.getByRole('heading', { name: 'Unsaved changes' })).not.toBeVisible({ timeout: 2000 });
+    await expect.poll(() => new URL(page.url()).searchParams.get('month')).not.toBe(savedMonth);
+    const firstMonth = new URL(page.url()).searchParams.get('month');
+    await nextMonthBtn.click();
+    await expect.poll(() => new URL(page.url()).searchParams.get('month')).not.toBe(firstMonth);
+    await expect(page.getByRole('heading', { name: 'Unsaved changes' })).toHaveCount(0);
   });
 });

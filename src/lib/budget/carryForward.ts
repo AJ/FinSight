@@ -32,7 +32,7 @@ export function findCarryForwardState(input: CarryForwardInput): CarryForwardRes
     const prevPeriod = periods[prevMonth];
     if (prevPeriod) {
       return {
-        income: prevPeriod.income ?? 0,
+        income: 0,
         allocations: Object.fromEntries(prevPeriod.allocations.map(a => [a.categoryId, a.amount])),
         hidden: [...prevPeriod.hiddenCategories],
       };
@@ -42,21 +42,13 @@ export function findCarryForwardState(input: CarryForwardInput): CarryForwardRes
   return { income: 0, allocations: {}, hidden: [] };
 }
 
-export interface DirtyCheckInput {
-  localIncome: number;
-  localAllocations: Record<string, number>;
-  localHidden: string[];
-  period: BudgetPeriod | null;
-}
-
-export function isBudgetDirty(input: DirtyCheckInput): boolean {
-  const { localIncome, localAllocations, localHidden, period } = input;
-  const savedAllocMap = Object.fromEntries(
-    (period?.allocations ?? []).map(a => [a.categoryId, a.amount]),
-  );
-  return localIncome !== (period?.income ?? 0)
-    || JSON.stringify(localAllocations) !== JSON.stringify(savedAllocMap)
-    || JSON.stringify(localHidden) !== JSON.stringify(period?.hiddenCategories ?? []);
+export function isBudgetDirty(draft: CarryForwardResult, initial: CarryForwardResult): boolean {
+  const initialCategories = Object.keys(initial.allocations);
+  return draft.income !== initial.income
+    || Object.keys(draft.allocations).length !== initialCategories.length
+    || initialCategories.some(id => draft.allocations[id] !== initial.allocations[id])
+    || draft.hidden.length !== initial.hidden.length
+    || initial.hidden.some(id => !draft.hidden.includes(id));
 }
 
 export interface SaveValidationInput {

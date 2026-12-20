@@ -1,14 +1,11 @@
 import { describe, it, expect, beforeEach } from 'vitest';
-import { format } from 'date-fns';
 import { useBudgetStore } from '@/lib/store/budgetStore';
 import { makeTransaction, makeCategory } from '@tests/unit/factories';
+const INR = { code: 'INR', symbol: '₹', name: 'Indian Rupee' };
 
 describe('useBudgetStore (redesigned)', () => {
   beforeEach(() => {
-    const { periods } = useBudgetStore.getState();
-    Object.keys(periods).forEach(month => {
-      useBudgetStore.getState().deletePeriod(month);
-    });
+    useBudgetStore.getState().clearAll();
   });
 
   describe('getPeriod / savePeriod', () => {
@@ -75,25 +72,6 @@ describe('useBudgetStore (redesigned)', () => {
       const period = useBudgetStore.getState().getPeriod('2026-04')!;
       expect(period.allocations).toHaveLength(1);
       expect(period.allocations[0].categoryId).toBe('dining');
-    });
-  });
-
-  describe('carryForward', () => {
-    it('copies allocations and income to next month', () => {
-      const store = useBudgetStore.getState();
-      store.setIncome('2026-04', 50000);
-      store.setAllocation('2026-04', 'groceries', 15000);
-      store.setAllocation('2026-04', 'dining', 8000);
-      store.hideCategory('2026-04', 'travel');
-      store.savePeriod('2026-04');
-
-      store.carryForward('2026-04', '2026-05');
-
-      const may = useBudgetStore.getState().getPeriod('2026-05');
-      expect(may).not.toBeNull();
-      expect(may!.income).toBe(50000);
-      expect(may!.allocations).toHaveLength(2);
-      expect(may!.hiddenCategories).toEqual(['travel']);
     });
   });
 
@@ -195,13 +173,24 @@ describe('useBudgetStore (redesigned)', () => {
   });
 
   describe('autoDistribute', () => {
+    it('balances whole-unit shares in its retained API and leaves invalid requests unchanged', () => {
+      const store = useBudgetStore.getState();
+      store.setIncome('2026-04', 100);
+      store.autoDistribute('2026-04', { groceries: 1, dining: 1, shopping: 1 }, INR);
+      store.savePeriod('2026-04');
+      const period = useBudgetStore.getState().getPeriod('2026-04');
+      expect(period?.allocations.map(allocation => allocation.amount)).toEqual([34, 33, 33]);
+      expect(() => store.autoDistribute('2026-04', { groceries: -1 }, INR)).toThrow(/non-negative/);
+      store.savePeriod('2026-04');
+      expect(useBudgetStore.getState().getPeriod('2026-04')?.allocations).toEqual(period?.allocations);
+    });
     it('distributes income proportionally based on projected spending', () => {
       const store = useBudgetStore.getState();
       store.setIncome('2026-04', 30000);
       store.savePeriod('2026-04');
 
       const projected = { groceries: 10000, dining: 5000 };
-      store.autoDistribute('2026-04', projected);
+      store.autoDistribute('2026-04', projected, INR);
       store.savePeriod('2026-04');
 
       const period = useBudgetStore.getState().getPeriod('2026-04')!;
@@ -220,7 +209,7 @@ describe('useBudgetStore (redesigned)', () => {
       store.setAllocation('2026-04', 'groceries', 5000);
       store.savePeriod('2026-04');
 
-      store.autoDistribute('2026-04', { groceries: 10000, dining: 5000 });
+      store.autoDistribute('2026-04', { groceries: 10000, dining: 5000 }, INR);
       store.savePeriod('2026-04');
 
       const period = useBudgetStore.getState().getPeriod('2026-04')!;
@@ -236,7 +225,7 @@ describe('useBudgetStore (redesigned)', () => {
       store.setAllocation('2026-04', 'groceries', 5000);
       store.savePeriod('2026-04');
 
-      store.autoDistribute('2026-04', { groceries: 10000, dining: 5000 });
+      store.autoDistribute('2026-04', { groceries: 10000, dining: 5000 }, INR);
       store.savePeriod('2026-04');
 
       const period = useBudgetStore.getState().getPeriod('2026-04')!;
@@ -251,7 +240,7 @@ describe('useBudgetStore (redesigned)', () => {
       store.setAllocation('2026-04', 'groceries', 5000);
       store.savePeriod('2026-04');
 
-      store.autoDistribute('2026-04', {});
+      store.autoDistribute('2026-04', {}, INR);
       store.savePeriod('2026-04');
 
       const period = useBudgetStore.getState().getPeriod('2026-04')!;
@@ -259,12 +248,12 @@ describe('useBudgetStore (redesigned)', () => {
       expect(period.allocations[0].amount).toBe(5000);
     });
 
-    it('autoDistribute rounds allocations to integers', () => {
+    it('autoDistribute keeps naturally integral shares unchanged', () => {
       const store = useBudgetStore.getState();
       store.setIncome('2026-04', 10000);
       store.savePeriod('2026-04');
 
-      store.autoDistribute('2026-04', { groceries: 3333, dining: 6667 });
+      store.autoDistribute('2026-04', { groceries: 3333, dining: 6667 }, INR);
       store.savePeriod('2026-04');
 
       const period = useBudgetStore.getState().getPeriod('2026-04')!;
@@ -351,13 +340,6 @@ describe('useBudgetStore (redesigned)', () => {
       }).not.toThrow();
     });
 
-    it('carryForward with non-existent source month', () => {
-      const store = useBudgetStore.getState();
-      store.carryForward('2026-01', '2026-02');
-
-      expect(useBudgetStore.getState().getPeriod('2026-02')).toBeNull();
-    });
-
     it('deletePeriod clears working state', () => {
       const store = useBudgetStore.getState();
       store.setIncome('2026-04', 50000);
@@ -403,41 +385,6 @@ describe('useBudgetStore (redesigned)', () => {
       period = useBudgetStore.getState().getPeriod('2026-04')!;
       expect(period.hiddenCategories).toHaveLength(1);
       expect(period.hiddenCategories).toContain('travel');
-    });
-
-    it('getNotification returns null when budget exists for current month', () => {
-      const store = useBudgetStore.getState();
-      const currentMonth = new Date().toISOString().slice(0, 7); // YYYY-MM
-      store.setIncome(currentMonth, 50000);
-      store.savePeriod(currentMonth);
-
-      const notification = useBudgetStore.getState().getNotification();
-      // With a budget for the current month, noBudget should not fire.
-      // eom notification could still fire if day >= 28 and no next-month budget,
-      // so check that it's not a noBudget for the current month.
-      if (notification) {
-        expect(notification).not.toEqual({ type: 'noBudget', month: currentMonth });
-      }
-    });
-
-    it('getNotification returns eom when day >= 28 and no next month budget', () => {
-      // This test verifies the eom notification path in notificationLogic.
-      // We can't control the current date easily, so we set up the state
-      // and verify the notification logic responds correctly.
-      const store = useBudgetStore.getState();
-      const currentMonth = new Date().toISOString().slice(0, 7);
-      store.setIncome(currentMonth, 50000);
-      store.savePeriod(currentMonth);
-
-      // Don't set next month budget. If day >= 28, should get eom.
-      const notification = useBudgetStore.getState().getNotification();
-      const dayOfMonth = new Date().getDate();
-      if (dayOfMonth >= 28) {
-        const today = new Date();
-        const nextMonth = format(new Date(today.getFullYear(), today.getMonth() + 1, 1), 'yyyy-MM');
-        expect(notification).toEqual({ type: 'eom', month: nextMonth });
-      }
-      // Otherwise we can't force the eom path without date mocking
     });
 
     it('savePeriod defaults income to null when not set', () => {
