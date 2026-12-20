@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { TransactionType } from '@/types';
 import { setupTestContext } from './helpers/e2eHelpers';
 import { bankRow, cardRow, INR, seedLedger, seedReview } from './helpers/uiFixtures';
 
@@ -14,6 +15,10 @@ test('Transactions and Review show each billed currency while retaining an inter
   }, INR);
 
   const rows = [
+    bankRow({ id: 'tiny', description: 'Fractional debit', amount: 0.004 }),
+    bankRow({ id: 'tie', description: 'Rounded debit', amount: 1.005 }),
+    bankRow({ id: 'credit', description: 'Salary deposit', amount: 125.5, type: TransactionType.Credit,
+      category: 'income', transactionSubType: 'income' }),
     cardRow({ id: 'kwd', description: 'Dinar purchase', isInternational: true, originalAmount: 1.234,
       originalCurrency: { code: 'KWD', symbol: 'KD', name: 'Kuwaiti Dinar' } }),
     cardRow({ id: 'jpy', description: 'Yen purchase', isInternational: true, originalAmount: 125,
@@ -32,6 +37,9 @@ test('Transactions and Review show each billed currency while retaining an inter
   await expect(transactionRow('Dinar purchase').getByText('1.234 KWD', { exact: true })).toBeVisible();
   await expect(transactionRow('Yen purchase').getByText('125 JPY', { exact: true })).toBeVisible();
   await expect(transactionRow('Domestic market').locator('td').nth(3)).toContainText('-₹319.51');
+  await expect(transactionRow('Fractional debit').locator('td').nth(3)).toHaveText('₹0');
+  await expect(transactionRow('Rounded debit').locator('td').nth(3)).toHaveText('-₹1.01');
+  await expect(transactionRow('Salary deposit').locator('td').nth(3)).toHaveText('+₹125.50');
   await expect(transactionRow('USD purchase').locator('td').nth(3)).toContainText('-$25 USD');
   await expect(transactionRow('CAD purchase').locator('td').nth(3)).toContainText('CAD');
   await expect(transactionRow('International purchase').locator('td').nth(3)).toContainText('-₹3,431.14');
@@ -42,6 +50,9 @@ test('Transactions and Review show each billed currency while retaining an inter
   await expect(reviewRow('Dinar purchase').getByText('1.234 KWD', { exact: true })).toBeVisible();
   await expect(reviewRow('Yen purchase').getByText('125 JPY', { exact: true })).toBeVisible();
   await expect(reviewRow('Domestic market').locator('td').nth(2)).toContainText('-₹319.51');
+  await expect(reviewRow('Fractional debit').locator('td').nth(2)).toHaveText('₹0');
+  await expect(reviewRow('Rounded debit').locator('td').nth(2)).toHaveText('-₹1.01');
+  await expect(reviewRow('Salary deposit').locator('td').nth(2)).toHaveText('₹125.50');
   await expect(reviewRow('USD purchase').locator('td').nth(2)).toContainText('-$25 USD');
   await expect(reviewRow('CAD purchase').locator('td').nth(2)).toContainText('CAD');
   await expect(reviewRow('International purchase').locator('td').nth(2)).toContainText('-₹3,431.14');

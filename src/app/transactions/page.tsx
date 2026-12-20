@@ -554,8 +554,8 @@ function TransactionsPageContent() {
                               : "text-foreground"
                           )}
                         >
-                          {hasRole(transaction, "inflow") ? "+" : hasRole(transaction, "spend") ? "-" : ""}
-                          {formatBilledAmount(Math.abs(transaction.amount), transaction.localCurrency, currency, false)}
+                          {formatBilledAmount(transaction.amount, transaction.localCurrency, currency,
+                            hasRole(transaction, "inflow") ? "+" : hasRole(transaction, "spend") ? "-" : false)}
                         </span>
                       </div>
                     </TableCell>
