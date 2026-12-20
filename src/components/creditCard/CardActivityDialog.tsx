@@ -1,4 +1,5 @@
 "use client";
+import { sumChecked } from './spendingAggregation';
 
 import type { ReactNode } from 'react';
 import { Info, X } from 'lucide-react';
@@ -65,7 +66,7 @@ export function CardActivityDialog({ card, currency, periodLabel, children }: {
   const money = (amount: number, readiness: MonetaryInputReadiness, empty: string) =>
     readiness.status === 'empty' && !card.billedCurrency
       ? empty : formatCheckedMoney(amount, readiness, card.billedCurrency ?? currency);
-  const subtotal = card.categories.reduce((sum, { amount }) => sum + amount, 0);
+  const subtotal = sumChecked(card.categories, card.categorySubtotalReadiness, category => category.amount);
   return <Dialog>
     <DialogTrigger asChild>{children}</DialogTrigger>
     <DialogContent showCloseButton={false} className="flex max-h-[90dvh] flex-col gap-0 overflow-hidden p-0 sm:max-w-3xl">

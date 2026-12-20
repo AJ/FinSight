@@ -1,7 +1,7 @@
 import { format, subMonths, startOfMonth, endOfMonth, eachMonthOfInterval } from "date-fns";
 import type { Transaction, Currency } from "@/types";
 import { SourceType } from "@/types";
-import { currencyDecimalPlaces } from '@/lib/currencyPrecision';
+import { currencyScale, minorUnits } from '@/lib/currencyPrecision';
 import { filterCCSpendTransactions } from './spendingAggregation';
 import { hasRole, spendingContributionOf, type MonetaryInputReadiness } from "@/lib/analytics";
 import { computeChangePercent } from '@/lib/analytics/comparison';
@@ -81,13 +81,8 @@ export function filterByPeriod(
   });
 }
 
-// Sum billed minor units so a full refund cancels the purchases exactly.
-function minorUnits(value: number, scale: number) {
-  return Math.sign(value) * Math.round(Math.abs(value) * scale);
-}
-
 export function spendingChange(current: number, previous: number, currency: Currency) {
-  const scale = 10 ** currencyDecimalPlaces(currency.code);
+  const scale = currencyScale(currency.code);
   const now = minorUnits(current, scale);
   const before = minorUnits(previous, scale);
   return { amount: (now - before) / scale, percent: computeChangePercent(now, before) };
@@ -115,7 +110,7 @@ export function aggregateByCategory(transactions: Transaction[], baseCurrency?: 
   const money = transactionMoney(rows, base);
   const cashbackMoney = transactionMoney(cashbackRows, base);
   const scaleFor = (state: MonetaryInputReadiness) =>
-    state.status === 'ready' ? 10 ** currencyDecimalPlaces(state.currency.code) : 1;
+    state.status === 'ready' ? currencyScale(state.currency.code) : 1;
   const cashbackScale = scaleFor(cashbackMoney);
   const deduction = cashbackMoney.status === 'blocked' ? NaN : cashbackRows.reduce(
     (sum, row) => sum + minorUnits(spendingContributionOf(row).cardCashback, cashbackScale), 0);

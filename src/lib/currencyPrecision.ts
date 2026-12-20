@@ -13,3 +13,24 @@ export function createCurrencyDecimalFormatter(code: string): (amount: number) =
     maximumFractionDigits: digits,
   }).format;
 }
+
+// Cache only currency metadata. Round each signed entry before adding it so
+// refunds cancel at the billed precision, independent of transaction order.
+const scales = new Map<string, number>();
+export function currencyScale(code: string) {
+  let scale = scales.get(code);
+  if (scale === undefined) {
+    scale = 10 ** currencyDecimalPlaces(code);
+    scales.set(code, scale);
+  }
+  return scale;
+}
+
+export function minorUnits(value: number, scale: number) {
+  return Math.sign(value) * Math.round(Math.abs(value) * scale);
+}
+
+export function sumCurrency<T>(rows: readonly T[], code: string, amount: (row: T) => number) {
+  const scale = currencyScale(code);
+  return rows.reduce((total, row) => total + minorUnits(amount(row), scale), 0) / scale;
+}

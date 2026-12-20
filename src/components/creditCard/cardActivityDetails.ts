@@ -18,7 +18,7 @@ function moneyByGroup(rows: Transaction[], keyOf: (row: Transaction) => string, 
 /** Same saved identity and date window as spending, including activity-only cards. */
 export function buildCardDetails(transactions: Transaction[], period: Period, baseCurrency: Currency) {
   const rows = filterByPeriod(transactions.filter(row => row.sourceType === SourceType.CreditCard), period.start, period.end);
-  const spending = new Map(aggregateByCard(rows).map(card => [card.key, card]));
+  const spending = new Map(aggregateByCard(rows, baseCurrency).map(card => [card.key, card]));
   const groups = new Map<string, { label: string; rows: Transaction[] }>();
   for (const row of rows) {
     const identity = cardIdentityOf(row);
@@ -38,7 +38,7 @@ export function buildCardDetails(transactions: Transaction[], period: Period, ba
       ? [debitReadiness, creditReadiness].find(state => state.status === 'ready')?.currency : undefined;
 
     const categoryRows = monetaryRows(spendRows, CATEGORY_SPENDING_ROLES);
-    const categoryMoney = moneyByGroup(categoryRows, row => row.category.id, baseCurrency);
+    const categoryMoney = moneyByGroup(categoryRows, row => row.category?.id || 'uncategorized', baseCurrency);
     const { categoryBreakdown, ...summary } = spend;
     const categories = Object.entries(categoryBreakdown).map(([id, amount]) => ({
       id, amount, readiness: categoryMoney.get(id)!,

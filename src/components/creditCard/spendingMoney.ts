@@ -1,43 +1,48 @@
-import { SourceType, type Currency, type Transaction } from '@/types';
-import { monetaryRows, transactionMoney, SPENDING_ROLES, CATEGORY_SPENDING_ROLES,
-  resolvedMoneyCurrency } from '@/lib/analytics/monetaryPresentation';
-import { groupTransactions, getGroupKey, getSpendingGroupColor, type GroupedSpending } from '@/lib/creditCard/dimensionalAnalysis';
-import { aggregateByMerchant, extractMerchantName } from './spendingAggregation';
-import { buildMerchantKey } from '@/lib/categorization/merchantRules';
+import type { Currency, Transaction } from '@/types';
+import { hasRole, spendingContributionOf } from '@/lib/analytics';
+import { transactionMoney, resolvedMoneyCurrency } from '@/lib/analytics/monetaryPresentation';
+import { spendingGroup, type GroupedSpending, type GroupingDimension } from '@/lib/creditCard/dimensionalAnalysis';
+import { filterCCSpendTransactions, netSpending, sumChecked } from './spendingAggregation';
 
-export function cardSpendingRows(rows: readonly Transaction[]) {
-  return monetaryRows(rows, SPENDING_ROLES, SourceType.CreditCard);
-}
-
-/** Validate each group before calling its existing accounting aggregator. */
-export function prepareSpendingGroups(transactions: Transaction[], dimension: 'category' | 'merchant' | 'country', base: Currency) {
-  const selected = monetaryRows(transactions, CATEGORY_SPENDING_ROLES, SourceType.CreditCard);
-  const buckets = new Map<string, Transaction[]>();
+export function prepareSpendingGroups(transactions: Transaction[], dimension: GroupingDimension, base: Currency) {
+  const selected = filterCCSpendTransactions(transactions);
+  const cashbackRows: Transaction[] = [];
+  const grouped: Transaction[] = [];
+  const buckets = new Map<string, { group: ReturnType<typeof spendingGroup>; rows: Transaction[] }>();
   for (const row of selected) {
-    const key = dimension === 'merchant'
-      ? JSON.stringify(['merchant', buildMerchantKey(extractMerchantName(row.description, row.merchant))])
-      : getGroupKey(row, dimension);
-    const bucket = buckets.get(key) ?? [];
-    bucket.push(row);
-    buckets.set(key, bucket);
-  }
-  const readiness = transactionMoney(selected, base);
-  const states = new Map([...buckets].map(([key, rows]) => [key, transactionMoney(rows, base)]));
-  const groups: GroupedSpending[] = [...buckets].map(([key, rows]) => {
-    const state = states.get(key)!;
-    // Labels remain inspectable for blocked groups; NaN is never formatted or charted.
-    if (dimension === 'merchant') {
-      const result = state.status === 'blocked' ? null : aggregateByMerchant(rows, rows.length)[0];
-      return { key, label: result?.name ?? extractMerchantName(rows[0].description, rows[0].merchant),
-        amount: result?.amount ?? NaN, transactionCount: rows.length, percentage: null,
-        color: getSpendingGroupColor(`merchant:${key}`) };
+    if (hasRole(row, 'cardCashback')) {
+      cashbackRows.push(row);
+      continue;
     }
-    const result = state.status === 'blocked' ? null : groupTransactions(rows, dimension, undefined, resolvedMoneyCurrency(state, base))[0];
-    return result ?? { key, label: key, amount: NaN, transactionCount: rows.length, percentage: null,
-      color: getSpendingGroupColor(`${dimension}:${key}`) };
-  });
-  const total = readiness.status === 'blocked' ? NaN : groups.reduce((sum, group) => sum + group.amount, 0);
-  const sharesAvailable = total > 0 && groups.every(group => group.amount >= 0);
-  groups.forEach(group => { group.percentage = sharesAvailable ? group.amount / total * 100 : null; });
-  return { groups, states, readiness, currency: resolvedMoneyCurrency(readiness, base) };
+    grouped.push(row);
+    const group = spendingGroup(row, dimension);
+    const bucket = buckets.get(group.key);
+    if (!bucket) buckets.set(group.key, { group, rows: [row] });
+    else {
+      // Choose a consistent spelling when merchant names differ only in case.
+      if (group.label.localeCompare(bucket.group.label) < 0) bucket.group.label = group.label;
+      bucket.rows.push(row);
+    }
+  }
+
+  const readiness = transactionMoney(grouped, base);
+  const currency = resolvedMoneyCurrency(readiness, base);
+  const states = new Map<string, ReturnType<typeof transactionMoney>>();
+  const groups: GroupedSpending[] = [];
+  for (const [key, { group, rows }] of buckets) {
+    const state = transactionMoney(rows, base);
+    states.set(key, state);
+    groups.push({ ...group, transactionCount: rows.length, amount: sumChecked(rows, state, netSpending), percentage: null });
+  }
+  const groupedTotal = sumChecked(groups, readiness, group => group.amount);
+  if (groupedTotal > 0 && groups.every(group => group.amount >= 0)) {
+    for (const group of groups) group.percentage = group.amount / groupedTotal * 100;
+  }
+  groups.sort((a, b) => b.amount - a.amount || a.label.localeCompare(b.label) || a.key.localeCompare(b.key));
+  const cashbackReadiness = transactionMoney(cashbackRows, base);
+  const cashback = sumChecked(cashbackRows, cashbackReadiness, row => spendingContributionOf(row).cardCashback);
+  const netReadiness = cashbackRows.length ? transactionMoney(selected, base) : readiness;
+  const total = sumChecked([groupedTotal, -cashback], netReadiness, amount => amount);
+  return { groups, states, readiness, currency, groupedTotal, groupedCount: grouped.length,
+    cashbackReadiness, cashback, cashbackCount: cashbackRows.length, netReadiness, total };
 }

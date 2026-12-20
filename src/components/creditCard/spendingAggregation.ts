@@ -1,39 +1,19 @@
-export interface TransactionLike {
-  sourceType?: string;
-  isDebit: boolean;
-  amount: number;
-  description?: string;
-  cardIssuer?: string;
-  cardLastFour?: string;
-  category?: { id: string } | null;
-  date: Date | string;
-}
-
-export interface CategoryDataPoint {
-  id: string;
-  name: string;
-  value: number;
-  percentage: number;
-  color: string;
-}
+import type { Transaction, Currency } from '@/types';
+import { SourceType } from '@/models/SourceType';
+import { hasRole, spendingContributionOf, type MonetaryInputReadiness } from '@/lib/analytics';
+import { monetaryRows, SPENDING_ROLES, transactionMoney } from '@/lib/analytics/monetaryPresentation';
+import { sumCurrency } from '@/lib/currencyPrecision';
+import { format, startOfMonth, subMonths, differenceInCalendarMonths } from 'date-fns';
 
 export interface CardDataPoint {
   key: string;
   label: string;
   amount: number;
-  percentage: number;
+  percentage: number | null;
   color: string;
-}
-
-export interface MerchantDataPoint {
-  name: string;
-  count: number;
-  amount: number;
-}
-
-export interface MonthlyDataPoint {
-  month: string;
-  amount: number;
+  transactionCount: number;
+  cashback: number;
+  categoryBreakdown: Record<string, number>;
 }
 
 const COLORS = [
@@ -45,128 +25,85 @@ const COLORS = [
   "oklch(0.60 0.12 180)",
 ];
 
-export { COLORS };
-
-export function filterCCSpendTransactions<T extends TransactionLike>(transactions: T[]): T[] {
-  return transactions.filter((t) => t.sourceType === "credit_card" && t.isDebit);
+export function filterCCSpendTransactions(transactions: readonly Transaction[]) {
+  return monetaryRows(transactions, SPENDING_ROLES, SourceType.CreditCard);
 }
 
-export interface CategoryDisplayInfo {
-  name: string;
-  color: string;
+export function netSpending(row: Transaction) {
+  const { grossSpend, spendRefunds, cardCashback } = spendingContributionOf(row);
+  return grossSpend - spendRefunds - cardCashback;
 }
 
-export function aggregateByCategory(
-  transactions: TransactionLike[],
-  getCategoryDisplay: (catId: string) => CategoryDisplayInfo,
-  limit = 6,
-): CategoryDataPoint[] {
-  const byCategory: Record<string, number> = {};
+// Never combine incompatible units. A blocked total can still have usable
+// category or cashback amounts, each checked against its own contributors.
+export function sumChecked<T>(rows: readonly T[], state: MonetaryInputReadiness, amount: (row: T) => number) {
+  if (state.status === 'empty') return 0;
+  return state.status === 'blocked' ? NaN : sumCurrency(rows, state.currency.code, amount);
+}
 
-  for (const txn of transactions) {
-    const catId = txn.category?.id || "uncategorized";
-    byCategory[catId] = (byCategory[catId] || 0) + Math.abs(txn.amount);
+/** Saved identity only; the unknown bucket need not represent one physical card. */
+export function cardIdentityOf(txn: Transaction): { key: string; label: string } {
+  const known = typeof txn.cardIssuer === 'string' && typeof txn.cardLastFour === 'string'
+    && Boolean(txn.cardIssuer && txn.cardLastFour);
+  return { key: known ? JSON.stringify([txn.cardIssuer, txn.cardLastFour]) : '__unknown_card',
+    label: known ? `${txn.cardIssuer} ****${txn.cardLastFour}` : 'Unknown card' };
+}
+
+export function aggregateByCard(transactions: Transaction[], base?: Currency): CardDataPoint[] {
+  const { rows, total } = prepareCardSpend(transactions, base);
+  const currency = base ?? rows[0]?.localCurrency;
+  const buckets = new Map<string, { label: string; members: Transaction[] }>();
+  for (const row of rows) {
+    const { key, label } = cardIdentityOf(row);
+    const bucket = buckets.get(key) ?? { label, members: [] };
+    bucket.members.push(row);
+    buckets.set(key, bucket);
   }
-
-  const total = Object.values(byCategory).reduce((sum, v) => sum + v, 0);
-
-  return Object.entries(byCategory)
-    .map(([catId, amount]) => {
-      const display = getCategoryDisplay(catId);
-      return {
-        id: catId,
-        name: display.name,
-        value: amount,
-        percentage: total > 0 ? Math.round((amount / total) * 100) : 0,
-        color: display.color,
-      };
-    })
-    .sort((a, b) => b.value - a.value)
-    .slice(0, limit);
+  const cards = [...buckets.entries()].sort(([a], [b]) => a.localeCompare(b))
+    .map(([key, { label, members }], index) => {
+      const groups = new Map<string, Transaction[]>();
+      const rewards: Transaction[] = [];
+      for (const row of members) {
+        if (hasRole(row, 'cardCashback')) {
+          rewards.push(row);
+          continue;
+        }
+        const id = row.category?.id || 'uncategorized';
+        const group = groups.get(id) ?? [];
+        group.push(row);
+        groups.set(id, group);
+      }
+      const state = transactionMoney(members, currency);
+      const categoryBreakdown = Object.fromEntries([...groups].map(([id, group]) =>
+        [id, sumChecked(group, transactionMoney(group, currency), netSpending)]));
+      return { key, label, state, categoryBreakdown, amount: sumChecked(members, state, netSpending),
+        transactionCount: members.length, color: COLORS[index % COLORS.length],
+        cashback: sumChecked(rewards, transactionMoney(rewards, currency), row => spendingContributionOf(row).cardCashback) };
+    });
+  const sharesAvailable = total > 0 && cards.every(card => card.amount >= 0);
+  return cards.map(({ state, ...card }) => ({
+    ...card, percentage: sharesAvailable && state.status === 'ready' ? Math.round(card.amount / total * 100) : null,
+  })).sort((a, b) => b.amount - a.amount || a.key.localeCompare(b.key));
 }
 
-export function aggregateByCard(transactions: TransactionLike[]): CardDataPoint[] {
-  const byCard: Record<string, { issuer: string; lastFour: string; amount: number }> = {};
-
-  for (const txn of transactions) {
-    if (!txn.cardIssuer || !txn.cardLastFour) continue;
-    const key = `${txn.cardIssuer}-${txn.cardLastFour}`;
-    if (!byCard[key]) {
-      byCard[key] = { issuer: txn.cardIssuer, lastFour: txn.cardLastFour, amount: 0 };
-    }
-    byCard[key].amount += Math.abs(txn.amount);
+export function computeMonthlyTrend(transactions: Transaction[], months: number, end: Date, base?: Currency) {
+  if (!Number.isInteger(months) || months <= 0 || !Number.isFinite(end.getTime())) {
+    throw new Error('Monthly trend requires positive whole months and a valid reference date');
   }
-
-  const total = Object.values(byCard).reduce((sum, c) => sum + c.amount, 0);
-
-  return Object.entries(byCard)
-    .map(([key, data], idx) => ({
-      key,
-      label: `${data.issuer.split(" ")[0]} ****${data.lastFour}`,
-      amount: data.amount,
-      percentage: total > 0 ? Math.round((data.amount / total) * 100) : 0,
-      color: COLORS[idx % COLORS.length],
-    }))
-    .sort((a, b) => b.amount - a.amount);
-}
-
-export function extractMerchantName(description: string | undefined): string {
-  const desc = description?.trim() || "Unknown";
-  return desc.split(/\s+/).slice(0, 2).join(" ").substring(0, 20);
-}
-
-export function aggregateByMerchant(
-  transactions: TransactionLike[],
-  limit = 5,
-): MerchantDataPoint[] {
-  const byMerchant: Record<string, { count: number; amount: number }> = {};
-
-  for (const txn of transactions) {
-    const merchant = extractMerchantName(txn.description);
-    if (!byMerchant[merchant]) {
-      byMerchant[merchant] = { count: 0, amount: 0 };
-    }
-    byMerchant[merchant].count += 1;
-    byMerchant[merchant].amount += Math.abs(txn.amount);
+  const start = subMonths(startOfMonth(end), months - 1);
+  const buckets = Array.from({ length: months }, () => [] as Transaction[]);
+  for (const row of filterCCSpendTransactions(transactions)) {
+    buckets[differenceInCalendarMonths(row.date, start)]?.push(row);
   }
-
-  return Object.entries(byMerchant)
-    .map(([name, data]) => ({
-      name,
-      count: data.count,
-      amount: data.amount,
-    }))
-    .sort((a, b) => b.amount - a.amount)
-    .slice(0, limit);
-}
-
-export function computeMonthlyTrend(
-  transactions: TransactionLike[],
-  months = 6,
-  now: Date = new Date(),
-): MonthlyDataPoint[] {
-  const byMonth: Record<string, number> = {};
-
-  for (let i = months - 1; i >= 0; i--) {
-    const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
-    const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
-    byMonth[key] = 0;
-  }
-
-  for (const txn of transactions) {
-    const d = txn.date instanceof Date ? txn.date : new Date(txn.date);
-    const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
-    if (key in byMonth) {
-      byMonth[key] += Math.abs(txn.amount);
-    }
-  }
-
-  return Object.entries(byMonth).map(([month, amount]) => ({
-    month: new Date(month + "-01").toLocaleDateString("en-IN", { month: "short" }),
-    amount,
+  // A missing month stays on the axis. Only actual activity can net to zero.
+  return buckets.map((rows, index) => ({
+    month: format(subMonths(end, months - 1 - index), 'MMM yyyy'),
+    amount: rows.length ? sumChecked(rows, transactionMoney(rows, base ?? rows[0].localCurrency), netSpending) : null,
   }));
 }
 
-export function computeTotalSpend(transactions: TransactionLike[]): number {
-  return transactions.reduce((sum, t) => sum + Math.abs(t.amount), 0);
+export function prepareCardSpend(transactions: Transaction[], base?: Currency) {
+  const rows = filterCCSpendTransactions(transactions);
+  const readiness = transactionMoney(rows, base ?? rows[0]?.localCurrency);
+  return { rows, readiness, total: sumChecked(rows, readiness, netSpending) };
 }

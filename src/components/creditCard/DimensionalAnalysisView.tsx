@@ -10,93 +10,65 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Button } from "@/components/ui/button";
-import { PieChart, BarChart3, TableIcon } from "lucide-react";
-import { useTransactionStore } from "@/lib/store/transactionStore";
-import { useCreditCardStore } from "@/lib/store/creditCardStore";
+import { BarChart3, ChevronDown, ChevronUp, TableIcon } from "lucide-react";
 import { useSettingsStore } from "@/lib/store/settingsStore";
-import { formatCurrency } from "@/lib/currencyFormatter";
-import {
-  GroupingDimension,
-  groupTransactions,
-  GroupedSpending,
-} from "@/lib/creditCard/dimensionalAnalysis";
-import { SpendingPieChart } from "./SpendingPieChart";
+import type { GroupingDimension } from '@/lib/creditCard/dimensionalAnalysis';
+import type { Transaction } from '@/types';
 import { SpendingBarChart } from "./SpendingBarChart";
-import {
-  Table,
-  TableBody,
-  TableCell,
-  TableHead,
-  TableHeader,
-  TableRow,
-} from "@/components/ui/table";
-import { Progress } from "@/components/ui/progress";
+import { SpendingAnalysisTable } from './SpendingAnalysisTable';
+import { prepareSpendingGroups } from './spendingMoney';
+import { formatCheckedMoney } from '@/lib/analytics/monetaryPresentation';
+import { MonetaryNotice } from '@/components/shared/MonetaryNotice';
+import { CountrySpendingBreakdown } from './CountrySpendingBreakdown';
 
+const DEFAULT_MERCHANT_LIMIT = 10;
 const DIMENSIONS: { value: GroupingDimension; label: string }[] = [
   { value: "category", label: "Category" },
-  { value: "card", label: "Card" },
-  { value: "amountRange", label: "Amount Range" },
-  { value: "country", label: "India vs International" },
-  { value: "cardHolder", label: "Card Holder" },
+  { value: "merchant", label: "Merchant" },
+  { value: "country", label: "Domestic / International" },
 ];
 
 /**
  * Dimensional Analysis View
  *
- * Allows users to analyze spending by different dimensions:
- * - Category
- * - Card
- * - Amount Range
- * - Country (India vs International)
- * - Card Holder (Primary vs Addon)
- *
- * Supports pie chart, bar chart, and table views.
+ * One breakdown surface for the calendar records selected in Spending.
+ * General cashback stays separate rather than implying a purchase attribution.
  */
-export function DimensionalAnalysisView() {
-  const transactions = useTransactionStore((state) => state.transactions);
-  const getAllUniqueCards = useCreditCardStore((state) => state.getAllUniqueCards);
-  const currency = useSettingsStore((state) => state.currency);
-
-  const hasCCData = useMemo(() => getAllUniqueCards().length > 0, [getAllUniqueCards]);
-
+export function DimensionalAnalysisView({ transactions, periodLabel }: { transactions: Transaction[]; periodLabel: string }) {
+  const baseCurrency = useSettingsStore((state) => state.currency);
   const [dimension, setDimension] = useState<GroupingDimension>("category");
-  const [viewType, setViewType] = useState<"pie" | "bar" | "table">("pie");
-
-  // Filter to only CC transactions for CC analysis
-  const ccTransactions = useMemo(() => {
-    if (!hasCCData) return [];
-    return transactions.filter((t) => t.sourceType === "credit_card");
-  }, [transactions, hasCCData]);
-
-  const groupedData: GroupedSpending[] = useMemo(() => {
-    if (!hasCCData) return [];
-    return groupTransactions(ccTransactions, dimension);
-  }, [ccTransactions, dimension, hasCCData]);
-
-  const total = useMemo(() => {
-    return groupedData.reduce((sum, g) => sum + g.amount, 0);
-  }, [groupedData]);
-
-  // Don't show if no CC data
-  if (!hasCCData) {
-    return null;
-  }
+  const [viewType, setViewType] = useState<"bar" | "table">("bar");
+  const [showAllMerchants, setShowAllMerchants] = useState(false);
+  const prepared = useMemo(() => prepareSpendingGroups(transactions, dimension, baseCurrency),
+    [transactions, dimension, baseCurrency]);
+  const { groups: rows, currency, netReadiness, cashbackCount, cashbackReadiness, cashback,
+    groupedTotal, total, groupedCount } = prepared;
+  const chartRows = useMemo(() => {
+    if (dimension !== 'merchant') return rows;
+    const ranked = [...rows].sort((a, b) => Math.abs(b.amount) - Math.abs(a.amount) || a.key.localeCompare(b.key));
+    return showAllMerchants ? ranked : ranked.slice(0, DEFAULT_MERCHANT_LIMIT);
+  }, [rows, dimension, showAllMerchants]);
 
   return (
-    <Card>
-      <CardHeader className="pb-2">
-        <div className="flex items-center justify-between">
-          <CardTitle className="flex items-center gap-2 text-base">
-            <PieChart className="w-4 h-4 text-primary" />
-            Spending Analysis
-          </CardTitle>
-          <div className="flex items-center gap-2">
+    <Card className="min-w-0">
+      <CardHeader className="min-w-0 pb-2">
+        <div className="flex min-w-0 max-w-full flex-wrap items-start justify-between gap-4">
+          <div className="min-w-0 max-w-full">
+            <CardTitle className="flex flex-wrap items-center gap-2 text-base">
+              <BarChart3 className="w-4 h-4 text-primary" />
+              Spending Breakdown
+            </CardTitle>
+            <p className="mt-2 text-sm text-muted-foreground">{periodLabel || 'No dated card transactions available'}</p>
+          </div>
+          <div className="flex min-w-0 max-w-full flex-wrap items-end gap-3">
             {/* Dimension Selector */}
+            <div className="min-w-0 max-w-full space-y-1">
+            <p className="text-sm text-muted-foreground">Group by</p>
             <Select
               value={dimension}
               onValueChange={(v) => setDimension(v as GroupingDimension)}
             >
-              <SelectTrigger className="w-[150px] h-8 text-xs">
+              <SelectTrigger aria-label="Group by" className="min-h-11 w-[220px] max-w-full">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
@@ -107,107 +79,63 @@ export function DimensionalAnalysisView() {
                 ))}
               </SelectContent>
             </Select>
+            </div>
 
             {/* View Type Toggle */}
-            <div className="flex border rounded-md">
-              <Button
-                variant={viewType === "pie" ? "default" : "ghost"}
-                size="icon"
-                className="h-8 w-8 rounded-r-none"
-                onClick={() => setViewType("pie")}
-              >
-                <PieChart className="w-4 h-4" />
-              </Button>
+            <div className="min-w-0 max-w-full space-y-1">
+            <p id="spending-visualization-label" className="text-sm text-muted-foreground">Visualization</p>
+            <div role="group" aria-labelledby="spending-visualization-label" className="flex min-h-11 max-w-full flex-wrap rounded-md border p-1">
               <Button
                 variant={viewType === "bar" ? "default" : "ghost"}
-                size="icon"
-                className="h-8 w-8 rounded-none border-x"
+                aria-pressed={viewType === 'bar'}
+                className="h-auto min-h-8 max-w-full gap-2 py-1 whitespace-normal"
                 onClick={() => setViewType("bar")}
               >
-                <BarChart3 className="w-4 h-4" />
+                <BarChart3 aria-hidden="true" className="w-4 h-4" /> Bar chart
               </Button>
               <Button
                 variant={viewType === "table" ? "default" : "ghost"}
-                size="icon"
-                className="h-8 w-8 rounded-l-none"
+                aria-pressed={viewType === 'table'}
+                className="h-auto min-h-8 max-w-full gap-2 py-1 whitespace-normal"
                 onClick={() => setViewType("table")}
               >
-                <TableIcon className="w-4 h-4" />
+                <TableIcon aria-hidden="true" className="w-4 h-4" /> Table
               </Button>
+            </div>
             </div>
           </div>
         </div>
       </CardHeader>
-      <CardContent>
-        {/* Total */}
-        <div className="flex items-center justify-between mb-4 pb-2 border-b">
-          <span className="text-sm text-muted-foreground">Total Spending</span>
-          <span className="font-mono font-semibold">
-            {formatCurrency(total, currency)}
-          </span>
+      <CardContent className="min-w-0 space-y-4">
+        <p className="text-sm text-muted-foreground">{groupedCount} grouped transaction{groupedCount === 1 ? '' : 's'} · Payments excluded</p>
+        <div className="flex h-80 min-w-0 flex-col gap-2">
+          {viewType === 'bar' && dimension === 'merchant' && rows.length > 0 && prepared.readiness.status !== 'blocked' && (
+            <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 text-sm text-muted-foreground">
+              <span>Showing {chartRows.length} of {rows.length} merchants · Largest absolute net amounts</span>
+              {rows.length > DEFAULT_MERCHANT_LIMIT && <Button variant="outline" size="sm" className="cursor-pointer text-foreground" aria-expanded={showAllMerchants} onClick={() => setShowAllMerchants(value => !value)}>
+                {showAllMerchants ? 'Show top 10' : 'Show all merchants'}
+                {showAllMerchants ? <ChevronUp aria-hidden="true" className="size-4" /> : <ChevronDown aria-hidden="true" className="size-4" />}
+              </Button>}
+            </div>
+          )}
+          {dimension === 'country' ? <CountrySpendingBreakdown transactions={transactions}
+            domestic={rows.find(row => row.key === 'Domestic')}
+            domesticReadiness={prepared.states.get('Domestic') ?? { status: 'empty' }}
+            readiness={prepared.readiness} base={baseCurrency} view={viewType} /> : <>
+          {viewType === "bar" && (prepared.readiness.status === 'blocked'
+            ? <MonetaryNotice readiness={prepared.readiness} />
+            : <SpendingBarChart data={chartRows} currency={currency} limitLabelWidth={dimension === 'merchant'} className="min-h-0 flex-1" />)}
+          {viewType === "table" && <SpendingAnalysisTable key={dimension} data={rows} currency={currency} moneyStates={prepared.states} className="h-full" />}
+          </>}
         </div>
-
-        {/* Chart Views */}
-        {viewType === "pie" && (
-          <SpendingPieChart data={groupedData} doughnut />
-        )}
-
-        {viewType === "bar" && (
-          <SpendingBarChart data={groupedData} horizontal />
-        )}
-
-        {viewType === "table" && (
-          <div className="rounded-lg border">
-            <Table>
-              <TableHeader>
-                <TableRow>
-                  <TableHead>Group</TableHead>
-                  <TableHead className="text-right">Amount</TableHead>
-                  <TableHead className="text-right">Transactions</TableHead>
-                  <TableHead className="w-[150px]">Share</TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {groupedData.length === 0 ? (
-                  <TableRow>
-                    <TableCell colSpan={4} className="text-center text-muted-foreground">
-                      No data to display
-                    </TableCell>
-                  </TableRow>
-                ) : (
-                  groupedData.map((item) => (
-                    <TableRow key={item.key}>
-                      <TableCell className="flex items-center gap-2">
-                        <div
-                          className="w-3 h-3 rounded"
-                          style={{ backgroundColor: item.color }}
-                        />
-                        {item.label}
-                      </TableCell>
-                      <TableCell className="text-right font-mono">
-                        {formatCurrency(item.amount, currency)}
-                      </TableCell>
-                      <TableCell className="text-right">
-                        {item.transactionCount}
-                      </TableCell>
-                      <TableCell>
-                        <div className="flex items-center gap-2">
-                          <Progress
-                            value={item.percentage}
-                            className="h-2 flex-1"
-                          />
-                          <span className="text-xs text-muted-foreground w-10 text-right">
-                            {item.percentage.toFixed(1)}%
-                          </span>
-                        </div>
-                      </TableCell>
-                    </TableRow>
-                  ))
-                )}
-              </TableBody>
-            </Table>
-          </div>
-        )}
+        <dl aria-label="Analysis reconciliation" className="space-y-3 rounded-lg border bg-muted/20 p-4 text-sm [overflow-wrap:anywhere]">
+          <div className="flex flex-wrap justify-between gap-x-4 gap-y-1"><dt>Grouped spending after refunds{dimension === 'merchant' && <span className="text-muted-foreground"> · All merchants</span>}</dt><dd className="font-mono tabular-nums">{rows.length ? formatCheckedMoney(groupedTotal, prepared.readiness, baseCurrency) : 'No recorded grouped spending'}</dd></div>
+          <MonetaryNotice readiness={prepared.readiness} />
+          {cashbackCount > 0 && <div className="flex flex-wrap justify-between gap-2"><dt>Cashback deduction <span className="text-muted-foreground">· {cashbackCount} transaction{cashbackCount === 1 ? '' : 's'}, not allocated to groups</span></dt><dd className="font-mono tabular-nums">{formatCheckedMoney(cashback, cashbackReadiness, baseCurrency)}</dd></div>}
+          <MonetaryNotice readiness={cashbackReadiness} />
+          <div className="flex flex-wrap justify-between gap-x-4 gap-y-1 border-t pt-3 font-semibold"><dt>Net card spending</dt><dd className="font-mono tabular-nums">{netReadiness.status !== 'empty' ? formatCheckedMoney(total, netReadiness, baseCurrency) : 'No spending recorded'}</dd></div>
+          <MonetaryNotice readiness={netReadiness} />
+        </dl>
       </CardContent>
     </Card>
   );

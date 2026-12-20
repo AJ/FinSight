@@ -18,7 +18,8 @@ const row = (amount: number, type: 'debit' | 'credit' = 'debit', subtype = 'purc
     sourceType: SourceType.CreditCard }).cloneWith({ cardIssuer: 'Issuer', cardLastFour: '1234' });
 const fixture = () => [
   ...Array.from({ length: 5 }, () => row(1600)),
-  ...Array.from({ length: 3 }, () => row(5000 / 3, 'debit', 'purchase', 'shopping')),
+  // Split ₹5,000 into actual billed amounts. Three rounded thirds add an extra paisa.
+  ...[1666.67, 1666.67, 1666.66].map(amount => row(amount, 'debit', 'purchase', 'shopping')),
   row(200, 'debit', 'charge', 'fees'), row(200, 'credit', 'refund', 'shopping'),
   row(300, 'credit', 'rewards', 'cashback'), row(10000, 'credit', 'debt', 'cc_bill_payment'),
   row(50, 'credit', 'adjustment', 'adjustment'),
@@ -46,14 +47,14 @@ function Harness() {
 describe('card activity details accounting and boundaries', () => {
   it('keeps payments and adjustments in activity, not spending, and reconciles every row', () => {
     const [card] = buildCardDetails(fixture(), period, currency);
-    expect(card.amount).toBeCloseTo(12700);
+    expect(card.amount).toBe(12700);
     expect(card.cashback).toBe(300);
     expect(card.transactionCount).toBe(11);
     expect(card.activity.count).toBe(13);
     expect(card.activity.totalDebits).toBeCloseTo(13200);
     expect(card.activity.totalCredits).toBe(10550);
     expect(card.categories.find(category => category.id === 'groceries')?.amount).toBe(8000);
-    expect(card.categories.find(category => category.id === 'shopping')?.amount).toBeCloseTo(4800);
+    expect(card.categories.find(category => category.id === 'shopping')?.amount).toBe(4800);
     expect(card.activity.debits.bankCharges).toEqual({ amount: 200, count: 1 });
     for (const groups of [card.activity.debits, card.activity.credits]) {
       expect(Object.values(groups).reduce((sum, group) => sum + group.count, 0))

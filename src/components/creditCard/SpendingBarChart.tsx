@@ -7,23 +7,22 @@ import {
   CategoryScale,
   LinearScale,
   BarElement,
-  Title,
   Tooltip,
-  Legend,
   ChartOptions,
 } from "chart.js";
 import { GroupedSpending } from "@/lib/creditCard/dimensionalAnalysis";
+import type { Currency } from '@/types';
 import { useSettingsStore } from "@/lib/store/settingsStore";
 import { formatCurrency } from "@/lib/currencyFormatter";
+import { cn } from '@/lib/utils';
 
-ChartJS.register(CategoryScale, LinearScale, BarElement, Title, Tooltip, Legend);
+ChartJS.register(CategoryScale, LinearScale, BarElement, Tooltip);
 
 interface SpendingBarChartProps {
   data: GroupedSpending[];
-  title?: string;
-  horizontal?: boolean;
-  showPercentage?: boolean;
-  maxItems?: number;
+  className?: string;
+  limitLabelWidth?: boolean;
+  currency?: Currency;
 }
 
 /**
@@ -33,110 +32,113 @@ interface SpendingBarChartProps {
  */
 export function SpendingBarChart({
   data,
-  title,
-  horizontal = false,
-  showPercentage = false,
-  maxItems = 10,
+  className,
+  limitLabelWidth = false,
+  currency: suppliedCurrency,
 }: SpendingBarChartProps) {
-  const currency = useSettingsStore((state) => state.currency);
+  const baseCurrency = useSettingsStore((state) => state.currency);
+  const currency = suppliedCurrency ?? baseCurrency;
 
-  const displayData = useMemo(() => {
-    return data.slice(0, maxItems);
-  }, [data, maxItems]);
 
   const chartData = useMemo(() => {
     return {
-      labels: displayData.map((d) =>
-        d.label.length > 20 ? d.label.substring(0, 20) + "..." : d.label
-      ),
+      labels: data.map((d) => d.label),
       datasets: [
         {
-          label: "Spending",
-          data: displayData.map((d) => (showPercentage ? d.percentage : d.amount)),
-          backgroundColor: displayData.map((d) => d.color || "#6b7280"),
-          borderColor: displayData.map((d) => d.color || "#6b7280"),
+          label: "Net spending after refunds",
+          data: data.map((d) => d.amount),
+          backgroundColor: data.map((d) => d.color || "#6b7280"),
+          borderColor: data.map((d) => d.color || "#6b7280"),
           borderWidth: 0,
           borderRadius: 4,
+          maxBarThickness: 28,
         },
       ],
     };
-  }, [displayData, showPercentage]);
+  }, [data]);
 
   const options: ChartOptions<"bar"> = useMemo(() => {
     return {
-      indexAxis: horizontal ? "y" : "x",
+      indexAxis: "y",
       responsive: true,
       maintainAspectRatio: false,
+      animation: false,
+      color: '#a8a29e',
+      interaction: { mode: 'nearest', axis: 'y', intersect: false },
       plugins: {
         legend: {
           display: false,
         },
-        title: {
-          display: !!title,
-          text: title,
-          font: {
-            size: 14,
-          },
-        },
         tooltip: {
           callbacks: {
             label: (context) => {
-              const item = displayData[context.dataIndex];
+              const item = data[context.dataIndex];
               if (!item) return "";
-              if (showPercentage) {
-                return ` ${item.percentage.toFixed(1)}% (${formatCurrency(item.amount, currency)})`;
-              }
-              return ` ${formatCurrency(item.amount, currency)} (${item.percentage.toFixed(1)}%)`;
+              return ` ${formatCurrency(item.amount, currency)}${item.percentage === null ? '' : ` (${item.percentage.toFixed(1)}%)`}`;
             },
           },
         },
       },
       scales: {
         x: {
-          display: !horizontal,
+          display: true,
+          type: 'linear',
+          beginAtZero: true,
           grid: {
-            display: false,
+            display: true,
+            color: context => context.tick.value === 0 ? '#a8a29e' : '#44403c',
           },
           ticks: {
-            maxRotation: 45,
-            minRotation: 45,
+            maxRotation: 0,
+            minRotation: 0,
+            callback: value => formatCurrency(Number(value), currency),
             font: {
-              size: 10,
+              size: 14,
             },
           },
         },
         y: {
-          display: horizontal,
+          display: true,
+          type: 'category',
+          beginAtZero: true,
+          afterFit: limitLabelWidth ? scale => {
+            scale.width = Math.min(scale.width, 200, Math.max(72, scale.chart.width * 0.3));
+          } : undefined,
           grid: {
             display: false,
           },
           ticks: {
-            callback: (value) => {
-              if (showPercentage) {
-                return `${value}%`;
-              }
-              return formatCurrency(value as number, currency);
+            callback: function (value) {
+              const label = this.getLabelForValue(Number(value));
+              if (!limitLabelWidth) return label;
+              const availableWidth = Math.min(200, Math.max(72, this.chart.width * 0.3)) - 16;
+              if (this.ctx.measureText(label).width <= availableWidth) return label;
+              let shortened = label;
+              while (shortened.length > 0 && this.ctx.measureText(`${shortened}…`).width > availableWidth) shortened = shortened.slice(0, -1);
+              return `${shortened}…`;
             },
             font: {
-              size: 10,
+              size: 14,
             },
           },
         },
       },
     };
-  }, [horizontal, title, showPercentage, currency, displayData]);
+  }, [currency, data, limitLabelWidth]);
 
   if (data.length === 0) {
     return (
-      <div className="flex items-center justify-center h-[200px] text-muted-foreground">
-        No data to display
+      <div className={cn("flex items-center justify-center h-[200px] text-muted-foreground", className)}>
+        No grouped spending in this period
       </div>
     );
   }
 
   return (
-    <div className="h-[300px]">
-      <Bar data={chartData} options={options} />
+    <div role="region" aria-label="Spending analysis chart" tabIndex={0} className={cn("max-h-96 overflow-auto rounded focus-visible:outline-2 focus-visible:outline-ring", className)}>
+      <div style={{ height: Math.max(280, data.length * 44 + 48) }}>
+        <Bar role="img" aria-label="Net spending by group; use Table for amounts and transaction counts" data={chartData} options={options} />
+      </div>
     </div>
   );
 }

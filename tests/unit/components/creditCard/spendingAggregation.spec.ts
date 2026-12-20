@@ -1,281 +1,148 @@
 import { describe, it, expect } from 'vitest';
-import {
-  filterCCSpendTransactions,
-  aggregateByCategory,
-  aggregateByCard,
-  extractMerchantName,
-  aggregateByMerchant,
-  computeMonthlyTrend,
-  computeTotalSpend,
-  COLORS,
-  type TransactionLike,
+import { makeTransaction, makeCategory } from '@tests/unit/factories';
+import { SourceType } from '@/types';
+import { aggregateByCard,
+  computeMonthlyTrend, prepareCardSpend, filterCCSpendTransactions,
 } from '@/components/creditCard/spendingAggregation';
 
-function txn(overrides: Partial<TransactionLike> & { date: Date | string }): TransactionLike {
-  return {
-    sourceType: 'credit_card',
-    isDebit: true,
-    amount: 100,
-    description: 'AMAZON RETAIL PVT LTD',
-    cardIssuer: 'HDFC',
-    cardLastFour: '1234',
-    category: { id: 'shopping' },
-    ...overrides,
-  };
+import { prepareSpendingGroups } from '@/components/creditCard/spendingMoney';
+const base = { code: 'INR', symbol: '₹', name: 'Indian Rupee' };
+const categoriesOf = (rows: ReturnType<typeof row>[]) => prepareSpendingGroups(rows, 'category', base).groups;
+const merchantsOf = (rows: ReturnType<typeof row>[]) => prepareSpendingGroups(rows, 'merchant', base).groups;
+function row(amount: number, subtype = 'purchase', category = 'shopping', description = 'Merchant') {
+  return makeTransaction({ amount, transactionSubType: subtype, category: makeCategory(category),
+    type: ['refund', 'rewards', 'debt'].includes(subtype) ? 'credit' : 'debit',
+    sourceType: SourceType.CreditCard, description, date: new Date(2025, 4, 10) });
+}
+function card(transaction: ReturnType<typeof row>, issuer: string, lastFour: string) {
+  Object.defineProperties(transaction, { cardIssuer: { value: issuer }, cardLastFour: { value: lastFour } });
+  return transaction;
 }
 
-const mockCategoryDisplay = (catId: string) => ({
-  name: catId === 'shopping' ? 'Shopping' : catId === 'dining' ? 'Dining' : catId,
-  color: '#3b82f6',
-});
-
-describe('filterCCSpendTransactions', () => {
-  it('keeps only CC debit transactions', () => {
-    const txns = [
-      txn({ date: '2025-01-15', sourceType: 'credit_card', isDebit: true, amount: 100 }),
-      txn({ date: '2025-01-15', sourceType: 'credit_card', isDebit: false, amount: 50 }),
-      txn({ date: '2025-01-15', sourceType: 'bank', isDebit: true, amount: 200 }),
-    ];
-
-    const result = filterCCSpendTransactions(txns);
-    expect(result).toHaveLength(1);
-    expect(result[0].amount).toBe(100);
+describe('credit-card spending through real transaction routing', () => {
+  it('reconciles purchases, refunds and cashback without counting payment, bank, transfer or adjustment', () => {
+    const transactions = [row(1000), row(200, 'refund'), row(500, 'purchase', 'dining'),
+      row(50, 'rewards', 'cashback'), row(900, 'debt', 'cc_bill_payment'),
+      row(80, 'self_transfer'), row(30, 'adjustment'),
+      makeTransaction({ amount: 777, transactionSubType: 'purchase', sourceType: SourceType.Bank })];
+    const before = transactions.map(t => t.toJSON());
+    expect(filterCCSpendTransactions(transactions)).toHaveLength(4);
+    expect(prepareCardSpend(transactions).total).toBe(1250);
+    const categories = categoriesOf(transactions);
+    expect(categories.map(c => [c.key, c.amount])).toEqual([['shopping', 800], ['dining', 500]]);
+    expect(categories.reduce((sum, c) => sum + c.amount, 0) - 50).toBe(1250);
+    expect(merchantsOf(transactions).reduce((sum, c) => sum + c.amount, 0) - 50).toBe(1250);
+    expect(aggregateByCard(transactions)).toMatchObject([{ label: 'Unknown card', amount: 1250 }]);
+    expect(aggregateByCard(transactions)[0]).toMatchObject({ transactionCount: 4, cashback: 50,
+      categoryBreakdown: { shopping: 800, dining: 500 } });
+    expect(computeMonthlyTrend(transactions, 6, new Date(2025, 5, 15))[4].amount).toBe(1250);
+    expect(transactions.map(t => t.toJSON())).toEqual(before);
   });
 
-  it('returns empty for no CC transactions', () => {
-    const txns = [
-      txn({ date: '2025-01-15', sourceType: 'bank', isDebit: true, amount: 100 }),
-    ];
-
-    expect(filterCCSpendTransactions(txns)).toHaveLength(0);
+  it('retains refund-only and zero groups, with no fabricated percentage or lost remainder', () => {
+    const transactions = [row(100), row(50, 'purchase', 'dining'),
+      row(70, 'refund', 'travel', 'Refund merchant'), row(0, 'purchase', 'other', 'Zero merchant')];
+    const categories = categoriesOf(transactions);
+    expect(categories.map(c => [c.key, c.amount])).toEqual([
+      ['shopping', 100], ['dining', 50], ['other', 0], ['travel', -70],
+    ]);
+    expect(categories.find(c => c.key === 'travel')?.percentage).toBeNull();
+    expect(categories.reduce((sum, c) => sum + c.amount, 0)).toBe(80);
+    const merchants = merchantsOf(transactions);
+    expect(merchants.reduce((sum, c) => sum + c.amount, 0)).toBe(80);
+    expect(merchants.reduce((sum, c) => sum + c.transactionCount, 0)).toBe(4);
+    expect(merchants).toContainEqual(expect.objectContaining({ label: 'Refund merchant', amount: -70, transactionCount: 1 }));
   });
-});
 
-describe('aggregateByCategory', () => {
-  it('groups by category and computes percentages', () => {
-    const txns = [
-      txn({ date: '2025-01-15', category: { id: 'shopping' }, amount: 300 }),
-      txn({ date: '2025-01-15', category: { id: 'shopping' }, amount: 200 }),
-      txn({ date: '2025-01-15', category: { id: 'dining' }, amount: 500 }),
-    ];
+  it('keeps every positive category and merchant amount and count', () => {
+    const transactions = Array.from({ length: 9 }, (_, i) => row(i + 1, 'purchase', 'shopping', 'Merchant ' + i));
+    const merchants = merchantsOf(transactions);
+    expect(merchants).toHaveLength(9);
+    expect(merchants.reduce((sum, m) => sum + m.amount, 0)).toBe(45);
+    expect(merchants.reduce((sum, m) => sum + m.transactionCount, 0)).toBe(9);
+    const categories = categoriesOf([row(8), row(7, 'purchase', 'dining'), row(6, 'purchase', 'travel')]);
+    expect(categories.reduce((sum, c) => sum + c.amount, 0)).toBe(21);
+  });
 
-    const result = aggregateByCategory(txns, mockCategoryDisplay);
-    expect(result).toHaveLength(2);
-    // Both sum to 500, so order depends on insertion
-    const ids = result.map((r) => r.id);
-    expect(ids).toContain('dining');
-    expect(ids).toContain('shopping');
-    for (const r of result) {
-      expect(r.value).toBe(500);
-      expect(r.percentage).toBe(50);
+  it('keeps the card, merchant, category and monthly totals equal after fractional refunds and cashback', () => {
+    const rows = [row(0.1), row(0.2), row(0.29, 'refund'), row(0.01, 'rewards', 'cashback')];
+    for (const order of [rows, [...rows].reverse()]) {
+      expect(aggregateByCard(order)).toMatchObject([{ amount: 0, percentage: null, categoryBreakdown: { shopping: 0.01 } }]);
+      expect(computeMonthlyTrend(order, 1, new Date(2025, 4, 31))[0].amount).toBe(0);
+      for (const dimension of ['merchant', 'category', 'country'] as const) {
+        expect(prepareSpendingGroups(order, dimension, base)).toMatchObject({
+          groupedTotal: 0.01, cashback: 0.01, total: 0, groups: [{ amount: 0.01, transactionCount: 3 }],
+        });
+      }
     }
   });
 
-  it('handles uncategorized transactions', () => {
-    const txns = [
-      txn({ date: '2025-01-15', category: null, amount: 100 }),
+  it('includes cashback by card while preserving unknown cards and negative totals', () => {
+    const transactions = [card(row(100), 'Issuer One', '1234'),
+      card(row(150, 'refund'), 'Issuer One', '1234'),
+      card(row(200), 'Issuer Two', '1234'), card(row(20, 'rewards', 'cashback'), 'Issuer Two', '1234'), row(30)];
+    const cards = aggregateByCard(transactions);
+    expect(cards.map(c => [c.label, c.amount])).toEqual([
+      ['Issuer Two ****1234', 180], ['Unknown card', 30], ['Issuer One ****1234', -50],
+    ]);
+    expect(cards.every(c => c.percentage === null)).toBe(true);
+    expect(cards.reduce((sum, c) => sum + c.amount, 0)).toBe(prepareCardSpend(transactions).total);
+    expect(aggregateByCard([...transactions].reverse())).toEqual(cards);
+  });
+
+  it('does not confuse negative stored amount with transaction direction or infer from description', () => {
+    expect(prepareCardSpend([row(-200, 'purchase', 'shopping', 'REFUND'),
+      row(-50, 'refund', 'shopping', 'PURCHASE')]).total).toBe(150);
+    const unclassified = row(123);
+    Object.defineProperty(unclassified, 'transactionSubType', { value: undefined });
+    expect(filterCCSpendTransactions([unclassified])).toEqual([]);
+    expect(prepareCardSpend([unclassified]).total).toBe(0);
+  });
+
+  it('keeps refunds and cashback in their transaction month, excluding outside and invalid dates', () => {
+    const transactions = [row(100), row(150, 'refund'), row(10, 'rewards', 'cashback')];
+    const outside = row(999);
+    Object.defineProperty(outside, 'date', { value: new Date(2024, 0, 1) });
+    const invalid = row(888);
+    Object.defineProperty(invalid, 'date', { value: new Date(NaN) });
+    const months = computeMonthlyTrend([...transactions, outside, invalid], 6, new Date(2025, 5, 15));
+    expect(months).toHaveLength(6);
+    expect(months[4].amount).toBe(-60);
+    expect(months.filter((_, i) => i !== 4).every(m => m.amount === null)).toBe(true);
+  });
+
+  it('handles empty, zero and cashback-only data without invented category attribution', () => {
+    expect(prepareCardSpend([]).total).toBe(0);
+    expect(categoriesOf([])).toEqual([]);
+    expect(merchantsOf([])).toEqual([]);
+    expect(aggregateByCard([row(0)])[0].percentage).toBeNull();
+    expect(prepareCardSpend([row(20, 'rewards', 'cashback')]).total).toBe(-20);
+    expect(categoriesOf([row(20, 'rewards', 'cashback')])).toEqual([]);
+    expect(merchantsOf([row(20, 'rewards', 'cashback')])).toEqual([]);
+  });
+
+  it('uses full merchant or description without shortening the grouping identity', () => {
+    expect(merchantsOf([row(10, 'purchase', 'shopping', 'AMAZON RETAIL PVT LTD')])[0].label).toBe('AMAZON RETAIL PVT LTD');
+    expect(merchantsOf([makeTransaction({ description: 'APPLETON HOTEL REF:123456', merchant: 'APPLETON HOTEL',
+      amount: 10, transactionSubType: 'purchase', sourceType: SourceType.CreditCard })])[0].label).toBe('APPLETON HOTEL');
+    // Defensive legacy-state case; normal extraction forbids blank descriptions.
+    expect(merchantsOf([row(10, 'purchase', 'shopping').cloneWith({ description: '' })])).toEqual([
+      expect.objectContaining({ label: 'Unknown', transactionCount: 1, amount: 10 }),
+    ]);
+  });
+
+  it('groups supplied merchants across references while retaining distinct full names and meaningful numbers', () => {
+    const transactions = [
+      makeTransaction({ description: 'Cafe Example REF:123456', merchant: 'Cafe Example', amount: 100, sourceType: SourceType.CreditCard, transactionSubType: 'purchase' }),
+      makeTransaction({ description: 'Cafe Example REF:654321', merchant: 'cafe   example', amount: 20, type: 'credit', sourceType: SourceType.CreditCard, transactionSubType: 'refund' }),
+      makeTransaction({ description: 'Cafe Example Other Business', merchant: 'Cafe Example Other Business', amount: 50, sourceType: SourceType.CreditCard, transactionSubType: 'purchase' }),
+      row(30, 'purchase', 'shopping', 'Cafe Example 123456'),
+      row(40, 'purchase', 'shopping', 'Cafe Example 654321'),
     ];
-
-    const result = aggregateByCategory(txns, mockCategoryDisplay);
-    expect(result).toHaveLength(1);
-    expect(result[0].id).toBe('uncategorized');
-  });
-
-  it('respects limit parameter', () => {
-    const txns = Array.from({ length: 10 }, (_, i) =>
-      txn({ date: '2025-01-15', category: { id: `cat-${i}` }, amount: 100 + i }),
-    );
-
-    const result = aggregateByCategory(txns, mockCategoryDisplay, 3);
-    expect(result).toHaveLength(3);
-  });
-
-  it('returns 0 percentage when total is zero', () => {
-    const result = aggregateByCategory([], mockCategoryDisplay);
-    expect(result).toHaveLength(0);
-  });
-
-  it('returns 0 percentage when all amounts are zero', () => {
-    const txns = [
-      txn({ date: '2025-01-15', category: { id: 'shopping' }, amount: 0 }),
-    ];
-
-    const result = aggregateByCategory(txns, mockCategoryDisplay);
-    expect(result).toHaveLength(1);
-    expect(result[0].percentage).toBe(0);
-    expect(result[0].value).toBe(0);
-  });
-});
-
-describe('aggregateByCard', () => {
-  it('groups by card and computes percentages', () => {
-    const txns = [
-      txn({ date: '2025-01-15', cardIssuer: 'HDFC', cardLastFour: '1234', amount: 300 }),
-      txn({ date: '2025-01-15', cardIssuer: 'HDFC', cardLastFour: '1234', amount: 200 }),
-      txn({ date: '2025-01-15', cardIssuer: 'SBI', cardLastFour: '5678', amount: 500 }),
-    ];
-
-    const result = aggregateByCard(txns);
-    expect(result).toHaveLength(2);
-    const keys = result.map((r) => r.key);
-    expect(keys).toContain('SBI-5678');
-    expect(keys).toContain('HDFC-1234');
-    // Both sum to 500
-    for (const r of result) {
-      expect(r.percentage).toBe(50);
-    }
-  });
-
-  it('skips transactions without card info', () => {
-    const txns = [
-      txn({ date: '2025-01-15', cardIssuer: undefined, cardLastFour: undefined, amount: 100 }),
-      txn({ date: '2025-01-15', cardIssuer: 'HDFC', cardLastFour: '1234', amount: 200 }),
-    ];
-
-    const result = aggregateByCard(txns);
-    expect(result).toHaveLength(1);
-  });
-
-  it('formats label as first word of issuer plus lastFour', () => {
-    const txns = [
-      txn({ date: '2025-01-15', cardIssuer: 'HDFC Bank Premium', cardLastFour: '9999', amount: 100 }),
-    ];
-
-    const result = aggregateByCard(txns);
-    expect(result[0].label).toBe('HDFC ****9999');
-  });
-
-  it('returns 0 percentage when all amounts are zero', () => {
-    const txns = [
-      txn({ date: '2025-01-15', cardIssuer: 'HDFC', cardLastFour: '1234', amount: 0 }),
-    ];
-
-    const result = aggregateByCard(txns);
-    expect(result).toHaveLength(1);
-    expect(result[0].percentage).toBe(0);
-    expect(result[0].amount).toBe(0);
-  });
-});
-
-describe('extractMerchantName', () => {
-  it('takes first two words up to 20 chars', () => {
-    expect(extractMerchantName('AMAZON RETAIL PVT LTD')).toBe('AMAZON RETAIL');
-  });
-
-  it('handles single word', () => {
-    expect(extractMerchantName('NETFLIX')).toBe('NETFLIX');
-  });
-
-  it('truncates at 20 chars', () => {
-    expect(extractMerchantName('VERYLONGMERCHANTNAME EXCEEDING LIMIT')).toBe('VERYLONGMERCHANTNAME');
-  });
-
-  it('returns Unknown for empty/undefined', () => {
-    expect(extractMerchantName(undefined)).toBe('Unknown');
-    expect(extractMerchantName('')).toBe('Unknown');
-    expect(extractMerchantName('   ')).toBe('Unknown');
-  });
-});
-
-describe('aggregateByMerchant', () => {
-  it('groups by merchant name and sums amounts', () => {
-    const txns = [
-      txn({ date: '2025-01-15', description: 'AMAZON RETAIL', amount: 300 }),
-      txn({ date: '2025-01-15', description: 'AMAZON RETAIL', amount: 200 }),
-      txn({ date: '2025-01-15', description: 'FLIPKART PVT', amount: 500 }),
-    ];
-
-    const result = aggregateByMerchant(txns);
-    expect(result).toHaveLength(2);
-    const names = result.map((r) => r.name);
-    expect(names).toContain('FLIPKART PVT');
-    expect(names).toContain('AMAZON RETAIL');
-    // Both sum to 500
-    for (const r of result) {
-      expect(r.amount).toBe(500);
-    }
-    // AMAZON has 2 transactions
-    const amazon = result.find((r) => r.name === 'AMAZON RETAIL')!;
-    expect(amazon.count).toBe(2);
-  });
-
-  it('respects limit parameter', () => {
-    const txns = Array.from({ length: 10 }, (_, i) =>
-      txn({ date: '2025-01-15', description: `MERCHANT ${i}`, amount: 100 + i }),
-    );
-
-    const result = aggregateByMerchant(txns, 3);
-    expect(result).toHaveLength(3);
-  });
-});
-
-describe('computeMonthlyTrend', () => {
-  it('initializes last 6 months with zeros', () => {
-    const now = new Date(2025, 5, 15); // Jun 2025
-    const result = computeMonthlyTrend([], 6, now);
-
-    expect(result).toHaveLength(6);
-    expect(result[0].amount).toBe(0);
-    expect(result[5].amount).toBe(0);
-  });
-
-  it('aggregates transactions into correct months', () => {
-    const now = new Date(2025, 5, 15);
-    const txns = [
-      txn({ date: new Date(2025, 4, 10), amount: 100 }), // May
-      txn({ date: new Date(2025, 4, 20), amount: 200 }), // May
-      txn({ date: new Date(2025, 3, 10), amount: 300 }), // Apr
-    ];
-
-    const result = computeMonthlyTrend(txns, 6, now);
-    expect(result[4].amount).toBe(300); // May (index 4 in Jan-Jun)
-    expect(result[3].amount).toBe(300); // Apr
-  });
-
-  it('ignores transactions outside the window', () => {
-    const now = new Date(2025, 5, 15);
-    const txns = [
-      txn({ date: new Date(2024, 0, 10), amount: 9999 }), // Jan 2024, way outside
-    ];
-
-    const result = computeMonthlyTrend(txns, 6, now);
-    expect(result.every((m) => m.amount === 0)).toBe(true);
-  });
-
-  it('uses string dates correctly', () => {
-    const now = new Date(2025, 5, 15);
-    const txns = [
-      txn({ date: '2025-05-10', amount: 500 }),
-    ];
-
-    const result = computeMonthlyTrend(txns, 6, now);
-    expect(result.some((m) => m.amount === 500)).toBe(true);
-  });
-});
-
-describe('computeTotalSpend', () => {
-  it('sums absolute amounts', () => {
-    const txns = [
-      txn({ date: '2025-01-15', amount: 300 }),
-      txn({ date: '2025-01-15', amount: -200 }),
-    ];
-
-    expect(computeTotalSpend(txns)).toBe(500);
-  });
-
-  it('returns 0 for empty array', () => {
-    expect(computeTotalSpend([])).toBe(0);
-  });
-});
-
-describe('COLORS', () => {
-  it('has 6 entries', () => {
-    expect(COLORS).toHaveLength(6);
-  });
-
-  it('contains oklch values', () => {
-    for (const c of COLORS) {
-      expect(c).toMatch(/^oklch\(/);
-    }
+    const merchants = merchantsOf(transactions);
+    expect(merchants).toHaveLength(4);
+    expect(merchants.find(m => m.key === JSON.stringify(['merchant', 'CAFE EXAMPLE']))).toMatchObject({ amount: 80, transactionCount: 2 });
+    expect(merchants.reduce((sum, m) => sum + m.amount, 0)).toBe(prepareCardSpend(transactions).total);
+    expect(merchantsOf([...transactions].reverse())).toEqual(merchants);
   });
 });

@@ -7,10 +7,10 @@ import { Tooltip as InfoTooltip, TooltipContent, TooltipProvider, TooltipTrigger
 import { useSettingsStore } from '@/lib/store/settingsStore';
 import { spendingContributionOf, type Period } from '@/lib/analytics';
 import type { Transaction } from '@/types';
-import { computeTotalSpend } from './spendingAggregation';
+import { prepareCardSpend, sumChecked } from './spendingAggregation';
 import { buildCardDetails } from './cardActivityDetails';
 import { CardActivityDialog } from './CardActivityDialog';
-import { monetaryRows, SPENDING_ROLES, formatCheckedMoney, transactionMoney, moneyIssue } from '@/lib/analytics/monetaryPresentation';
+import { monetaryRows, formatCheckedMoney, transactionMoney, moneyIssue } from '@/lib/analytics/monetaryPresentation';
 
 /** Selected-period spending only; statement balances and due dates are independent. */
 export function CardSpendingBreakdown({ transactions: ccTransactions, activityTransactions, period, periodLabel }: {
@@ -18,15 +18,13 @@ export function CardSpendingBreakdown({ transactions: ccTransactions, activityTr
 }) {
   const currency = useSettingsStore(state => state.currency);
   const cardData = useMemo(() => period ? buildCardDetails(activityTransactions, period, currency) : [], [activityTransactions, period, currency]);
-  const contributors = useMemo(() => monetaryRows(ccTransactions, SPENDING_ROLES), [ccTransactions]);
-  const readiness = useMemo(() => transactionMoney(contributors, currency), [contributors, currency]);
+  const { rows: contributors, readiness, total: totalSpend } = useMemo(
+    () => prepareCardSpend(ccTransactions, currency), [ccTransactions, currency]);
   const money = (amount: number) => formatCheckedMoney(amount, readiness, currency);
-  const totalSpend = useMemo(() => readiness.status === 'blocked' ? NaN : computeTotalSpend(contributors), [contributors, readiness]);
   const cashbackRows = useMemo(() => monetaryRows(contributors, ['cardCashback']), [contributors]);
   const cashbackMoney = useMemo(() => transactionMoney(cashbackRows, currency), [cashbackRows, currency]);
-  const cashback = useMemo(() => cashbackMoney.status === 'blocked' ? NaN : cashbackRows.reduce(
-    (sum, transaction) => sum + spendingContributionOf(transaction).cardCashback, 0,
-  ), [cashbackRows, cashbackMoney]);
+  const cashback = useMemo(() => sumChecked(cashbackRows, cashbackMoney,
+    transaction => spendingContributionOf(transaction).cardCashback), [cashbackRows, cashbackMoney]);
 
   return (
     <Card className="min-w-0 md:max-h-[26rem] lg:h-[26rem]">

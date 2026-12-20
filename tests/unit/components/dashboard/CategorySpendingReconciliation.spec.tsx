@@ -4,7 +4,7 @@ import { CategoryPieChart } from '@/components/dashboard/CategoryPieChart';
 import { makeTransaction, makeCategory } from '@tests/unit/factories';
 import { SourceType } from '@/types';
 import { useSettingsStore } from '@/lib/store/settingsStore';
-import { computeTotalSpend } from '@/components/creditCard/spendingAggregation';
+import { prepareCardSpend } from '@/components/creditCard/spendingAggregation';
 import { buildCategorySpendingSummary, buildPieChartData } from '@/components/dashboard/categoryPieChartData';
 
 vi.mock('react-chartjs-2', () => ({ Pie: ({ data }: { data: { labels: string[]; datasets: { data: number[] }[] } }) =>
@@ -22,7 +22,7 @@ it('reconciles positive categories and card cashback without confusing spending 
   expect(summary.getByText('Card cashback deducted')).toBeTruthy();
   expect(summary.getByText('₹300')).toBeTruthy();
   expect(summary.getByText('₹12,700')).toBeTruthy();
-  expect(computeTotalSpend(rows)).toBe(12700);
+  expect(prepareCardSpend(rows).total).toBe(12700);
   expect(screen.queryByText(/Gross spend per category/i)).toBeNull();
   expect(screen.queryByText(/15 Nov 2025/)).toBeNull();
   expect(screen.queryByText(/All imported dates/)).toBeNull();
