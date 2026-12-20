@@ -1,6 +1,4 @@
-import { Category, CategoryGroup, CategoryType } from '@/models';
-
-const BUDGETABLE_EXTRAS = new Set(['investment', 'other']);
+import { Category, CategoryGroup } from '@/models';
 
 export type DisplayGroup = 'Needs' | 'Wants' | 'Saves';
 
@@ -38,19 +36,9 @@ export function partitionCategories(
 }
 
 export function getBudgetableCategories(): Category[] {
-  const all = Category.getAll();
-  return all.filter(c =>
-    c.type === CategoryType.Expense || BUDGETABLE_EXTRAS.has(c.id)
-  );
+  return Category.getAll().filter((c) => c.budgetable);
 }
 
 export function getBudgetableCategoryIds(): string[] {
   return getBudgetableCategories().map(c => c.id);
-}
-
-export function isBudgetable(categoryId: string): boolean {
-  const all = Category.getAll();
-  const cat = all.find(c => c.id === categoryId);
-  if (!cat) return false;
-  return cat.type === CategoryType.Expense || BUDGETABLE_EXTRAS.has(cat.id);
 }

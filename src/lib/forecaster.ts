@@ -1,91 +1,22 @@
-import { Transaction } from '@/types';
-import { startOfMonth, subMonths, isWithinInterval, format } from 'date-fns';
+import { historyAmount } from '@/lib/budget/historyMoney';
 
-function median(values: number[]): number {
-  if (values.length === 0) return 0;
-  const sorted = [...values].sort((a, b) => a - b);
-  const mid = Math.floor(sorted.length / 2);
-  if (sorted.length % 2 === 0) {
-    return (sorted[mid - 1] + sorted[mid]) / 2;
-  }
-  return sorted[mid];
-}
-
-export function forecastCategorySpending(
-  transactions: Transaction[],
-  categoryId: string,
-  lookbackMonths: number = 3
-): number {
-  const now = new Date();
-  const startDate = startOfMonth(subMonths(now, lookbackMonths));
-
-  const relevantTransactions = transactions.filter((t) => {
-    return (
-      t.category.id === categoryId &&
-      t.isExpense &&
-      isWithinInterval(t.date, { start: startDate, end: now })
-    );
-  });
-
-  if (relevantTransactions.length === 0) {
-    return 0;
-  }
-
-  // Group by month, sum per month
-  const monthlySums: Record<string, number> = {};
-  for (const t of relevantTransactions) {
-    const monthKey = format(t.date, 'yyyy-MM');
-    monthlySums[monthKey] = (monthlySums[monthKey] || 0) + Math.abs(t.amount);
-  }
-
-  return median(Object.values(monthlySums));
-}
-
-export function forecastAllCategories(
-  transactions: Transaction[],
-  categoryIds: string[]
+/** Each category has at most three observed months. Keep the two-month
+ * midpoint in minor units until division so half a unit is not discarded. */
+export function forecastAllBudgetCategories(
+  categoryIds: string[], categories: Map<string, Map<string, bigint>>, scale: number,
 ): Record<string, number> {
-  const forecast: Record<string, number> = {};
-
-  for (const categoryId of categoryIds) {
-    forecast[categoryId] = forecastCategorySpending(transactions, categoryId);
+  const forecasts: Record<string, number> = {};
+  for (const id of categoryIds) {
+    const months = categories.get(id);
+    if (!months?.size) {
+      forecasts[id] = 0;
+      continue;
+    }
+    const values = [...months.values()].sort((a, b) => a < b ? -1 : a > b ? 1 : 0);
+    const middle = Math.floor(values.length / 2);
+    forecasts[id] = values.length % 2 === 0
+      ? historyAmount(values[middle - 1] + values[middle], 2 * scale)
+      : historyAmount(values[middle], scale);
   }
-
-  return forecast;
-}
-
-export function calculateMedianMonthlyIncome(
-  transactions: Transaction[],
-  lookbackMonths: number = 3
-): number {
-  const now = new Date();
-  const startDate = startOfMonth(subMonths(now, lookbackMonths));
-
-  const incomeTransactions = transactions.filter((t) => {
-    return (
-      t.isIncome &&
-      isWithinInterval(t.date, { start: startDate, end: now })
-    );
-  });
-
-  if (incomeTransactions.length === 0) {
-    return 0;
-  }
-
-  // Group by month, sum per month
-  const monthlySums: Record<string, number> = {};
-  for (const t of incomeTransactions) {
-    const monthKey = format(t.date, 'yyyy-MM');
-    monthlySums[monthKey] = (monthlySums[monthKey] || 0) + t.amount;
-  }
-
-  return median(Object.values(monthlySums));
-}
-
-/** @deprecated Use calculateMedianMonthlyIncome instead */
-export function calculateAverageMonthlyIncome(
-  transactions: Transaction[],
-  lookbackMonths: number = 3
-): number {
-  return calculateMedianMonthlyIncome(transactions, lookbackMonths);
+  return forecasts;
 }

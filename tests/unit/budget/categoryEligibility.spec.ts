@@ -1,13 +1,13 @@
 import { describe, it, expect } from 'vitest';
 import '@/lib/categorization/categories';
-import { getBudgetableCategories, getBudgetableCategoryIds, isBudgetable, getCategoryGroup, groupStyles, partitionCategories } from '@/lib/budget/categoryEligibility';
+import { getBudgetableCategories, getBudgetableCategoryIds, getCategoryGroup, groupStyles, partitionCategories } from '@/lib/budget/categoryEligibility';
 
 describe('categoryEligibility', () => {
-  it('returns all expense categories plus investment and other', () => {
+  it('returns budgetable categories (planned spending + investment + other)', () => {
     const cats = getBudgetableCategories();
     const ids = cats.map(c => c.id);
 
-    // Expense categories
+    // Planned-spending categories (spec §5.1)
     expect(ids).toContain('groceries');
     expect(ids).toContain('dining');
     expect(ids).toContain('transportation');
@@ -20,16 +20,19 @@ describe('categoryEligibility', () => {
     expect(ids).toContain('insurance');
     expect(ids).toContain('education');
     expect(ids).toContain('travel');
-    expect(ids).toContain('fees');
-    expect(ids).toContain('taxes');
-    expect(ids).toContain('interest-expense');
 
     // Special inclusions
     expect(ids).toContain('investment');
     expect(ids).toContain('other');
 
+    // Not budgetable under the direct-attribute rule
+    expect(ids).not.toContain('fees');
+    expect(ids).not.toContain('taxes');
+    expect(ids).not.toContain('interest');
+    expect(ids).not.toContain('income');
+
     // Total count
-    expect(ids).toHaveLength(17);
+    expect(ids).toHaveLength(14);
   });
 
   it('excludes income categories', () => {
@@ -43,22 +46,12 @@ describe('categoryEligibility', () => {
     expect(ids).not.toContain('transfer');
   });
 
-  it('isBudgetable returns true for budgetable categories', () => {
-    expect(isBudgetable('groceries')).toBe(true);
-    expect(isBudgetable('investment')).toBe(true);
-    expect(isBudgetable('other')).toBe(true);
-  });
-
-  it('isBudgetable returns false for non-budgetable categories', () => {
-    expect(isBudgetable('income')).toBe(false);
-    expect(isBudgetable('transfer')).toBe(false);
-    expect(isBudgetable('cashback')).toBe(false);
-  });
-
-  it('getBudgetableCategoryIds returns string IDs', () => {
+  it('provides unique allocation IDs and excludes receipts and transfers', () => {
     const ids = getBudgetableCategoryIds();
-    expect(ids).toContain('groceries');
-    expect(ids).toHaveLength(17);
+    expect(ids).toEqual(getBudgetableCategories().map(category => category.id));
+    expect(new Set(ids).size).toBe(14);
+    expect(ids).toEqual(expect.arrayContaining(['groceries', 'investment', 'other']));
+    for (const excluded of ['income', 'transfer', 'cashback']) expect(ids).not.toContain(excluded);
   });
 });
 
