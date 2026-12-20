@@ -5,7 +5,7 @@ import { aggregateBudgetActivityByCategory } from '@/lib/budget/budgetActivity';
 import { computeBudgetProgress, aggregateSpendingByCategory } from '@/lib/budget/progressCalculation';
 import { computeSparklineData } from '@/lib/budget/sparklineData';
 import { allocationHistory } from '@/lib/budget/allocationHistory';
-import { computeAutoFill } from '@/lib/budget/autoFill';
+import { autoFillFromTransactions } from './planFromTransactions';
 import { suggestMonthlyBudget } from '@/lib/budget/suggestion';
 import { buildInsightEvidence } from '@/lib/insights/evidence';
 import { makeBudgetPeriod, makeCategory, makeTransaction } from '@tests/unit/factories';
@@ -42,7 +42,7 @@ describe('E-07 budget investment activity', () => {
     const history = allocationHistory(rows, '2026-04', currency);
     expect(history.rowCount).toBe(3);
     expect(history.forecasts.investment).toBe(200);
-    expect(computeAutoFill({ month: '2026-04', localIncome: 500, transactions: rows,
+    expect(autoFillFromTransactions({ month: '2026-04', localIncome: 500, transactions: rows,
       baseCurrency: currency })?.allocations).toEqual({ investment: 500 });
     expect(suggestMonthlyBudget('2026-04', {}, rows, currency)).toEqual({
       amount: 200, basis: 'recorded-budget-activity', months: ['2026-01', '2026-02', '2026-03'],

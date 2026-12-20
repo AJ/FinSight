@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { allocationHistory } from '@/lib/budget/allocationHistory';
-import { computeAutoFill } from '@/lib/budget/autoFill';
-import { computeTemplateAllocation } from '@/lib/budget/templateApply';
+import { autoFillFromTransactions } from './planFromTransactions';
+import { templateFromTransactions } from './planFromTransactions';
 import { BudgetHistoryError } from '@/lib/budget/historyMoney';
 import { makeCategory, makeTransaction } from '@tests/unit/factories';
 import { SourceType } from '@/types';
@@ -38,15 +38,15 @@ describe('allocation history follows the selected budget month', () => {
     expect(history.rowCount).toBe(1);
     expect(history.observedLabel).toBe('Sep 2025');
     expect(history.windowLabel).toBe('Jul 2025–Sep 2025');
-    expect(computeAutoFill({ month: '2025-10', localIncome: 1000, transactions, baseCurrency: currency })?.allocations)
+    expect(autoFillFromTransactions({ month: '2025-10', localIncome: 1000, transactions, baseCurrency: currency })?.allocations)
       .toEqual({ groceries: 1000 });
   });
 
   it('does not use selected-month spending as a fallback; templates still use defaults', () => {
     const input = { month: '2025-10', localIncome: 1000, transactions: [spend('2025-10-10')], baseCurrency: currency };
-    expect(computeAutoFill(input)).toBeNull();
-    expect(computeTemplateAllocation({ ...input, template: '50/30/20' })?.allocations)
-      .toEqual(computeTemplateAllocation({ ...input, transactions: [], template: '50/30/20' })?.allocations);
+    expect(autoFillFromTransactions(input)).toBeNull();
+    expect(templateFromTransactions({ ...input, template: '50/30/20' })?.allocations)
+      .toEqual(templateFromTransactions({ ...input, transactions: [], template: '50/30/20' })?.allocations);
   });
 
   it('keeps ordinary bills and refunds, excluding credit-card repayments and transfers', () => {

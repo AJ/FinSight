@@ -1,7 +1,9 @@
-import { Transaction } from '@/types';
+import type { Currency } from '@/types';
+import { BudgetHistoryError } from './historyMoney';
 import { getBudgetableCategoryIds } from './categoryEligibility';
 import { Category } from '@/models/Category';
-import { forecastAllCategories } from '@/lib/forecaster';
+import type { AllocationHistory } from './allocationHistory';
+import { wholeBudgetAmount, splitBudgetUnits } from './allocationMoney';
 
 export type TemplateId = '50/30/20' | '60/20/20' | '70/20/10';
 
@@ -16,26 +18,29 @@ const SPLITS: Record<TemplateId, [number, number, number]> = {
 };
 
 export interface TemplateApplyInput {
+  history: AllocationHistory;
   template: TemplateId;
   localIncome: number;
-  medianIncome: number;
-  transactions: Transaction[];
+  baseCurrency: Currency;
 }
 
 export interface TemplateApplyResult {
+  historyIssue?: string;
   income: number;
   allocations: Record<string, number>;
   hidden: string[];
 }
 
 export function computeTemplateAllocation(input: TemplateApplyInput): TemplateApplyResult | null {
-  const { template, localIncome, medianIncome, transactions } = input;
+  const { template, localIncome, history } = input;
   const [needsPct, wantsPct, savesPct] = SPLITS[template];
-  const targetIncome = localIncome > 0 ? localIncome : (medianIncome > 0 ? medianIncome : 0);
-  if (!targetIncome) return null;
+  if (!Number.isFinite(localIncome) || localIncome <= 0) return null;
+  const units = wholeBudgetAmount(localIncome, input.baseCurrency);
 
   const categoryIds = getBudgetableCategoryIds();
-  const forecasts = forecastAllCategories(transactions, categoryIds);
+  const forecasts = history instanceof BudgetHistoryError ? {} : history.forecasts;
+  const historyIssue = history instanceof BudgetHistoryError
+    ? `${history.message} Template uses its default categories instead.` : undefined;
   const hasHistory = Object.values(forecasts).some(v => v > 0);
 
   const needsCats = Category.getByGroup('needs').map(c => c.id);
@@ -46,19 +51,20 @@ export function computeTemplateAllocation(input: TemplateApplyInput): TemplateAp
   const activeWants = hasHistory ? wantsCats.filter(id => forecasts[id] > 0) : wantsCats.filter(id => DEFAULT_WANTS.includes(id));
   const activeSaves = hasHistory ? savesCats.filter(id => forecasts[id] > 0) : savesCats.filter(id => DEFAULT_SAVES.includes(id));
 
+  // Reserve absent groups' shares rather than reallocating them to other groups.
+  const groups = splitBudgetUnits(units, [['needs', needsPct], ['wants', wantsPct], ['saves', savesPct]]);
   const allocations: Record<string, number> = {};
-  const needsPerCat = activeNeeds.length > 0 ? Math.round(targetIncome * needsPct / activeNeeds.length) : 0;
-  const wantsPerCat = activeWants.length > 0 ? Math.round(targetIncome * wantsPct / activeWants.length) : 0;
-  const savesPerCat = activeSaves.length > 0 ? Math.round(targetIncome * savesPct / activeSaves.length) : 0;
-
-  activeNeeds.forEach(id => { allocations[id] = needsPerCat; });
-  activeWants.forEach(id => { allocations[id] = wantsPerCat; });
-  activeSaves.forEach(id => { allocations[id] = savesPerCat; });
+  for (const [group, categories] of [['needs', activeNeeds], ['wants', activeWants], ['saves', activeSaves]] as const) {
+    if (!categories.length) continue;
+    const shares = splitBudgetUnits(groups[group], categories.map(id => [id, 1]));
+    for (const [id, share] of Object.entries(shares)) allocations[id] = share;
+  }
 
   const hidden = categoryIds.filter(id => !(id in allocations));
 
   return {
-    income: localIncome > 0 ? localIncome : targetIncome,
+    ...(historyIssue ? { historyIssue } : {}),
+    income: localIncome,
     allocations,
     hidden,
   };

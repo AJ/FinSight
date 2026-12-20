@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { allocationHistory } from '@/lib/budget/allocationHistory';
 import { suggestMonthlyBudget } from '@/lib/budget/suggestion';
-import { computeAutoFill } from '@/lib/budget/autoFill';
+import { autoFillFromTransactions } from './planFromTransactions';
 import { makeTransaction } from '@tests/unit/factories';
 import { Category, SourceType } from '@/models';
 import '@/lib/categorization/categories';
@@ -29,7 +29,7 @@ describe('category forecasts used by Auto-fill', () => {
   it('does not allocate a budget from refunds alone', () => {
     const refund = makeTransaction({ date: '2026-03-02', amount: 40, type: 'credit',
       transactionSubType: 'refund', category: Category.fromId('groceries')! });
-    expect(computeAutoFill({ month: '2026-05', transactions: [refund], baseCurrency: currency, localIncome: 500 })).toBeNull();
+    expect(autoFillFromTransactions({ month: '2026-05', transactions: [refund], baseCurrency: currency, localIncome: 500 })).toBeNull();
   });
 
   it('returns zero for each eligible category without history', () => {

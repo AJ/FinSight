@@ -1,7 +1,6 @@
 import { describe, it, expect } from 'vitest';
-import {
-  computeTemplateAllocation,
-} from '@/lib/budget/templateApply';
+import { addMonths, format } from 'date-fns';
+import { templateFromTransactions } from './planFromTransactions';
 import { Category } from '@/models/Category';
 import { makeTransaction, makeCategory } from '@tests/unit/factories';
 import '@/lib/categorization/categories'; // Populate category registry for getBudgetableCategoryIds()
@@ -17,6 +16,7 @@ function spendInCategory(categoryId: string, amountPerMonth: number, months: num
     txns.push(
       makeTransaction({
         category: makeCategory(categoryId),
+        transactionSubType: categoryId === 'investment' ? 'investment' : 'purchase',
         amount: amountPerMonth,
         date: month,
       }),
@@ -29,38 +29,44 @@ function spendInCategory(categoryId: string, amountPerMonth: number, months: num
 function apply(opts: {
   template?: '50/30/20' | '60/20/20' | '70/20/10';
   localIncome?: number;
-  medianIncome?: number;
   transactions?: ReturnType<typeof makeTransaction>[];
 }) {
-  return computeTemplateAllocation({
+  return templateFromTransactions({
+    month: format(addMonths(new Date(), 1), 'yyyy-MM'),
     template: opts.template ?? '50/30/20',
     localIncome: opts.localIncome ?? 0,
-    medianIncome: opts.medianIncome ?? 0,
     transactions: opts.transactions ?? [],
+    baseCurrency: { code: 'INR', symbol: '₹', name: 'Indian Rupee' },
   });
 }
 
 // ─── Tests ──────────────────────────────────────────────────────────────────
 
 describe('computeTemplateAllocation', () => {
+  it('keeps default template groups within a small whole-unit budget', () => {
+    const result = apply({ localIncome: 3 });
+    const units = Object.values(result?.allocations ?? {}).reduce((sum, amount) => sum + amount, 0);
+    expect(units).toBe(3);
+  });
+  it('keeps an absent group share unallocated without changing the template policy', () => {
+    const result = apply({ localIncome: 101, transactions: spendInCategory('groceries', 10, 3) });
+    expect(result?.allocations).toEqual({ groceries: 51 });
+  });
   // 1. Returns null when targetIncome is zero
-  it('returns null when both localIncome and medianIncome are zero', () => {
-    const result = apply({ localIncome: 0, medianIncome: 0 });
+  it('returns null when the chosen budget is zero', () => {
+    const result = apply({ localIncome: 0 });
     expect(result).toBeNull();
   });
 
   // 2. Uses localIncome when > 0
   it('uses localIncome when it is greater than zero', () => {
-    const result = apply({ localIncome: 60000, medianIncome: 50000 });
+    const result = apply({ localIncome: 60000 });
     expect(result).not.toBeNull();
     expect(result!.income).toBe(60000);
   });
 
-  // 3. Falls back to medianIncome when localIncome is zero
-  it('falls back to medianIncome when localIncome is zero', () => {
-    const result = apply({ localIncome: 0, medianIncome: 45000 });
-    expect(result).not.toBeNull();
-    expect(result!.income).toBe(45000);
+  it.each([-100, Number.NaN, Number.POSITIVE_INFINITY])('rejects an invalid chosen total: %s', localIncome => {
+    expect(apply({ localIncome })).toBeNull();
   });
 
   // 4. 50/30/20 split with spending history
@@ -155,11 +161,13 @@ describe('computeTemplateAllocation', () => {
     }
   });
 
-  // 8. Falls back to 7 default categories when no history
-  it('uses default 7 categories when no spending history exists', () => {
+  // 8. Falls back to 8 default categories when no history
+  it('uses default 8 categories when no spending history exists', () => {
     const result = apply({ localIncome: 50000, transactions: [] });
     expect(result).not.toBeNull();
 
+    expect(Object.keys(result!.allocations)).toHaveLength(8);
+    expect(Object.values(result!.allocations).reduce((sum, value) => sum + value, 0)).toBe(50000);
     // Default needs: housing, groceries, utilities, transportation
     expect(result!.allocations).toHaveProperty('housing');
     expect(result!.allocations).toHaveProperty('groceries');

@@ -25,3 +25,15 @@ export function allocationHistory(transactions: Transaction[], month: string, cu
     observedLabel: observedMonths.map(key => format(budgetMonthDate(key), 'MMM yyyy')).join(', '),
   };
 }
+
+/** Keep failures alongside valid history so templates can still offer defaults. */
+export function prepareAllocationHistory(transactions: Transaction[], month: string, currency: Currency) {
+  try {
+    return allocationHistory(transactions, month, currency);
+  } catch (error) {
+    if (!(error instanceof BudgetHistoryError)) throw error;
+    return error;
+  }
+}
+
+export type AllocationHistory = ReturnType<typeof prepareAllocationHistory>;

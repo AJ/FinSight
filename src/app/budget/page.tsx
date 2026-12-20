@@ -14,7 +14,8 @@ import { BudgetInfoBanner } from '@/components/budget/BudgetInfoBanner';
 import { BudgetHighlights } from '@/components/budget/BudgetHighlights';
 import { getBudgetableCategoryIds, partitionCategories } from '@/lib/budget/categoryEligibility';
 import { computeAutoFill } from '@/lib/budget/autoFill';
-import { computeTemplateAllocation } from '@/lib/budget/templateApply';
+import type { AllocationHistory } from '@/lib/budget/allocationHistory';
+import { computeTemplateAllocation, type TemplateId } from '@/lib/budget/templateApply';
 import { computeAllocationSummary, computeSummaryTotals } from '@/lib/budget/progressCalculation';
 import { findCarryForwardState, isBudgetDirty } from '@/lib/budget/carryForward';
 import { suggestMonthlyBudget } from '@/lib/budget/suggestion';
@@ -29,7 +30,6 @@ import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from '@/components/ui/dialog';
 
-type TemplateId = '50/30/20' | '60/20/20' | '70/20/10';
 type BudgetTab = 'track' | 'plan';
 type BudgetLocation = { tab: BudgetTab; month: string };
 type PendingTransition = { href: string; source: 'control' | 'history' };
@@ -97,15 +97,19 @@ function BudgetPageContent() {
     periods: budgetStore.periods,
   }), [selectedMonth, budgetStore.periods]);
   const [editedPlan, setEditedPlan] = useState<typeof initialPlan | null>(null);
+  // Only valid numbers enter the plan. Keep invalid edits across Plan/Track
+  // switches and include them in the unsaved-change check.
+  const [invalidText, setInvalidText] = useState<Record<string, string>>({});
   const [draftMonth, setDraftMonth] = useState(selectedMonth);
   if (draftMonth !== selectedMonth) {
     setDraftMonth(selectedMonth);
+    setInvalidText({});
     setEditedPlan(null);
   }
   const plan = editedPlan ?? initialPlan;
   const { income: localIncome, allocations: localAllocations, hidden: localHidden } = plan;
-  const isDirty = isBudgetDirty(plan, initialPlan);
-  const { isOverAllocated } = computeAllocationSummary(localIncome, localAllocations, currency);
+  const hasInvalidText = Object.keys(invalidText).length > 0;
+  const isDirty = hasInvalidText || isBudgetDirty(plan, initialPlan);
   const [pendingTransition, setPendingTransition] = useState<PendingTransition | null>(null);
   const currentUrl = budgetUrl({ tab, month: selectedMonth });
   const displayedLocation = `/budget${searchParams.size ? `?${searchParams}` : ''}`;
@@ -178,6 +182,7 @@ function BudgetPageContent() {
     if (!pendingTransition) return;
     const { href, source } = pendingTransition;
     setEditedPlan(null);
+    setInvalidText({});
     setPendingTransition(null);
     approvedRoute.current = href;
     if (source === 'history') {
@@ -203,6 +208,7 @@ function BudgetPageContent() {
   }, [selectedMonth, requestTransition]);
 
   const handleSave = useCallback(() => {
+    if (hasInvalidText) return;
     const summary = computeAllocationSummary(localIncome, localAllocations, currency);
     const issue = wholeBudgetDraftIssue(localIncome, localAllocations, currency) ?? summary.validationIssue;
     if (localIncome <= 0 || issue || summary.isOverAllocated) {
@@ -222,14 +228,18 @@ function BudgetPageContent() {
     setEditedPlan(null);
     toast.success(`Budget for ${selectedMonth} saved`);
     handleTabChange('track');
-  }, [selectedMonth, localIncome, localAllocations, localHidden, handleTabChange, currency]);
+  }, [selectedMonth, localIncome, localAllocations, localHidden, handleTabChange, currency, hasInvalidText]);
 
-  const handleReset = () => setEditedPlan(null);
+  const handleReset = () => {
+    setEditedPlan(null);
+    setInvalidText({});
+  };
 
-  const handleAutoFill = useCallback(() => {
+  const handleAutoFill = useCallback((history: AllocationHistory) => {
+    if (hasInvalidText) return;
     let result;
     try {
-      result = computeAutoFill({ month: selectedMonth, localIncome, transactions, baseCurrency: currency });
+      result = computeAutoFill({ history, localIncome, baseCurrency: currency });
     } catch (error) {
       if (!(error instanceof BudgetHistoryError) && !(error instanceof BudgetAmountError)) throw error;
       toast.error(error.message);
@@ -237,12 +247,13 @@ function BudgetPageContent() {
     }
     if (!result) return;
     setEditedPlan({ income: result.income, allocations: result.allocations, hidden: result.hidden });
-  }, [transactions, localIncome, currency, selectedMonth]);
+  }, [hasInvalidText, localIncome, currency]);
 
-  const handleApplyTemplate = useCallback((template: TemplateId) => {
+  const handleApplyTemplate = useCallback((template: TemplateId, history: AllocationHistory) => {
+    if (hasInvalidText) return;
     let result;
     try {
-      result = computeTemplateAllocation({ month: selectedMonth, template, localIncome, transactions, baseCurrency: currency });
+      result = computeTemplateAllocation({ history, template, localIncome, baseCurrency: currency });
     } catch (error) {
       if (!(error instanceof BudgetAmountError)) throw error;
       toast.error(error.message);
@@ -251,13 +262,27 @@ function BudgetPageContent() {
     if (!result) return;
     if (result.historyIssue) toast.info(result.historyIssue);
     setEditedPlan({ income: result.income, allocations: result.allocations, hidden: result.hidden });
-  }, [localIncome, transactions, currency, selectedMonth]);
+  }, [hasInvalidText, localIncome, currency]);
 
-  const handleAllocationChange = (categoryId: string, amount: number) => {
-    setEditedPlan({ ...plan, allocations: { ...localAllocations, [categoryId]: amount } });
+  const clearInvalid = (field: string) => {
+    if (!(field in invalidText)) return;
+    const next = { ...invalidText };
+    delete next[field];
+    setInvalidText(next);
+  };
+
+  const changeAmount = (field: string, amount: number | string) => {
+    if (typeof amount === 'string') {
+      setInvalidText({ ...invalidText, [field]: amount });
+      return;
+    }
+    clearInvalid(field);
+    setEditedPlan(field === 'total' ? { ...plan, income: amount }
+      : { ...plan, allocations: { ...localAllocations, [field]: amount } });
   };
 
   const handleRemoveCategory = (categoryId: string) => {
+    clearInvalid(categoryId);
     const allocations = { ...localAllocations };
     delete allocations[categoryId];
     const hidden = localHidden.includes(categoryId) ? localHidden : [...localHidden, categoryId];
@@ -359,11 +384,11 @@ function BudgetPageContent() {
             currency={currency}
             transactions={transactions}
             isDirty={isDirty}
-            isOverAllocated={isOverAllocated}
+            invalidText={invalidText}
             suggestion={suggestion}
             suggestionIssue={suggestionIssue}
-            onIncomeChange={income => setEditedPlan({ ...plan, income })}
-            onAllocationChange={handleAllocationChange}
+            onIncomeChange={income => changeAmount('total', income)}
+            onAllocationChange={changeAmount}
             onRemoveCategory={handleRemoveCategory}
             onAddCategory={handleAddCategory}
             onAutoFill={handleAutoFill}

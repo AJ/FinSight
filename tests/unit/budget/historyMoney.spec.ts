@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { suggestMonthlyBudget } from '@/lib/budget/suggestion';
-import { computeAutoFill } from '@/lib/budget/autoFill';
-import { computeTemplateAllocation } from '@/lib/budget/templateApply';
+import { autoFillFromTransactions } from './planFromTransactions';
+import { templateFromTransactions } from './planFromTransactions';
 import { allocationHistory } from '@/lib/budget/allocationHistory';
 import { BudgetHistoryError } from '@/lib/budget/historyMoney';
 import { makeBudgetPeriod, makeCategory, makeTransaction } from '@tests/unit/factories';
@@ -24,12 +24,12 @@ describe('budget history units', () => {
     const rows = [row('INR'), row('USD', 'dining')];
     expect(() => allocationHistory(rows, '2026-04', base)).toThrow(BudgetHistoryError);
     expect(() => allocationHistory([rows[1]], '2026-04', base)).toThrow(BudgetHistoryError);
-    expect(() => computeAutoFill({ month: '2026-04', localIncome: 1000, transactions: rows, baseCurrency: base })).toThrow(BudgetHistoryError);
+    expect(() => autoFillFromTransactions({ month: '2026-04', localIncome: 1000, transactions: rows, baseCurrency: base })).toThrow(BudgetHistoryError);
   });
   it('keeps base-only templates usable with an explicit default-category notice', () => {
     const input = { month: '2026-04', template: '50/30/20' as const, localIncome: 1000, baseCurrency: base };
-    const fallback = computeTemplateAllocation({ ...input, transactions: [row('USD')] })!;
-    const defaults = computeTemplateAllocation({ ...input, transactions: [] })!;
+    const fallback = templateFromTransactions({ ...input, transactions: [row('USD')] })!;
+    const defaults = templateFromTransactions({ ...input, transactions: [] })!;
     expect(fallback.allocations).toEqual(defaults.allocations);
     expect(fallback.historyIssue).toMatch(/default categories/);
   });
@@ -58,7 +58,7 @@ describe('money in the selected budget history', () => {
     for (const transactions of [[purchase(a), purchase(b), refund], [purchase(a), refund, purchase(b)]]) {
       expect(allocationHistory(transactions, '2026-04', currency).forecasts.groceries).toBe(net);
       expect(suggestMonthlyBudget('2026-04', {}, transactions, currency)?.amount).toBe(net);
-      const result = computeAutoFill({ month: '2026-04', localIncome: 3000, transactions, baseCurrency: currency });
+      const result = autoFillFromTransactions({ month: '2026-04', localIncome: 3000, transactions, baseCurrency: currency });
       if (net === 0) expect(result).toBeNull();
       else expect(result?.allocations).toEqual({ groceries: 3000 });
     }

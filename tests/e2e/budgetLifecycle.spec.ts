@@ -9,6 +9,10 @@ test.describe('Budget Lifecycle', () => {
     await total.fill('101');
     await total.press('End');
     await total.press('.');
+    await expect(total).toHaveValue('101.');
+    await expect(total).toHaveAttribute('aria-invalid', 'true');
+    await expect(page.getByRole('button', { name: /template/i })).toBeDisabled();
+    await total.press('Backspace');
     await expect(total).toHaveValue('101');
     await page.getByRole('button', { name: /template/i }).click();
     await page.getByRole('menuitem', { name: '50/30/20 (Needs/Wants/Saves)', exact: true }).click();
