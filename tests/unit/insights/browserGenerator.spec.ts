@@ -1,278 +1,204 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { generateEvidenceInsights } from '@/lib/insights/browserGenerator';
+import { buildEvidencePrompt, getEvidenceSystemPrompt } from '@/lib/insights/evidencePrompt';
+import { useSettingsStore } from '@/lib/store/settingsStore';
+import type { InsightEvidence } from '@/lib/insights/evidence';
 
-import { generateInsights } from '@/lib/insights/browserGenerator';
-import { calculateMaxOutputTokens } from '@/lib/llm/contextWindow';
-import type { TransactionAnalytics } from '@/lib/insights/types';
+const fetchMock = vi.fn<typeof fetch>();
+const runtime = { provider: 'lmstudio' as const, baseUrl: 'http://localhost:1234', model: 'test-model' };
+const evidence: InsightEvidence = { version: 1, scope: 'all', currencyCode: 'INR',
+  start: '2026-09-01', end: '2026-09-30', observedRows: 2, identity: 'input-1', findings: [
+    { id: 'category-groceries', family: 'category', scope: 'all', start: '2026-09-01', end: '2026-09-30',
+      label: 'Groceries', facts: ['Share of all positive category totals: 42.0%'], category: 'groceries' },
+  ] };
 
-// Mock fetch — the only external boundary (LLM HTTP calls go through here)
-const mockFetch = vi.fn();
-vi.stubGlobal('fetch', mockFetch);
-
-// Mock getContextWindowInfo so no listModels fetch call is needed
-const mockGetContextWindowInfo = vi.fn();
-vi.mock('@/lib/llm/contextWindow', async (importOriginal) => {
-  const original = await importOriginal<typeof import('@/lib/llm/contextWindow')>();
-  return {
-    ...original,
-    getContextWindowInfo: (...args: unknown[]) => mockGetContextWindowInfo(...args),
-  };
-});
-
-// ── Helpers ────────────────────────────────────────────────────────────────────
-
-const mockAnalytics: TransactionAnalytics = {
-  byMonth: {},
-  byCategory: {},
-  byCategoryByMonth: {},
-  byDayOfWeek: {},
-  currentMonth: { income: 0, expenses: 0 },
-  previousMonth: { income: 0, expenses: 0 },
-  threeMonthAvg: { income: 0, expenses: 0 },
-  topMerchants: [],
-  topCategories: [],
-  anomalies: [],
-  totalTransactions: 0,
-  dateRange: { start: '2024-01-01', end: '2024-01-31' },
-};
-
-const baseOptions = {
-  analytics: mockAnalytics,
-  currency: { code: 'USD', symbol: '$', name: 'US Dollar' },
-  provider: 'ollama' as const,
-  baseUrl: 'http://localhost:11434',
-  model: 'llama3',
-};
-
-function insightsResponse(insightsJson: object) {
-  return Promise.resolve({
-    ok: true,
-    status: 200,
-    json: () => Promise.resolve({
-      response: JSON.stringify(insightsJson),
-      prompt_eval_count: 10,
-      eval_count: 20,
-    }),
-    text: () => Promise.resolve(JSON.stringify({ response: JSON.stringify(insightsJson) })),
-  });
+function reply(insights: unknown): Response {
+  return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ insights }) }, finish_reason: 'stop' }] }));
 }
 
-// ── Setup ──────────────────────────────────────────────────────────────────────
-
 beforeEach(() => {
-  vi.clearAllMocks();
-  localStorage.clear();
+  fetchMock.mockReset(); vi.stubGlobal('fetch', fetchMock);
+  useSettingsStore.setState({ llmProvider: 'lmstudio', llmServerUrl: runtime.baseUrl, llmModel: runtime.model,
+    llmModelContextLength: 16384, tokenBudgetProfiles: {} });
+});
+afterEach(() => { vi.unstubAllGlobals(); });
 
-  // Default: context window unknown — no maxTokens passed to generate
-  mockGetContextWindowInfo.mockResolvedValue({
-    contextLength: undefined,
-    source: 'listModels_fallback',
-    provider: 'ollama',
-    modelId: 'llama3',
+const ollama = { provider: 'ollama' as const, baseUrl: 'http://localhost:11434', model: 'qwen3:4b' };
+
+describe.each([runtime, ollama])('$provider Insights requests', provider => {
+  const options = { ...provider, evidence };
+  const isOllama = provider.provider === 'ollama';
+  const endpoint = provider.baseUrl + (isOllama ? '/api/generate' : '/v1/chat/completions');
+  function configure(capacity: number | null) {
+    useSettingsStore.setState({ llmProvider: provider.provider, llmModel: provider.model,
+      llmServerUrl: provider.baseUrl, llmModelContextLength: capacity, tokenBudgetProfiles: {} });
+  }
+  function response(text: string, reason = 'stop') {
+    return Response.json(isOllama ? { response: text, done: true, done_reason: reason }
+      : { choices: [{ message: { content: text }, finish_reason: reason }] });
+  }
+
+  it.each(['{"insights":[', '{"insights":[]}', ''])('rejects a length stop with text "%s" without retry', async text => {
+    configure(16384);
+    fetchMock.mockResolvedValueOnce(response(text, 'length'));
+    await expect(generateEvidenceInsights(options)).rejects.toThrow(/output limit/i);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('reports invalid JSON separately when the provider finished normally', async () => {
+    configure(16384);
+    fetchMock.mockResolvedValueOnce(response('{"insights":['));
+    await expect(generateEvidenceInsights(options)).rejects.toThrow(/valid JSON/);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('refuses a one-token reply and reserves enough space for one concise insight', async () => {
+    // Unmeasured input uses 2.3 characters/token plus 10% safety. Use the
+    // actual two message bodies, including the instructions for one entry.
+    const instructions = getEvidenceSystemPrompt('₹', 1);
+    const input = Math.ceil((instructions.length + buildEvidencePrompt(evidence).length) / 2.3 * 1.1);
+    for (const space of [1, 127]) {
+      configure(input + space);
+      await expect(generateEvidenceInsights(options)).rejects.toThrow(/context window/i);
+      expect(fetchMock).not.toHaveBeenCalled();
+    }
+    configure(input + 128);
+    fetchMock.mockResolvedValueOnce(response('{"insights":[]}'));
+    await expect(generateEvidenceInsights(options)).resolves.toEqual({ insights: [], rejected: 0 });
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toBe(endpoint);
+    const body = JSON.parse(String(init?.body));
+    expect(isOllama ? body.options.num_predict : body.max_tokens).toBe(128);
+    expect(isOllama ? body.system : body.messages[0].content).toMatch(/up to 1 useful insight\b/);
+  });
+
+  it('does not invent a context size or a response limit when discovery fails', async () => {
+    configure(null);
+    fetchMock.mockImplementation(async url => String(url) === endpoint
+      ? response('{"insights":[]}') : new Response(null, { status: 503 }));
+    await expect(generateEvidenceInsights(options)).resolves.toMatchObject({ insights: [] });
+    const posts = fetchMock.mock.calls.filter(([url]) => String(url) === endpoint);
+    expect(posts).toHaveLength(1);
+    const body = JSON.parse(String(posts[0][1]?.body));
+    expect(body.max_tokens).toBeUndefined();
+    expect(body.options?.num_predict).toBeUndefined();
+    expect(body.options?.num_ctx).toBeUndefined();
+  });
+
+  it.each(['discovery', 'generation'])('cancels %s without sending another request', async phase => {
+    configure(phase === 'discovery' ? null : 16384);
+    const controller = new AbortController();
+    fetchMock.mockImplementation((_url, init) => new Promise<Response>((_, reject) => {
+      init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true });
+    }));
+    const pending = generateEvidenceInsights({ ...options, signal: controller.signal });
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(String(url) === endpoint).toBe(phase === 'generation');
+    controller.abort();
+    await expect(pending).rejects.toMatchObject({ kind: 'cancelled' });
+    expect(init?.signal?.aborted).toBe(true);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('preserves a provider rejection without retrying', async () => {
+    configure(16384);
+    fetchMock.mockResolvedValueOnce(Response.json({ error: 'Request refused' }, { status: 400 }));
+    await expect(generateEvidenceInsights(options)).rejects.toMatchObject({ kind: 'request-rejected' });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 });
 
-// ── Tests ──────────────────────────────────────────────────────────────────────
+it('discovers the selected Ollama model and sends separate instructions with a capped response', async () => {
+  useSettingsStore.setState({ llmProvider: 'ollama', llmModel: ollama.model,
+    llmServerUrl: ollama.baseUrl, llmModelContextLength: null });
+  fetchMock.mockResolvedValueOnce(Response.json({ models: [{ name: 'other' }, { name: ollama.model }] }))
+    .mockResolvedValueOnce(Response.json({ parameters: 'num_ctx 8192' }))
+    .mockResolvedValueOnce(Response.json({ done: true, done_reason: 'stop', response: '{"insights":[]}' }));
+  await generateEvidenceInsights({ ...ollama, evidence });
+  expect(fetchMock.mock.calls.map(([url]) => url)).toEqual(['tags', 'show', 'generate'].map(p => ollama.baseUrl + '/api/' + p));
+  expect(JSON.parse(String(fetchMock.mock.calls[1][1]?.body)).name).toBe(ollama.model);
+  const request = fetchMock.mock.calls[2][1];
+  expect(request?.method).toBe('POST');
+  const body = JSON.parse(String(request?.body));
+  expect(body).toMatchObject({ model: ollama.model, system: getEvidenceSystemPrompt('₹'),
+    prompt: buildEvidencePrompt(evidence), stream: false,
+    options: { temperature: 0.05, num_ctx: 8192, num_predict: 2000 } });
+  expect(body.format).toBeUndefined();
+});
 
-describe('generateInsights', () => {
-  it('throws if no model is configured', async () => {
-    await expect(generateInsights({ ...baseOptions, model: undefined }))
-      .rejects.toThrow('Insights generation requires a model');
+describe('current evidence-backed Insights generator', () => {
+  it('sends exact evidence and retains only a supported model finding', async () => {
+    fetchMock.mockResolvedValueOnce(reply([
+      { type: 'category_trend', title: 'Grocery share', description: 'Groceries are 42% of category totals.',
+        severity: 'info', category: 'groceries', evidenceIds: ['category-groceries'] },
+      { type: 'anomaly', title: 'Unsupported', description: 'No linked anomaly fact.', severity: 'info',
+        evidenceIds: ['category-groceries'] },
+    ]));
+    const result = await generateEvidenceInsights({ ...runtime, evidence });
+    expect(result).toMatchObject({ rejected: 1, insights: [{ title: 'Grocery share', evidenceIds: ['category-groceries'] }] });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [url, request] = fetchMock.mock.calls[0];
+    expect(url).toBe('http://localhost:1234/v1/chat/completions');
+    const body = JSON.parse(String(request?.body));
+    expect(body.messages).toEqual([
+      { role: 'system', content: getEvidenceSystemPrompt('₹') },
+      { role: 'user', content: buildEvidencePrompt(evidence) },
+    ]);
+    expect(body.temperature).toBe(0.05);
+    expect(body.response_format).toBeUndefined();
+    expect(body.max_tokens).toBeGreaterThan(0);
   });
 
-  it('throws if model is empty string', async () => {
-    await expect(generateInsights({ ...baseOptions, model: '' }))
-      .rejects.toThrow('Insights generation requires a model');
+  it('blocks mixed-currency evidence before any model or discovery call', async () => {
+    await expect(generateEvidenceInsights({ ...runtime, evidence: {
+      ...evidence, monetaryIssue: 'Cannot combine billed currencies (INR, USD).',
+    } })).rejects.toThrow('Cannot combine billed currencies');
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it('throws if model is whitespace', async () => {
-    await expect(generateInsights({ ...baseOptions, model: '   ' }))
-      .rejects.toThrow('Insights generation requires a model');
+  it.each([undefined, '', '   '])('rejects an unconfigured model %s before dispatch', async model => {
+    await expect(generateEvidenceInsights({ ...runtime, model, evidence })).rejects.toThrow('requires a model');
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it('calls LLM with correct endpoint and parameters', async () => {
-    mockFetch.mockResolvedValue(insightsResponse({ insights: [] }));
-
-    await generateInsights(baseOptions);
-
-    expect(mockFetch).toHaveBeenCalledWith(
-      'http://localhost:11434/api/generate',
-      expect.objectContaining({ method: 'POST' }),
-    );
-    const body = JSON.parse(mockFetch.mock.calls[0][1].body);
-    expect(body.model).toBe('llama3');
-    expect(body.options.temperature).toBe(0.05);
-  });
-
-  it('returns mapped insights with generated IDs', async () => {
-    mockFetch.mockResolvedValue(insightsResponse({
-      insights: [
-        { type: 'category_trend', title: 'Spending Up', description: 'Spending increased', severity: 'warning', category: 'shopping' },
-        { type: 'anomaly', title: 'Unusual Charge', description: 'Large transaction', severity: 'info' },
-      ],
-    }));
-
-    const result = await generateInsights(baseOptions);
-
-    expect(result).toHaveLength(2);
-    expect(result[0].type).toBe('category_trend');
-    expect(result[0].title).toBe('Spending Up');
-    expect(result[0].category).toBe('shopping');
-    expect(result[0].id).toMatch(/^insight-\d+-0$/);
-    expect(result[1].type).toBe('anomaly');
-    expect(result[1].category).toBeUndefined();
-  });
-
-  it('defaults title via normalizeInsight when missing', async () => {
-    // normalizeInsight defaults empty title to 'Spending Insight'
-    mockFetch.mockResolvedValue(insightsResponse({
-      insights: [{ type: 'anomaly', title: '', description: 'desc', severity: 'info' }],
-    }));
-
-    const result = await generateInsights(baseOptions);
-
-    expect(result[0].title).toBe('Spending Insight');
-  });
-
-  it('defaults description to empty string when missing', async () => {
-    mockFetch.mockResolvedValue(insightsResponse({
-      insights: [{ type: 'anomaly', title: 'Title', description: '', severity: 'info' }],
-    }));
-
-    const result = await generateInsights(baseOptions);
-
-    expect(result[0].description).toBe('');
-  });
-
-  it('falls back to category_trend for invalid InsightType', async () => {
-    // normalizeInsight converts invalid type to 'category_trend' before browserGenerator validates
-    mockFetch.mockResolvedValue(insightsResponse({
-      insights: [{ type: 'totally_invalid_type', title: 'T', description: 'D', severity: 'info' }],
-    }));
-
-    const result = await generateInsights(baseOptions);
-
-    expect(result[0].type).toBe('category_trend');
-  });
-
-  it('falls back to category_trend for undefined type', async () => {
-    // JSON without type field → normalizeInsight sees undefined → defaults to category_trend
-    mockFetch.mockResolvedValue(insightsResponse({
-      insights: [{ title: 'T', description: 'D', severity: 'info' }],
-    }));
-
-    const result = await generateInsights(baseOptions);
-
-    expect(result[0].type).toBe('category_trend');
-  });
-
-  it('accepts all valid InsightType values', async () => {
-    const validTypes = ['category_trend', 'day_pattern', 'merchant_insight', 'anomaly', 'budget_alert', 'period_comparison', 'savings_opportunity'];
-
-    for (const type of validTypes) {
-      mockFetch.mockResolvedValue(insightsResponse({
-        insights: [{ type, title: 'T', description: 'D', severity: 'info' }],
-      }));
-
-      const result = await generateInsights(baseOptions);
-      expect(result[0].type).toBe(type);
-    }
-  });
-
-  it('falls back to info for invalid InsightSeverity', async () => {
-    mockFetch.mockResolvedValue(insightsResponse({
-      insights: [{ type: 'anomaly', title: 'T', description: 'D', severity: 'critical' }],
-    }));
-
-    const result = await generateInsights(baseOptions);
-
-    expect(result[0].severity).toBe('info');
-  });
-
-  it('falls back to info for undefined severity', async () => {
-    mockFetch.mockResolvedValue(insightsResponse({
-      insights: [{ type: 'anomaly', title: 'T', description: 'D' }],
-    }));
-
-    const result = await generateInsights(baseOptions);
-
-    expect(result[0].severity).toBe('info');
-  });
-
-  it('accepts all valid InsightSeverity values', async () => {
-    const validSeverities = ['info', 'warning', 'positive'];
-
-    for (const severity of validSeverities) {
-      mockFetch.mockResolvedValue(insightsResponse({
-        insights: [{ type: 'anomaly', title: 'T', description: 'D', severity }],
-      }));
-
-      const result = await generateInsights(baseOptions);
-      expect(result[0].severity).toBe(severity);
-    }
-  });
-
-  it('propagates LLM errors', async () => {
-    mockFetch.mockRejectedValue(new Error('Connection refused'));
-
-    await expect(generateInsights(baseOptions)).rejects.toThrow();
-  });
-
-  // ── Context-aware token budgeting ──────────────────────────────────────────
-
-  it('passes correct maxTokens based on context window minus prompt estimate', async () => {
-    mockFetch.mockResolvedValue(insightsResponse({ insights: [] }));
-    mockGetContextWindowInfo.mockResolvedValue({
-      contextLength: 8192,
-      source: 'settings_cache',
-      provider: 'ollama',
-      modelId: 'llama3',
+  it('discovers context through the real LM Studio adapter before generation', async () => {
+    useSettingsStore.setState({ llmModelContextLength: null });
+    fetchMock.mockImplementation(async input => {
+      const url = String(input);
+      if (url.endsWith('/api/v1/models')) return new Response(JSON.stringify({ models: [
+        { key: runtime.model, loaded_instances: [{ config: { context_length: 4096 } }] },
+      ] }));
+      if (url.endsWith('/v1/models')) return new Response(JSON.stringify({ data: [{ id: runtime.model }] }));
+      if (url.endsWith('/v1/chat/completions')) return reply([]);
+      throw new Error(`Unexpected request: ${url}`);
     });
-
-    await generateInsights(baseOptions);
-
-    const body = JSON.parse(mockFetch.mock.calls[0][1].body);
-    const prompt = body.prompt as string;
-    // Uses the shared calculateMaxOutputTokens (system prompt + buffers subtracted),
-    // then capped at 2000 for concise insights output.
-    const expectedMaxTokens = Math.min(2000, calculateMaxOutputTokens(8192, prompt)!);
-    expect(body.options.num_predict).toBe(expectedMaxTokens);
+    await generateEvidenceInsights({ ...runtime, evidence });
+    expect(fetchMock.mock.calls.map(([url]) => String(url))).toEqual([
+      'http://localhost:1234/api/v1/models',
+      'http://localhost:1234/v1/chat/completions',
+    ]);
+    const body = JSON.parse(String(fetchMock.mock.calls[1][1]?.body));
+    expect(body.max_tokens).toBeGreaterThan(0);
+    expect(body.max_tokens).toBeLessThanOrEqual(2000);
   });
 
-  it('omits maxTokens when context window is unknown', async () => {
-    mockFetch.mockResolvedValue(insightsResponse({ insights: [] }));
-    // default mock returns contextLength: undefined
-
-    await generateInsights(baseOptions);
-
-    const body = JSON.parse(mockFetch.mock.calls[0][1].body);
-    expect(body.options.num_predict).toBeUndefined();
+  it('does not dispatch generation when the real budget check rejects the required prompt', async () => {
+    useSettingsStore.setState({ llmModelContextLength: 100 });
+    await expect(generateEvidenceInsights({ ...runtime, evidence })).rejects.toThrow('context window');
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it('throws when prompt exceeds context window', async () => {
-    mockFetch.mockResolvedValue(insightsResponse({ insights: [] }));
-    mockGetContextWindowInfo.mockResolvedValue({
-      contextLength: 100, // very small — prompt will exceed it
-      source: 'listModels_fallback',
-      provider: 'ollama',
-      modelId: 'llama3',
-    });
-
-    await expect(generateInsights(baseOptions)).rejects.toThrow(
-      "Insights prompt exceeds the model's context window.",
-    );
-    // No fetch should have been attempted.
-    expect(mockFetch).not.toHaveBeenCalled();
+  it('rejects an unsupported evidence reference rather than presenting a fabricated insight', async () => {
+    fetchMock.mockResolvedValueOnce(reply([{ type: 'category_trend', title: 'Invented',
+      description: 'No supporting fact exists.', severity: 'info', evidenceIds: ['unknown'] }]));
+    await expect(generateEvidenceInsights({ ...runtime, evidence })).rejects.toThrow('without valid supporting evidence');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
-  it('calls getContextWindowInfo with correct parameters', async () => {
-    mockFetch.mockResolvedValue(insightsResponse({ insights: [] }));
-
-    await generateInsights(baseOptions);
-
-    expect(mockGetContextWindowInfo).toHaveBeenCalledWith({
-      provider: 'ollama',
-      baseUrl: 'http://localhost:11434',
-      model: 'llama3',
-    });
+  it('surfaces an invalid successful provider reply without a transport retry', async () => {
+    fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({ choices: [{ message: { content: 42 } }] })));
+    await expect(generateEvidenceInsights({ ...runtime, evidence })).rejects.toMatchObject({ kind: 'invalid-response' });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 });

@@ -1,85 +1,72 @@
 import { getClient } from '@/lib/llm/index';
+import { OutputLimitError } from '@/lib/llm/client';
 import { LLMError } from '@/lib/llm/types';
 import type { LLMProvider } from '@/lib/llm/types';
-import { getContextWindowInfo, calculateMaxOutputTokens, overflowKind } from '@/lib/llm/contextWindow';
-import { EXTRACTION_SYSTEM_PROMPT } from '@/lib/llm/prompts';
-import type { Currency } from '@/types';
-import type { Insight, InsightType, InsightSeverity, TransactionAnalytics } from './types';
-import { buildInsightsPrompt, parseInsightsResponse, INSIGHTS_SCHEMA } from './prompts';
+import { getContextWindowInfo, estimateRequestBudget, overflowKind, getBudgetContext } from '@/lib/llm/contextWindow';
+import { buildEvidencePrompt, getEvidenceSystemPrompt, parseEvidenceResponse } from './evidencePrompt';
+import type { InsightEvidence } from './evidence';
+import { getCurrencyByCode } from '@/lib/parsers/currencyDetector';
 
-const VALID_INSIGHT_TYPES = new Set<string>([
-  'category_trend', 'day_pattern', 'merchant_insight',
-  'anomaly', 'budget_alert', 'period_comparison', 'savings_opportunity',
-]);
-
-const VALID_SEVERITIES = new Set<string>(['info', 'warning', 'positive']);
-
-function validateInsightType(value: string | undefined): InsightType {
-  return value && VALID_INSIGHT_TYPES.has(value) ? value as InsightType : 'category_trend';
+function evidenceCurrency(evidence: InsightEvidence) {
+  if (evidence.monetaryIssue) throw new Error(evidence.monetaryIssue);
+  const resolved = getCurrencyByCode(evidence.currencyCode);
+  if (!resolved) throw new Error('Insights evidence has an unrecognized currency.');
+  return resolved;
 }
 
-function validateInsightSeverity(value: string | undefined): InsightSeverity {
-  return value && VALID_SEVERITIES.has(value) ? value as InsightSeverity : 'info';
-}
-
-export interface GenerateInsightsOptions {
-  analytics: TransactionAnalytics;
-  currency: Currency;
+interface GenerateInsightsOptions {
+  evidence: InsightEvidence;
   provider: LLMProvider;
   baseUrl: string;
   model?: string;
+  signal?: AbortSignal;
 }
 
-export async function generateInsights(options: GenerateInsightsOptions): Promise<Insight[]> {
-  const { analytics, currency, provider, baseUrl, model } = options;
-
+export async function generateEvidenceInsights(options: GenerateInsightsOptions) {
+  const { evidence } = options;
+  const currency = evidenceCurrency(evidence);
+  const prompt = buildEvidencePrompt(evidence);
+  const { provider, baseUrl, model, signal } = options;
   if (!model?.trim()) {
     throw new Error('Insights generation requires a model. Configure a model in settings.');
   }
-
-  const prompt = buildInsightsPrompt(analytics, currency);
   const client = getClient(provider);
 
   const contextInfo = await getContextWindowInfo({
     provider,
     baseUrl,
     model,
-  });
+  }, signal);
 
-  // Unified context-aware budget on the full input actually sent (system prompt + insights
-  // prompt). The 2000 cap preserves the "insights should be concise" design goal — the model
-  // rarely needs more. On tight budgets it produces fewer insights (graceful degradation).
-  const computedMaxTokens = calculateMaxOutputTokens(
-    contextInfo.contextLength,
-    `${EXTRACTION_SYSTEM_PROMPT}\n\n${prompt}`,
-  );
-  if (computedMaxTokens === 0) {
-    throw new LLMError(
-      "Insights prompt exceeds the model's context window.",
-      overflowKind(contextInfo.contextLength),
-    );
+  const context = getBudgetContext({ provider, baseUrl, model }, 'insights', 0.05);
+  // Allow for a short title, explanation, evidence references and JSON overhead.
+  // Recalculate locally when the requested count changes the system message.
+  const tokensPerInsight = 128;
+  for (let count = 5; count >= 1; count--) {
+    const systemPrompt = getEvidenceSystemPrompt(currency.symbol, count);
+    const budget = estimateRequestBudget({
+      context, contextLimit: contextInfo.contextLength,
+      messages: [{ role: 'system', content: systemPrompt }, { role: 'user', content: prompt }],
+      output: { kind: 'fixed', tokens: count * tokensPerInsight },
+      taskOutputCap: contextInfo.contextLength === undefined ? undefined : 2000,
+    });
+    if (budget.status === 'does-not-fit') continue;
+
+    const response = await client.generateWithUsage(baseUrl, model, prompt, {
+      temperature: 0.05,
+      stage: 'insights',
+      maxOutputTokens: budget.maxOutputTokens,
+      contextWindow: contextInfo.contextLength,
+      responseFormat: 'text',
+      systemPrompt,
+      ...(signal ? { signal } : {}),
+    });
+    // Even a complete JSON object can be a partial answer at the output limit.
+    if (response.finishReason === 'length') throw new OutputLimitError();
+    return parseEvidenceResponse(response.text, evidence);
   }
-  const maxOutputTokens = computedMaxTokens ? Math.min(2000, computedMaxTokens) : undefined;
-
-  const response = await client.generate(baseUrl, model, prompt, {
-    temperature: 0.05,
-    stage: 'insights',
-    maxOutputTokens,
-    contextWindow: contextInfo.contextLength,
-    responseFormat: 'json',
-    responseSchema: INSIGHTS_SCHEMA,
-    schemaName: 'insights',
-    systemPrompt: EXTRACTION_SYSTEM_PROMPT,
-  });
-
-  const parsed = parseInsightsResponse(response);
-
-  return parsed.insights.map((insight, index): Insight => ({
-    id: `insight-${Date.now()}-${index}`,
-    type: validateInsightType(insight.type),
-    title: insight.title || 'Insight',
-    description: insight.description || '',
-    severity: validateInsightSeverity(insight.severity),
-    category: insight.category,
-  }));
+  throw new LLMError(
+    "There isn't enough room for insights. Increase the context length on your AI server or choose a model with a larger context window.",
+    overflowKind(contextInfo.contextLength),
+  );
 }

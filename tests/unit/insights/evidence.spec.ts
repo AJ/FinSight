@@ -9,7 +9,93 @@ const budget = (month: string, amount: number | null, allocations: BudgetPeriod[
   month, income: amount, allocations, hiddenCategories: [], createdAt: '', updatedAt: '',
 });
 
+describe('Insights response validation', () => {
+  const evidence = buildInsightEvidence({ scope: 'all', today, currencyCode: 'INR',
+    transactions: ['2026-08-05', '2026-09-05'].map((date, i) => makeTransaction({ date,
+      amount: 100 + i, merchant: 'Market', category: makeCategory('groceries'), transactionSubType: 'purchase' })),
+    budgets: { '2026-09': budget('2026-09', 500) } })!;
+  const first = { title: 'Groceries', description: 'The largest category.', severity: 'info',
+    type: 'category_trend', category: 'groceries', evidenceIds: ['category-groceries'] };
+
+  it.each(['```json\n%s\n```', '```\n%s\n```', 'Result follows. %s Done.'])('reads a wrapped reply %s', wrapper => {
+    const json = JSON.stringify({ insights: [first] });
+    expect(parseEvidenceResponse(wrapper.replace('%s', json), evidence)).toEqual({
+      insights: [{ ...first, id: 'insight-' + evidence.identity + '-0' }], rejected: 0,
+    });
+  });
+
+  it.each(['null', '[]', '{}', '{"insights":{}}'])('rejects a missing or malformed list in %s', text => {
+    expect(() => parseEvidenceResponse(text, evidence)).toThrow(/insights array/);
+  });
+
+  it('accepts five supported findings in order and counts malformed or excess entries separately', () => {
+    const supported = [first,
+      { type: 'merchant_insight', title: 'Market', description: 'Two purchases.', severity: 'info', evidenceIds: ['merchant-1'] },
+      { type: 'period_comparison', title: 'September', description: 'Spending rose.', severity: 'warning', evidenceIds: ['period-change'] },
+      { type: 'budget_alert', title: 'Budget', description: 'Within budget.', severity: 'positive', evidenceIds: ['budget-overall'] },
+      { type: 'anomaly', title: 'Largest purchase', description: 'At Market.', severity: 'info', evidenceIds: ['purchase-1'] },
+    ];
+    const invalid = [null, 2, { ...first, title: ' ' }, { ...first, description: undefined },
+      { ...first, severity: 'danger' }, { ...first, evidenceIds: [] }, { ...first, evidenceIds: undefined },
+      { ...first, evidenceIds: ['category-groceries', 'unknown'] }, { ...first, category: 'dining' }];
+    const result = parseEvidenceResponse(JSON.stringify({ insights: [...invalid, ...supported, first] }), evidence);
+    expect(result.insights).toHaveLength(5);
+    expect(result.insights).toMatchObject(supported.map((entry, i) => ({ ...entry, id: 'insight-' + evidence.identity + '-' + i })));
+    expect(result.rejected).toBe(invalid.length + 1);
+  });
+});
+
 describe('calculated Insights evidence', () => {
+  it('has no findings to send without saved transactions', () => {
+    expect(buildInsightEvidence({ transactions: [], budgets: {}, scope: 'all', currencyCode: 'INR', today })).toBeNull();
+  });
+
+  it('ranks purchases and categories independently and includes smaller categories in the denominator', () => {
+    const date = '2026-09-12';
+    const purchases = ['shopping', 'dining', 'groceries', 'transportation', 'entertainment', 'other']
+      .map((id, i) => makeTransaction({ id, date, merchant: 'Shop ' + id, amount: 10 * (i + 1),
+        transactionSubType: 'purchase', category: makeCategory(id) }));
+    const transactions = [...purchases,
+      makeTransaction({ date, amount: 900, transactionSubType: 'self_transfer',
+        sourceType: SourceType.Bank, category: makeCategory('transfer') }),
+      makeTransaction({ date, amount: 800, transactionSubType: 'debt',
+        sourceType: SourceType.Bank, category: makeCategory('cc_bill_payment') }),
+      makeTransaction({ date, amount: 800, type: 'credit', transactionSubType: 'debt',
+        sourceType: SourceType.CreditCard, category: makeCategory('cc_bill_payment') }),
+      makeTransaction({ date, amount: 3000, type: 'credit', transactionSubType: 'income',
+        sourceType: SourceType.Bank, category: makeCategory('income') }),
+    ];
+    const { findings } = buildInsightEvidence({ transactions, budgets: {}, scope: 'all', currencyCode: 'INR', today })!;
+    expect(findings.filter(f => f.family === 'merchant').map(f => f.label)).toEqual([
+      'Shop other', 'Shop entertainment', 'Shop transportation', 'Shop groceries', 'Shop dining',
+    ]);
+    expect(findings.filter(f => f.family === 'purchase').map(f => f.facts[0])).toEqual([
+      'Purchase amount: 60.00', 'Purchase amount: 50.00', 'Purchase amount: 40.00',
+    ]);
+    expect(findings.filter(f => f.category).map(f => f.category)).toEqual([
+      'other', 'entertainment', 'transportation', 'groceries', 'dining',
+    ]);
+    expect(findings.find(f => f.id === 'category-other')?.facts).toContain('Share of all positive category totals: 28.6%');
+    expect(findings.find(f => f.id === 'category-food')?.facts).toContain(
+      'Positive dining and grocery totals: 50.00 of 210.00 across all positive categories (23.8%)');
+  });
+
+  it('groups merchant spelling variants, samples the largest purchases and keeps distinct long descriptions', () => {
+    const prefix = 'Local neighbourhood market branch number ';
+    const transactions = [
+      ...[10, 40, 20, 30].map((amount, i) => makeTransaction({ amount, merchant: i ? 'Market X' : ' MARKET   x ',
+        description: 'Card purchase ' + i, date: '2026-09-0' + (i + 1), transactionSubType: 'purchase' })),
+      ...['one', 'two'].map(branch => makeTransaction({ amount: 5, description: prefix + branch,
+        merchant: ' ', date: '2026-09-03', transactionSubType: 'purchase' })),
+    ];
+    const { findings } = buildInsightEvidence({ transactions, budgets: {}, scope: 'all', currencyCode: 'INR', today })!;
+    const merchants = findings.filter(f => f.family === 'merchant');
+    expect(merchants.map(f => f.label)).toEqual(['MARKET   x', prefix + 'one', prefix + 'two']);
+    expect(merchants[0].facts).toContain('Gross purchases: 100.00 across 4 purchase rows');
+    expect(merchants[0].facts).toContain('Sampled 3 of 4 purchases; merchant key: MARKET X');
+    expect(merchants[0].facts).toContain('Largest sampled purchases: 2026-09-02 40.00; 2026-09-04 30.00; 2026-09-03 20.00');
+  });
+
   it('separates earnings, borrowing and cashback from spending on the active path', () => {
     const transactions = [
       makeTransaction({ id: 'salary', date: '2026-09-01', amount: 10000, type: 'credit',

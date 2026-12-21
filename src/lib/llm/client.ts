@@ -13,16 +13,38 @@ import { PROVIDERS } from './types';
 import { ollamaAdapter } from './ollamaAdapter';
 import { createOpenAIAdapter } from './openaiAdapter';
 import { debugLog, debugError } from '@/lib/utils/debug';
+import { getBudgetContext, observeRequestUsage, tokenBudgetKey } from './contextWindow';
+import { useSettingsStore } from '@/lib/store/settingsStore';
+
+// A provider may exhaust its output allowance before producing visible text.
+// Keep that reason distinct from an unexplained empty response.
+export class OutputLimitError extends LLMError {
+  constructor() {
+    super('The model reached its output limit before finishing the response.', 'invalid-response');
+    this.name = 'OutputLimitError';
+  }
+}
 
 const GENERATE_TIMEOUT_MS = 15 * 60 * 1000;
 const CHAT_STREAM_TIMEOUT_MS = 180 * 1000;
 
+interface RequestAbort {
+  signal: AbortSignal;
+  hasTimedOut: () => boolean;
+  cleanup: () => void;
+}
+
 function createAbortSignal(
   timeoutMs: number,
   externalSignal?: AbortSignal,
-): { signal: AbortSignal; cleanup: () => void } {
+): RequestAbort {
   const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(new Error('Request timed out')), timeoutMs);
+  let timedOut = false;
+  const timeoutId = setTimeout(() => {
+    if (controller.signal.aborted) return;
+    timedOut = true;
+    controller.abort(new Error('Request timed out'));
+  }, timeoutMs);
   const abortFromExternal = () => controller.abort(externalSignal?.reason);
 
   if (externalSignal) {
@@ -35,6 +57,7 @@ function createAbortSignal(
 
   return {
     signal: controller.signal,
+    hasTimedOut: () => timedOut,
     cleanup: () => {
       clearTimeout(timeoutId);
       if (externalSignal) {
@@ -45,26 +68,43 @@ function createAbortSignal(
 }
 
 /**
- * Wrap a non-LLMError throw as an LLMError with a classified kind. An LLMError from the
- * adapter already carries a kind (assigned where the provider outcome was observed) and is
- * passed through unchanged. Spec §7: timeout/server-unreachable/server-error are transport-
+ * Owned cancellation/timeout state takes precedence over adapter wrapping. Otherwise
+ * adapter classifications pass through. Spec §7: timeout/server-unreachable/server-error are transport-
  * retryable; everything else is terminal here (application retry is the retry engine's job).
  */
-function classifyError(e: unknown, providerName: string, externalSignal?: AbortSignal): LLMError {
+function classifyError(e: unknown, providerName: string, externalSignal?: AbortSignal, request?: RequestAbort): LLMError {
+  if (externalSignal?.aborted) {
+    return new LLMError(`${providerName} call was cancelled`, 'cancelled', { cause: e });
+  }
+  if (request?.signal.aborted && request.hasTimedOut()) {
+    return new LLMError(`${providerName} call timed out`, 'timeout', { cause: e });
+  }
   if (e instanceof LLMError) return e;
 
-  if (e instanceof Error && e.name === 'AbortError') {
-    return externalSignal?.aborted
-      ? new LLMError(`${providerName} call was cancelled`, 'cancelled')
-      : new LLMError(`${providerName} call timed out`, 'timeout');
+  if (e !== null && typeof e === 'object' && 'name' in e && e.name === 'AbortError') {
+    return new LLMError(`${providerName} call was cancelled`, 'cancelled', { cause: e });
   }
 
   if (e instanceof TypeError) {
-    return new LLMError(`${providerName} network error: ${e.message}`, 'server-unreachable');
+    return new LLMError(`${providerName} network error: ${e.message}`, 'server-unreachable', { cause: e });
   }
 
   const message = e instanceof Error ? e.message : String(e);
-  return new LLMError(`${providerName} error: ${message}`, 'unknown');
+  return new LLMError(`${providerName} error: ${message}`, 'unknown', { cause: e });
+}
+
+/** Stop promptly during backoff, without retaining attempt timers/listeners. */
+function waitForRetry(delayMs: number, providerName: string, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const cleanup = () => { clearTimeout(timer); signal?.removeEventListener('abort', cancel); };
+    const cancel = () => {
+      cleanup();
+      reject(new LLMError(`${providerName} call was cancelled`, 'cancelled', { cause: signal?.reason }));
+    };
+    const timer = setTimeout(() => { cleanup(); resolve(); }, delayMs);
+    if (signal?.aborted) cancel();
+    else signal?.addEventListener('abort', cancel, { once: true });
+  });
 }
 
 const openaiAdapters = new Map<string, ReturnType<typeof createOpenAIAdapter>>();
@@ -89,20 +129,28 @@ export function createClient(provider: LLMProvider): LLMClient {
     async generateWithUsage(baseUrl, model, prompt, options: LLMCallOptions): Promise<{ text: string; usage?: TokenUsage; finishReason: FinishReason }> {
       const temperature = options.temperature ?? 0;
       const stage = options.stage ?? 'unknown';
+      const trace = options.diagnostics;
       let lastError: LLMError | null = null;
 
-      for (let attempt = 1; attempt <= 2; attempt++) {
-        const { signal, cleanup } = createAbortSignal(
+      const maxAttempts = options.maxAttempts ?? 2;
+      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        if (options.signal?.aborted) throw classifyError(options.signal.reason, config.name, options.signal);
+        const request = createAbortSignal(
           options.timeout ?? GENERATE_TIMEOUT_MS,
           options.signal,
         );
+        const { signal, cleanup } = request;
         const startTime = Date.now();
+        const transport = trace ? { ...trace, transportAttempt: attempt,
+          requestId: `${trace.generationId}:http-${attempt}` } : undefined;
 
         try {
+          signal.throwIfAborted();
           // The surface owns no prompt content: the bare `prompt` (user content) and the
           // caller-supplied `systemPrompt` are forwarded separately — the adapter delivers
           // the system prompt as a system message. No concatenation.
           const result = await adapter.generate(baseUrl, model, prompt, {
+            diagnostics: transport,
             temperature,
             topP: options.topP,
             maxOutputTokens: options.maxOutputTokens,
@@ -113,33 +161,49 @@ export function createClient(provider: LLMProvider): LLMClient {
             systemPrompt: options.systemPrompt,
             signal,
           });
+          signal.throwIfAborted();
 
           const latency = Date.now() - startTime;
+          if (transport) debugLog({ file: 'lib/llm/client.ts', method: 'generateWithUsage' },
+            'transport response processed', { ...transport, provider, latencyMilliseconds: latency,
+              finishReason: result.finishReason, usage: result.usage });
 
           if (!result.text || result.text.trim().length === 0) {
-            debugError('LLMClient.generate', `Empty response [${stage}] model: ${model}`);
+            if (result.finishReason === 'length') throw new OutputLimitError();
+            debugError({ file: 'lib/llm/client.ts', method: 'generateWithUsage' }, 'LLMClient.generate', `Empty response [${stage}] model: ${model}`);
             throw new LLMError(`LLM returned empty response [${stage}] (model: ${model})`, 'unknown');
           }
 
-          if (result.usage) {
-            debugLog(
-              `[${config.name} ${stage}] Tokens: ${result.usage.promptTokens} + ${result.usage.completionTokens}, Latency: ${latency}ms`,
+          if (!transport && result.usage) {
+            debugLog({ file: 'lib/llm/client.ts', method: 'generateWithUsage' }, 'generation usage',
+              { provider, stage, ...result.usage, latencyMilliseconds: latency },
             );
           }
 
+          const budget = getBudgetContext({ provider, baseUrl, model }, stage, temperature, options.topP, options.budgetSessionId);
+          useSettingsStore.getState().setTokenBudgetProfile(tokenBudgetKey(budget.identity), observeRequestUsage({
+            profile: budget.profile, messages: [
+              ...(options.systemPrompt ? [{ role: 'system', content: options.systemPrompt }] : []),
+              { role: 'user', content: prompt },
+            ], usage: result.usage, finished: result.finishReason === 'stop', usable: false, sessionId: options.budgetSessionId,
+          }));
+
           return { text: result.text.trim(), usage: result.usage, finishReason: result.finishReason };
         } catch (e: unknown) {
-          const error = classifyError(e, config.name, options.signal);
+          const error = classifyError(e, config.name, options.signal, request);
+          if (transport) debugLog({ file: 'lib/llm/client.ts', method: 'generateWithUsage' },
+            'transport attempt failed', { ...transport, kind: error.kind,
+              retryAvailable: !options.signal?.aborted && error.retryable && attempt < maxAttempts });
 
           if (options.signal?.aborted) throw error;
           if (!error.retryable) throw error;
-          if (attempt === 2) throw error;
+          if (attempt === maxAttempts) throw error;
 
           lastError = error;
-          await new Promise((r) => setTimeout(r, 1000 * attempt));
         } finally {
           cleanup();
         }
+        await waitForRetry(1000 * attempt, config.name, options.signal);
       }
 
       throw lastError ?? new LLMError('Unexpected retry loop exit', 'unknown');
@@ -152,12 +216,14 @@ export function createClient(provider: LLMProvider): LLMClient {
     async *chatStream(baseUrl, model, messages, options: LLMCallOptions): AsyncIterable<ChatChunk> {
       // Frozen (spec §12): chat temperature default 0.7; chat always passes 0.05.
       const temperature = options.temperature ?? 0.7;
-      const { signal, cleanup } = createAbortSignal(
+      const request = createAbortSignal(
         options.timeout ?? CHAT_STREAM_TIMEOUT_MS,
         options.signal,
       );
+      const { signal, cleanup } = request;
 
       try {
+        signal.throwIfAborted();
         // No systemPrompt here — chat supplies its own system message inside `messages`;
         // the surface forwards the array unchanged (spec §10).
         const stream = adapter.chatStream(baseUrl, model, messages, {
@@ -170,19 +236,34 @@ export function createClient(provider: LLMProvider): LLMClient {
         });
 
         for await (const chunk of stream) {
+          signal.throwIfAborted();
+          if (chunk.usage) {
+            const budget = getBudgetContext({ provider, baseUrl, model }, options.stage ?? 'unknown', temperature, options.topP);
+            useSettingsStore.getState().setTokenBudgetProfile(tokenBudgetKey(budget.identity), observeRequestUsage({
+              profile: budget.profile, messages, usage: chunk.usage, finished: chunk.finishReason === 'stop', usable: false,
+            }));
+          }
           yield chunk;
         }
+        signal.throwIfAborted();
       } catch (e: unknown) {
-        throw classifyError(e, config.name, options.signal);
+        throw classifyError(e, config.name, options.signal, request);
       } finally {
         cleanup();
       }
     },
 
-    async listModels(baseUrl: string, selectedModel?: string): Promise<ModelInfo[]> {
-      const { signal, cleanup } = createAbortSignal(5000);
+    async listModels(baseUrl: string, selectedModel?: string, externalSignal?: AbortSignal): Promise<ModelInfo[]> {
+      const { signal, cleanup } = createAbortSignal(5000, externalSignal);
       try {
-        return await adapter.listModels(baseUrl, signal, selectedModel);
+        signal.throwIfAborted();
+        const models = await adapter.listModels(baseUrl, signal, selectedModel);
+        signal.throwIfAborted();
+        return models;
+      } catch (error) {
+        if (externalSignal?.aborted) throw new LLMError('Model discovery cancelled', 'cancelled');
+        if (signal.aborted) throw new LLMError('Model discovery timed out', 'timeout');
+        throw classifyError(error, config.name, externalSignal);
       } finally {
         cleanup();
       }

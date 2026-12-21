@@ -1,13 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
-// The "forwards responseSchema to the wire" test exercises the schema path, disabled by
-// the ENFORCE_JSON_SCHEMA_ON_WIRE kill-switch by default. Force it on for this file.
-vi.mock('@/lib/llm/types', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('@/lib/llm/types')>();
-  return { ...actual, ENFORCE_JSON_SCHEMA_ON_WIRE: true };
-});
-
-import { LLMError } from '@/lib/llm/types';
+import { LLMError, ENFORCE_JSON_SCHEMA_ON_WIRE } from '@/lib/llm/types';
 import type { JSONSchema } from '@/lib/llm/types';
 
 // Mock fetch — the only external boundary (LLM HTTP calls go through here)
@@ -15,6 +8,45 @@ const mockFetch = vi.fn();
 vi.stubGlobal('fetch', mockFetch);
 
 import { createClient } from '@/lib/llm/client';
+import { getBudgetContext } from '@/lib/llm/contextWindow';
+import { useSettingsStore } from '@/lib/store/settingsStore';
+
+describe('ordinary request usage measurement', () => {
+  it('learns full input through the real adapter without a probe or accepting unvalidated output cost', async () => {
+    useSettingsStore.setState({ tokenBudgetProfiles: {} });
+    mockFetch.mockResolvedValueOnce(openaiGenerateResponse('{"transactions":[]}', { prompt_tokens: 1000, completion_tokens: 20 }));
+    const runtime = { provider: 'lmstudio' as const, baseUrl: 'http://localhost:1234', model: 'ordinary-usage' };
+    await createClient(runtime.provider).generateWithUsage(runtime.baseUrl, runtime.model, 'x'.repeat(2000), {
+      stage: 'cc_transactions', systemPrompt: 's'.repeat(1000), responseFormat: 'json',
+      schemaName: 'usage-test',
+      responseSchema: { type: 'object', properties: { transactions: { type: 'array', items: { type: 'object' } } } },
+    });
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+    expect(getBudgetContext(runtime, 'cc_transactions').profile).toMatchObject({ inputs: [{ characters: 3000, tokens: 1000 }], outputs: [] });
+    expect(getBudgetContext({ ...runtime, model: 'other-model' }, 'cc_transactions').profile).toBeUndefined();
+    expect(getBudgetContext(runtime, 'bank_transactions').profile).toBeUndefined();
+  });
+});
+
+it('preserves a provider output limit even when generation stopped before returning text', async () => {
+  mockFetch.mockResolvedValueOnce(Response.json({ response: '', done: true, done_reason: 'length' }));
+  await expect(createClient('ollama').generateWithUsage('http://localhost:11434', 'qwen3:4b',
+    'Summarize', { responseFormat: 'text' })).rejects.toMatchObject({
+    name: 'OutputLimitError', retryable: false,
+  });
+  expect(mockFetch).toHaveBeenCalledTimes(1);
+});
+
+describe('public streamed finish-reason propagation', () => {
+  it.each(['lmstudio', 'ollama'] as const)('preserves the terminal length reason through %s', async provider => {
+    const wire = provider === 'lmstudio' ? 'data:{"choices":[{"delta":{"content":"cut"},"finish_reason":"length"}]}\n\ndata:[DONE]'
+      : '{"message":{"content":"cut"},"done":true,"done_reason":"length"}';
+    mockFetch.mockResolvedValueOnce(new Response(new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode(wire)); c.close(); } })));
+    const chunks = [];
+    for await (const chunk of createClient(provider).chatStream('http://localhost:1234', 'test-model', [], { responseFormat: 'text' })) chunks.push(chunk);
+    expect(chunks.at(-1)?.finishReason).toBe('length'); expect(chunks.map(c => c.delta).join('')).toBe('cut');
+  });
+});
 
 // ── Ollama response helpers ──────────────────────────────────────────────────
 
@@ -61,6 +93,8 @@ function openaiGenerateResponse(text: string, usage?: { prompt_tokens: number; c
 
 beforeEach(() => {
   vi.clearAllMocks();
+  mockFetch.mockReset();
+  useSettingsStore.setState({ tokenBudgetProfiles: {} });
 });
 
 afterEach(() => {
@@ -85,7 +119,7 @@ describe('createClient.generate', () => {
     expect(body.system).toBe('SYS');          // system prompt delivered as a system message
   });
 
-  it('forwards responseSchema + contextWindow to the adapter', async () => {
+  it('preserves the context window while the production policy omits schema on the wire', async () => {
     mockFetch.mockResolvedValue(ollamaGenerateResponse('response'));
     const schema: JSONSchema = { type: 'object', properties: { x: { type: 'number' } }, required: ['x'] };
 
@@ -97,7 +131,8 @@ describe('createClient.generate', () => {
     });
 
     const body = JSON.parse(mockFetch.mock.calls[0][1].body);
-    expect(body.format).toEqual(schema);
+    expect(ENFORCE_JSON_SCHEMA_ON_WIRE).toBe(false);
+    expect(body).not.toHaveProperty('format');
     expect(body.options.num_ctx).toBe(32768);
   });
 
@@ -208,18 +243,24 @@ describe('createClient.generate', () => {
     expect(mockFetch).toHaveBeenCalledTimes(1);
   });
 
+  it('honors a single-attempt request even on a retryable server error', async () => {
+    mockFetch.mockResolvedValueOnce(ollamaErrorStatus(500, 'internal error'));
+    await expect(client.generate('http://localhost:11434', 'llama3', 'prompt', {
+      responseFormat: 'text', maxAttempts: 1,
+    })).rejects.toThrow();
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+  });
+
   it('does not retry when external signal is aborted', async () => {
     const controller = new AbortController();
     controller.abort();
 
-    // The adapter will try to fetch but the signal is already aborted,
-    // causing fetch to reject with AbortError
-    mockFetch.mockRejectedValueOnce(new DOMException('Aborted', 'AbortError'));
+    // A pre-cancelled request must not reach the adapter/fetch boundary.
 
     await expect(
       client.generate('http://localhost:11434', 'llama3', 'prompt', { responseFormat: 'text', signal: controller.signal }),
     ).rejects.toThrow();
-    expect(mockFetch).toHaveBeenCalledTimes(1);
+    expect(mockFetch).not.toHaveBeenCalled();
   });
 
   it('classifies network TypeError as retryable', async () => {
@@ -492,13 +533,11 @@ describe('createClient edge cases', () => {
     const controller = new AbortController();
     controller.abort();
 
-    mockFetch.mockRejectedValueOnce(new DOMException('Aborted', 'AbortError'));
-
     await expect(
       client.generate('http://localhost:11434', 'llama3', 'prompt', { responseFormat: 'text', signal: controller.signal }),
     ).rejects.toThrow();
 
-    expect(mockFetch).toHaveBeenCalledTimes(1);
+    expect(mockFetch).not.toHaveBeenCalled();
   });
 
   it('classifyError handles 4xx (not 404) as non-retryable', async () => {
@@ -638,14 +677,15 @@ describe('createClient edge cases', () => {
     ).rejects.toThrow('cancelled');
   });
 
-  it('classifyError says "timed out" when no external signal is aborted', async () => {
+  it('classifies native transport cancellation without misreporting an owned timeout', async () => {
     const abortError = Object.assign(new Error('The user aborted a request.'), { name: 'AbortError' });
     mockFetch.mockRejectedValueOnce(abortError);
 
-    // No external signal passed — classifyError should report "timed out"
+    // The client's timer did not expire and neither owned signal was aborted.
     await expect(
       client.generate('http://localhost:11434', 'llama3', 'prompt', { responseFormat: 'text' }),
-    ).rejects.toThrow('timed out');
+    ).rejects.toMatchObject({ kind: 'cancelled', retryable: false, cause: abortError });
+    expect(mockFetch).toHaveBeenCalledTimes(1);
   });
 
   it('retry backoff delays by 1000 * attempt ms', async () => {

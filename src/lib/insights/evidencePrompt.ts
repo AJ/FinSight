@@ -9,8 +9,8 @@ const typeForFamily: Record<EvidenceFamily, InsightType> = {
   budget: 'budget_alert',
 };
 
-export function getEvidenceSystemPrompt(symbol: string): string {
-  return `You explain calculated spending findings from imported records. Return one JSON object with an "insights" array of up to five useful insights. If none are supported, return {"insights":[]}. Interpret concentrations and changes, but never invent a cause, cadence, subscription, fraud, duplicate, missing income or financial-health diagnosis. Advice is optional.
+export function getEvidenceSystemPrompt(symbol: string, limit = 5): string {
+  return `You explain calculated spending findings from imported records. Return one JSON object with an "insights" array of up to ${limit} useful insight${limit === 1 ? '' : 's'}. If none are supported, return {"insights":[]}. Interpret concentrations and changes, but never invent a cause, cadence, subscription, fraud, duplicate, missing income or financial-health diagnosis. Advice is optional.
 
 Every insight must cite one or more evidenceIds supplied in the user message. Use the fact's exact source and date window; an overall budget includes bank and card spending plus qualifying bank investments even on the card page. A sampled purchase is not every purchase. Other is a valid miscellaneous category, not proof of unclassified transactions. A category share uses all positive category totals, not net spending. Card cashback is already deducted from net card spending but not allocated to categories or budget activity. No weekday findings are supplied; do not discuss weekday habits or totals. Missing imported records do not establish zero activity or complete coverage.
 
