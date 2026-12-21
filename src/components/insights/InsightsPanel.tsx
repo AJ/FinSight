@@ -47,6 +47,9 @@ export function InsightsPanel({ scope = 'all', endingMonth, months, renderPeriod
   const previousPeriod = scope === 'credit_card' && periodKey && !saved
     && prior?.version === 1 && insightPeriodKey(prior.evidence) !== periodKey ? prior : null;
   const shown = current ?? previousPeriod;
+  // The first citation determines the insight type. Keep that finding first
+  // even when the underlying totals were calculated in a different order.
+  const findingsById = useMemo(() => new Map(shown?.evidence.findings.map(f => [f.id, f])), [shown]);
   const displayCurrency = getCurrencyByCode(shown?.evidence.currencyCode ?? currency.code) ?? currency;
   useEffect(() => {
     if (scope === 'credit_card' && current && periodKey && !evidence?.monetaryIssue) {
@@ -240,7 +243,7 @@ export function InsightsPanel({ scope = 'all', endingMonth, months, renderPeriod
           {shown?.insights.map((insight, index) => (
             <InsightCard key={insight.id} insight={insight} index={index}
               currency={displayCurrency}
-              evidence={shown.evidence.findings.filter(finding => insight.evidenceIds?.includes(finding.id))} />
+              evidence={Array.from(new Set(insight.evidenceIds)).flatMap(id => findingsById.get(id) ?? [])} />
           ))}
         </div>
       </CardContent>

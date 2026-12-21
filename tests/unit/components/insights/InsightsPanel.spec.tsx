@@ -26,6 +26,24 @@ beforeEach(() => {
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 
 describe('Insights generation', () => {
+  it('shows the primary purchase first, skips repeated references and excludes uncited findings', async () => {
+    useTransactionStore.setState({ transactions: [
+      makeTransaction({ merchant: 'Market', amount: 300, transactionSubType: 'purchase' }),
+      makeTransaction({ merchant: 'Market', amount: 100, transactionSubType: 'purchase' }),
+    ] });
+    fetchBoundary.mockResolvedValueOnce(modelReply([{
+      title: 'Largest purchase', description: 'One of two purchases.', type: 'anomaly',
+      severity: 'info', evidenceIds: ['purchase-1', 'merchant-1', 'purchase-1', 'spending-total'],
+    }]));
+    render(<InsightsPanel />);
+    fireEvent.click(screen.getByRole('button', { name: 'Generate Insights' }));
+    fireEvent.click(await screen.findByText('Explore'));
+    expect(screen.getAllByRole('heading', { level: 5 }).map(h => h.textContent)).toEqual([
+      'Individual recorded purchase 1', 'Market', 'Recorded net spending',
+    ]);
+    expect(fetchBoundary).toHaveBeenCalledTimes(1);
+  });
+
   it('explains a currency mismatch before and after generating the selected month', async () => {
     useTransactionStore.setState({ transactions: [
       makeTransaction({ date: '2024-01-12', sourceType: SourceType.CreditCard, localCurrency: 'USD' }),

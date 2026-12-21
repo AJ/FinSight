@@ -4,12 +4,10 @@
 
 export type InsightType =
   | 'category_trend'
-  | 'day_pattern'
   | 'merchant_insight'
   | 'anomaly'
   | 'budget_alert'
-  | 'period_comparison'
-  | 'savings_opportunity';
+  | 'period_comparison';
 
 export type InsightSeverity = 'info' | 'warning' | 'positive';
 
