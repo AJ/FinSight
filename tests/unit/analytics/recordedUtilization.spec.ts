@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { computeUtilization, selectCardStatements } from '@/lib/analytics';
+import { computeUtilization, mostRecentPerCard } from '@/lib/analytics';
 import { useCreditCardStore } from '@/lib/store/creditCardStore';
 import type { CreditCardStatement } from '@/types/creditCard';
 
@@ -49,9 +49,9 @@ it('uses existing labelled fallback date evidence and still respects an explicit
   expect(result.aggregate).toBe(0.1);
   expect(result.perCard.get('Example-1234')).toMatchObject({ dateEvidence: { basis: 'period_end', date: day('2025-11-01') } });
   expect(computeUtilization([card({ statementDate: day('2025-12-02') })], day('2025-11-15')).aggregate).toBeNull();
-  expect(selectCardStatements([period, card({ id: 'future', statementDate: day('2025-12-02') })], day('2025-11-15')))
-    .toMatchObject({ selected: [{ statement: { id: 'a' }, evidence: { basis: 'period_end' } }],
-      excluded: [{ statement: { id: 'future' }, reason: 'after_calculation_date' }] });
+  const future = card({ id: 'future', statementDate: day('2025-12-02') });
+  expect(mostRecentPerCard([period, future], day('2025-11-15'))).toEqual([period]);
+  expect(mostRecentPerCard([period, future], day('2025-12-02'))).toEqual([future]);
   const unknown = computeUtilization([card({ statementDate: null })], day('2026-10-15'));
   expect(unknown.aggregate).toBe(0.1);
   expect(unknown.perCard.get('Example-1234')).toMatchObject({ dateEvidence: { date: null, basis: null } });

@@ -149,8 +149,11 @@ export function receiptContributionOf(t: Transaction): ReceiptContribution {
 
 /** Shared spending amounts; no merchant matching or inference from descriptions. */
 export function spendingContributionOf(t: Transaction): SpendingContribution {
-  const roles = rolesOf(t);
-  const amount = Math.abs(t.amount);
+  return spendingFromRoles(rolesOf(t), Math.abs(t.amount));
+}
+
+/** Reuse the same classification when a calculation also needs bank flow. */
+export function spendingFromRoles(roles: RoleSet, amount: number): SpendingContribution {
   return {
     grossSpend: roles.includes('spend') ? amount : 0,
     spendRefunds: roles.includes('spendOffset') ? amount : 0,

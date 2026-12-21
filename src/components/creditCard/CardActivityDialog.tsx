@@ -47,11 +47,11 @@ function ActivityColumn({ card, direction, currency }: {
     <ReadinessNotice readiness={readiness} />
     <div className="space-y-3 border-t pt-4">
       {Object.entries(groups).filter(([, group]) => group.count > 0).map(([name, group]) => {
-        const units = card.groupMoney.get(`${direction}:${name}`)!;
+        const units = card.groupMoney.get(`${direction}:${name}`);
         return <div key={name} className="space-y-1">
           <AmountRow label={`${activityLabels[name]} (${group.count})`}
-            amount={formatCheckedMoney(group.amount, units, currency)} />
-          <ReadinessNotice readiness={units} />
+            amount={units ? formatCheckedMoney(group.amount, units, currency) : 'Not available'} />
+          {units && <ReadinessNotice readiness={units} />}
         </div>;
       })}
       {count === 0 && <p className="text-sm text-muted-foreground">No recorded {isDebit ? 'debits' : 'credits'}</p>}
@@ -116,6 +116,12 @@ export function CardActivityDialog({ card, currency, periodLabel, children }: {
             </div>
             <p className="text-sm text-muted-foreground">{card.activity.count} transaction{card.activity.count === 1 ? '' : 's'}</p>
           </div>
+          {card.activity.invalidTypeCount > 0 && (
+            <p role="status" className="text-sm text-amber-600 dark:text-amber-400">
+              {card.activity.invalidTypeCount === 1 ? '1 transaction was' : `${card.activity.invalidTypeCount} transactions were`} excluded
+              from both totals because the debit or credit type is unknown.
+            </p>
+          )}
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <ActivityColumn card={card} direction="debit" currency={currency} />
             <ActivityColumn card={card} direction="credit" currency={currency} />

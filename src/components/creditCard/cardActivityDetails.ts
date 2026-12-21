@@ -32,7 +32,7 @@ export function buildCardDetails(transactions: Transaction[], period: Period, ba
       cashback: 0, categoryBreakdown: {}, percentage: null, color: '' };
     const activity = computeCardActivity(group.rows, period);
     const debitReadiness = transactionMoney(group.rows.filter(row => row.isDebit), baseCurrency);
-    const creditReadiness = transactionMoney(group.rows.filter(row => !row.isDebit), baseCurrency);
+    const creditReadiness = transactionMoney(group.rows.filter(row => row.isCredit), baseCurrency);
     // An empty subtotal has no currency of its own. Only borrow a unit agreed on by this card's activity.
     const billedCurrency = comparableMoney(debitReadiness, creditReadiness)
       ? [debitReadiness, creditReadiness].find(state => state.status === 'ready')?.currency : undefined;
@@ -53,7 +53,7 @@ export function buildCardDetails(transactions: Transaction[], period: Period, ba
     const membership = new Map(activity.breakdown.map(detail => [
       JSON.stringify([detail.direction, detail.subtype, detail.category]), detail.group,
     ]));
-    const groupMoney = moneyByGroup(group.rows, row => {
+    const groupMoney = moneyByGroup(group.rows.filter(row => row.isCredit || row.isDebit), row => {
       const name = membership.get(JSON.stringify([row.type, row.transactionSubType, row.category?.id || '__unknown__']));
       return `${row.type}:${name}`;
     }, baseCurrency);

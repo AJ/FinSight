@@ -5,6 +5,7 @@ import { SourceType } from '@/types';
 import { makeTransaction, makeCategory } from '@tests/unit/factories';
 import { formatCheckedMoney } from '@/lib/analytics/monetaryPresentation';
 import { buildCardDetails } from '@/components/creditCard/cardActivityDetails';
+import { CardActivityDialog } from '@/components/creditCard/CardActivityDialog';
 import { CardSpendingBreakdown } from '@/components/creditCard/CardSpendingBreakdown';
 import { SpendingPeriodControls, useSpendingPeriod } from '@/components/creditCard/SpendingPeriodControls';
 import { useSettingsStore } from '@/lib/store/settingsStore';
@@ -35,6 +36,20 @@ beforeEach(() => {
   useTransactionStore.setState({ transactions: [] });
 });
 afterEach(cleanup);
+
+it('keeps verified totals visible if a group lacks currency information', async () => {
+  const [card] = buildCardDetails([row(120), row(25, 'credit', 'refund')], period, currency);
+  card.groupMoney.delete('credit:refund');
+  render(<CardActivityDialog card={card} currency={currency} periodLabel="November 2025">
+    <button>Inspect activity</button>
+  </CardActivityDialog>);
+  fireEvent.click(screen.getByRole('button', { name: 'Inspect activity' }));
+  const credits = within(await screen.findByRole('region', { name: 'Credits' }));
+  expect(credits.getByText('Not available')).toBeTruthy();
+  expect(credits.getByText('₹25')).toBeTruthy();
+  // Both the column total and its only spending group remain available.
+  expect(within(screen.getByRole('region', { name: 'Debits' })).getAllByText('₹120')).toHaveLength(2);
+});
 
 function Harness() {
   const transactions = useTransactionStore(state => state.transactions);
