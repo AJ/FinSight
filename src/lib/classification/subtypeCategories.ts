@@ -1,7 +1,7 @@
 import { Category } from '@/models/Category';
-import type { TransactionSubType } from '@/models/Transaction';
+import { DEBIT_SUB_TYPES, CREDIT_SUB_TYPES, type TransactionSubType } from '@/models/TransactionSubType';
 import { TransactionType } from '@/models/TransactionType';
-import { assertNever } from '@/lib/utils/assertNever';
+import { SourceType } from '@/models/SourceType';
 
 /**
  * The classification model (spec §3.2, §5, §5.1). Two authorities live here:
@@ -9,8 +9,9 @@ import { assertNever } from '@/lib/utils/assertNever';
  *  1. SUBTYPE_CATEGORIES — the M:N subtype→category map. Static, system-defined
  *     (categories are not user-created). Drives the review-UI dropdown cascade
  *     and the invalid_subtype_category review reason.
- *  2. roleOf — the per-transaction role (spending | income | excluded) derived
- *     from subtype + direction. Drives the Transaction role getters and routing.
+ *  2. Metric roles — the per-transaction role SET derived from subtype +
+ *     direction. Lives in lib/analytics/routing.ts (rolesOf/hasRole) and is the
+ *     sole authority for every metric.
  *
  * `refund` lists the union of the purchase/bank_charge/charge categories — a
  * refund keeps the category of what was refunded (the deciding M:N case).
@@ -29,14 +30,20 @@ const SUBTYPE_CATEGORY_IDS: Record<Exclude<TransactionSubType, 'refund'>, readon
   interest: ['interest'],
   rewards: ['cashback'],
   withdrawal: ['cash_withdrawal'],
-  debt_payment: ['cc_bill_payment', 'loans'],
-  investment: ['investment'],
+  debt: ['cc_bill_payment', 'loans'],
+  investment: ['investment', 'loans'],
   self_transfer: ['transfer'],
   adjustment: ['adjustment'],
 };
 
-/** Categories valid under a subtype. `refund` unions purchase/bank_charge/charge. */
-export function categoriesFor(subType: TransactionSubType): Category[] {
+/** Categories permitted for the recorded source, direction and subtype. */
+export function categoriesFor(subType: TransactionSubType, direction: TransactionType, source: SourceType | undefined): Category[] {
+  if (source !== SourceType.Bank && source !== SourceType.CreditCard) return [];
+  const validSubtypes = direction === TransactionType.Debit
+    ? DEBIT_SUB_TYPES
+    : direction === TransactionType.Credit ? CREDIT_SUB_TYPES : [];
+  if (!validSubtypes.includes(subType)) return [];
+  if (subType === 'income' && source === SourceType.CreditCard) return [];
   const ids =
     subType === 'refund'
       ? [
@@ -44,80 +51,32 @@ export function categoriesFor(subType: TransactionSubType): Category[] {
           ...SUBTYPE_CATEGORY_IDS.bank_charge,
           ...SUBTYPE_CATEGORY_IDS.charge,
         ]
-      : SUBTYPE_CATEGORY_IDS[subType as Exclude<TransactionSubType, 'refund'>];
+      : subType === 'investment' && direction === TransactionType.Credit
+        ? [...SUBTYPE_CATEGORY_IDS.investment, 'dividends']
+        : SUBTYPE_CATEGORY_IDS[subType as Exclude<TransactionSubType, 'refund'>];
   // Dedup: 'fees' is listed under both bank_charge and charge, so the refund
   // union would otherwise resolve it twice (and list it twice in the review
   // dropdown). The scalar branches have no internal duplicates.
   return [...new Set(ids)]
+    .filter(id => id !== 'cc_bill_payment' ||
+      (source === SourceType.Bank && direction === TransactionType.Debit) ||
+      (source === SourceType.CreditCard && direction === TransactionType.Credit))
     .map((id) => Category.fromId(id))
     .filter((c): c is Category => Boolean(c));
 }
 
-/** Whether a (subtype, category) pair is reachable through the map (spec §3.2). */
-export function isValidCombo(subType: TransactionSubType, categoryId: string): boolean {
-  return categoriesFor(subType).some((c) => c.id === categoryId);
+/** Whether a source/direction/subtype/category combination is permitted. */
+export function isValidCombo(subType: TransactionSubType, categoryId: string, direction: TransactionType, source: SourceType | undefined): boolean {
+  return categoriesFor(subType, direction, source).some((c) => c.id === categoryId);
 }
 
-/**
- * The durable signal that a subtype was inferred from direction, not extracted
- * (spec §3.4). `llmConfidence: 0` is the marker; the `subtype_inferred` review
- * reason is derived from it later by the review layer, so it is not carried here.
- */
 export interface InferredSubtype {
   transactionSubType: TransactionSubType;
-  llmConfidence: number;
 }
 
-/**
- * Direction-default subtype for a deficient row (spec §3.4). The single source of
- * truth for the producer guarantee: `fromExtracted`/`fromJSON` (when the source
- * carries no subtype) and the CSV/XLS parsers (which have no LLM subtype) all go
- * through here. Returns the subtype plus `llmConfidence: 0` so callers record
- * honestly that the subtype is a guess, not an extracted fact.
- */
+/** Direction-default routing placeholder for a row without a confirmed subtype. */
 export function defaultSubtype(direction: TransactionType): InferredSubtype {
   return {
     transactionSubType: direction === TransactionType.Debit ? 'purchase' : 'income',
-    llmConfidence: 0,
   };
-}
-
-export const ROLE = {
-  SPENDING: 'spending',
-  INCOME: 'income',
-  EXCLUDED: 'excluded',
-} as const;
-export type Role = typeof ROLE[keyof typeof ROLE] | undefined;
-
-/**
- * A transaction's role, derived from subtype + direction (spec §3.2). Category
- * is never consulted. `refund` has no gross role (it is an offset); returns
- * undefined so isExpense/isIncome/isExcluded are all false for a refund.
- */
-export function roleOf(
-  subType: TransactionSubType | undefined,
-  direction: TransactionType,
-): Role {
-  if (!subType) return undefined;
-  switch (subType) {
-    case 'purchase':
-    case 'bank_charge':
-    case 'charge':
-      return ROLE.SPENDING;
-    case 'income':
-    case 'rewards':
-      return ROLE.INCOME;
-    case 'interest':
-    case 'adjustment':
-      return direction === 'debit' ? ROLE.SPENDING : ROLE.INCOME;
-    case 'self_transfer':
-    case 'withdrawal':
-    case 'debt_payment':
-    case 'investment':
-      return ROLE.EXCLUDED;
-    case 'refund':
-      return undefined;
-    default:
-      assertNever(subType);
-  }
 }

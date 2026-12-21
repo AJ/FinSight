@@ -2,126 +2,163 @@ import { Transaction } from '@/models/Transaction';
 import { SourceType } from '@/models/SourceType';
 import type { TransactionSubType } from '@/models/Transaction';
 
-export type TransactionBucket =
-  | 'inflow'
-  | 'outflow'
-  | 'outflowOffset'
-  | 'investments'
-  | 'debtPayments'
-  | 'excluded'
-  | 'ccInvisible';
+/**
+ * A transaction's metric roles. A transaction carries a SET of these — outflow and spend
+ * deliberately overlap. A bank purchase is both (cash left the bank AND consumption); a card
+ * purchase is spend only (swiping creates debt, it doesn't move bank cash); an investment or
+ * debt payment is outflow only. An empty set means the transaction is excluded from every metric
+ * (for example, own-account transfers).
+ */
+export type MetricRole =
+  | 'inflow' // + to Inflow
+  | 'outflow' // + to Outflow (cash leaving a bank account)
+  | 'spend' // + to Spend (consumption, bank or card)
+  | 'investment' // + to Investment (also outflow)
+  | 'debtPayment' // + to Debt Payments (also outflow)
+  | 'income' // identified bank earnings, a subset of inflow
+  | 'spendOffset' // − to Spend (refunds)
+  | 'cardCashback' // − to Spend, but not allocated to purchase categories
+  | 'borrowingReceived'
+  | 'bankCashback'
+  | 'cardPayment';
 
-export interface BucketedTransactions {
-  inflow: Transaction[];
-  outflow: Transaction[];
-  outflowOffset: Transaction[];
-  investments: Transaction[];
-  debtPayments: Transaction[];
-  excluded: Transaction[];
-  ccInvisible: Transaction[];
+type RoleSet = readonly MetricRole[];
+
+interface SubtypeRoles {
+  debit: RoleSet;
+  credit: RoleSet;
 }
 
-// Per-direction bucket pair for one subtype. The `Record<TransactionSubType, …>`
-// shape forces a row for every subtype, so adding a subtype is a compile error in
-// BOTH BANK_ROUTING and CC_ROUTING — no silent fallthrough to a default bucket
-// (the bug this module used to have via `?? ''` + a trailing `else`).
-interface SubtypeRouting {
-  debit: TransactionBucket;
-  credit: TransactionBucket;
-}
+const EMPTY: RoleSet = [];
 
-// Bank routing — subtype → (debit, credit) bucket, exhaustive (spec §3.2).
-// `adjustment` is direction-driven (debit→outflow, credit→inflow). Direction-
-// restricted subtypes (purchase/income/refund/…) carry the bucket their valid
-// direction yields; the wrong direction is blocked upstream by
-// subtype_direction_mismatch, so these entries are only reached for valid combos.
-const BANK_ROUTING: Record<TransactionSubType, SubtypeRouting> = {
-  purchase:      { debit: 'outflow',      credit: 'outflowOffset' },
-  bank_charge:   { debit: 'outflow',      credit: 'outflowOffset' },
-  charge:        { debit: 'outflow',      credit: 'outflowOffset' },
-  refund:        { debit: 'outflow',      credit: 'outflowOffset' },
-  income:        { debit: 'outflow',      credit: 'inflow' },
-  interest:      { debit: 'outflow',      credit: 'inflow' },
-  rewards:       { debit: 'outflow',      credit: 'inflow' },
-  withdrawal:    { debit: 'excluded',     credit: 'excluded' },
-  debt_payment:  { debit: 'debtPayments', credit: 'inflow' },
-  investment:    { debit: 'investments',  credit: 'investments' },
-  self_transfer: { debit: 'excluded',     credit: 'excluded' },
-  adjustment:    { debit: 'outflow',      credit: 'inflow' },
+// Bank — subtype × direction → roles. The `Record<TransactionSubType, …>` shape forces a row for
+// every subtype in BOTH tables, so adding a subtype is a compile error here and in CC_ROLES — no
+// silent fallthrough to a default (the bug this module used to have via `?? ''` + a trailing else).
+//
+// Outflow and spend overlap by design: a bank purchase is both. Investments and debt payments
+// carry the 'outflow' role too (cash left the bank), so Outflow already contains them and NCF =
+// Inflow − Outflow subtracts them exactly once. Bank refunds and cashback are receipts, not
+// reductions of cash paid out. Only refunds also reduce spending; neither is identified income.
+const BANK_ROLES: Record<TransactionSubType, SubtypeRoles> = {
+  purchase: { debit: ['outflow', 'spend'], credit: EMPTY },
+  bank_charge: { debit: ['outflow', 'spend'], credit: EMPTY },
+  charge: { debit: ['outflow', 'spend'], credit: EMPTY },
+  refund: { debit: EMPTY, credit: ['inflow', 'spendOffset'] },
+  income: { debit: EMPTY, credit: ['inflow'] },
+  interest: { debit: ['outflow', 'spend'], credit: ['inflow'] },
+  rewards: { debit: EMPTY, credit: ['inflow'] },
+  withdrawal: { debit: ['outflow', 'spend'], credit: EMPTY },
+  debt: { debit: ['outflow', 'debtPayment'], credit: ['inflow'] },
+  // A credit here is an investment maturing / a redemption — cash returning to the bank. It must
+  // count as inflow so net cash flow is honest (without it, a ₹55k FD maturity would look like a
+  // ₹0 cash event and the earlier ₹50k invest would read as a permanent loss). It is NOT tagged
+  // 'investment', so the Investments card stays "money put into assets" (gross debits).
+  investment: { debit: ['outflow', 'investment'], credit: ['inflow'] },
+  self_transfer: { debit: EMPTY, credit: EMPTY },
+  adjustment: { debit: ['outflow'], credit: ['inflow'] },
 };
 
-// CC routing — a credit card is a liability account, so it diverges from bank on
-// both directions (spec §3.2): credits reduce the bill (not income), the bill
-// payment (credit debt_payment) → ccInvisible, and a cash advance (debit
-// withdrawal) is new debt → outflow. Same exhaustive Record shape as bank.
-const CC_ROUTING: Record<TransactionSubType, SubtypeRouting> = {
-  purchase:      { debit: 'outflow',      credit: 'outflowOffset' },
-  bank_charge:   { debit: 'outflow',      credit: 'outflowOffset' },
-  charge:        { debit: 'outflow',      credit: 'outflowOffset' },
-  refund:        { debit: 'outflow',      credit: 'outflowOffset' },
-  income:        { debit: 'outflow',      credit: 'outflowOffset' },
-  interest:      { debit: 'outflow',      credit: 'outflowOffset' },
-  rewards:       { debit: 'outflow',      credit: 'outflowOffset' },
-  withdrawal:    { debit: 'outflow',      credit: 'excluded' },
-  debt_payment:  { debit: 'debtPayments', credit: 'ccInvisible' },
-  investment:    { debit: 'investments',  credit: 'investments' },
-  self_transfer: { debit: 'excluded',     credit: 'excluded' },
-  adjustment:    { debit: 'outflow',      credit: 'outflowOffset' },
+// Card transactions never move bank cash, including receipts misclassified as income and
+// investment entries. Cashback reduces card spending, not bank flow or category purchases.
+// Payments and adjustments remain card activity, not spending.
+const CC_ROLES: Record<TransactionSubType, SubtypeRoles> = {
+  purchase: { debit: ['spend'], credit: EMPTY },
+  bank_charge: { debit: ['spend'], credit: EMPTY },
+  charge: { debit: ['spend'], credit: EMPTY },
+  refund: { debit: EMPTY, credit: ['spendOffset'] },
+  income: { debit: EMPTY, credit: EMPTY },
+  interest: { debit: ['spend'], credit: EMPTY },
+  rewards: { debit: EMPTY, credit: ['cardCashback'] },
+  withdrawal: { debit: ['spend'], credit: EMPTY }, // cash advance
+  debt: { debit: EMPTY, credit: EMPTY }, // "payment received"
+  investment: { debit: EMPTY, credit: EMPTY },
+  self_transfer: { debit: EMPTY, credit: EMPTY },
+  adjustment: { debit: EMPTY, credit: EMPTY },
 };
 
 /**
- * Route a transaction to its analytics bucket — purely by transactionSubType
- * (+ direction + sourceType). The router never consults the category (spec §3.2).
- *
- * Throws on an absent or unknown subtype rather than silently defaulting: the
- * producer guarantee (spec §3.4) makes a subtype always present on rows that
- * reach here, and the closed routing tables cover every canonical subtype, so a
- * throw signals a real contract violation (or un-migrated legacy data) instead of
- * a wrong bucket.
+ * A transaction's metric roles, derived from source, direction, subtype and category.
+ * Category distinguishes identified earnings from whole investment receipts. A missing subtype → empty (an unclassified row is
+ * safely excluded from metrics). Missing or unknown source is not assumed to be a bank.
+ * A present but non-canonical subtype cannot occur for committed
+ * rows (normalizeSubType rejects those at load); the Record lookup returns undefined for one, which
+ * is a contract violation we throw on rather than silently mis-role.
  */
-export function routeTransaction(txn: Transaction): TransactionBucket {
-  const sub = txn.transactionSubType;
-  if (!sub) {
-    throw new Error(`Cannot route transaction without a subtype (id=${txn.id})`);
+export function rolesOf(t: Transaction): readonly MetricRole[] {
+  // A malformed type cannot establish which side of the ledger to count.
+  if (!t.isDebit && !t.isCredit) return EMPTY;
+  const sub = t.transactionSubType;
+  // An unresolved older bank movement establishes direction, not its purpose
+  // or own-account ownership. Credits are receipts, not earnings; debits are
+  // cash paid out, not automatically consumption, debt or investments.
+  if (!sub && t.legacyClassification?.unresolved && t.sourceType === SourceType.Bank) {
+    if (t.isCredit) return ['inflow'];
+    if (t.isDebit) return ['outflow'];
   }
-  const table = txn.sourceType === SourceType.CreditCard ? CC_ROUTING : BANK_ROUTING;
+  if (!sub) return EMPTY;
+  if (t.sourceType !== SourceType.Bank && t.sourceType !== SourceType.CreditCard) return EMPTY;
+  const table = t.sourceType === SourceType.CreditCard ? CC_ROLES : BANK_ROLES;
   const row = table[sub];
   if (!row) {
-    throw new Error(`Unknown transaction subtype "${sub}" — not in the routing table (id=${txn.id})`);
+    throw new Error(`Unknown transaction subtype "${sub}" — not in the role table (id=${t.id})`);
   }
-  return txn.isDebit ? row.debit : row.credit;
+  const roles = t.isDebit ? row.debit : row.credit;
+  const category = t.category?.id;
+  if (t.isCredit && t.sourceType === SourceType.Bank) {
+    if (sub === 'debt' && category === 'loans') return [...roles, 'borrowingReceived'];
+    if (sub === 'rewards' && category === 'cashback') return [...roles, 'bankCashback'];
+  }
+  if (t.isCredit && t.sourceType === SourceType.CreditCard && sub === 'debt' && category === 'cc_bill_payment') {
+    return [...roles, 'cardPayment'];
+  }
+  if (t.sourceType === SourceType.Bank && t.isCredit && (
+    (sub === 'income' && category === 'income') ||
+    (sub === 'interest' && category === 'interest') ||
+    (sub === 'investment' && category === 'dividends')
+  )) {
+    return [...roles, 'income'];
+  }
+  return roles;
 }
 
-export function bucketTransactions(transactions: Transaction[]): BucketedTransactions {
-  const result: BucketedTransactions = {
-    inflow: [],
-    outflow: [],
-    outflowOffset: [],
-    investments: [],
-    debtPayments: [],
-    excluded: [],
-    ccInvisible: [],
+/** Predicate form for consumers that need a per-row yes/no (filters, anomaly, display, budget). */
+export function hasRole(t: Transaction, role: MetricRole): boolean {
+  return rolesOf(t).includes(role);
+}
+
+export interface SpendingContribution {
+  grossSpend: number;
+  spendRefunds: number;
+  cardCashback: number;
+}
+
+export interface ReceiptContribution {
+  borrowingReceived: number;
+  bankCashback: number;
+}
+
+/** Context for analytics, not extra income or additional spending deductions. */
+export function receiptContributionOf(t: Transaction): ReceiptContribution {
+  const amount = Math.abs(t.amount);
+  const roles = rolesOf(t);
+  return {
+    borrowingReceived: roles.includes('borrowingReceived') ? amount : 0,
+    bankCashback: roles.includes('bankCashback') ? amount : 0,
   };
+}
 
-  const debugCounts: Record<string, number> = {};
+/** Shared spending amounts; no merchant matching or inference from descriptions. */
+export function spendingContributionOf(t: Transaction): SpendingContribution {
+  const roles = rolesOf(t);
+  const amount = Math.abs(t.amount);
+  return {
+    grossSpend: roles.includes('spend') ? amount : 0,
+    spendRefunds: roles.includes('spendOffset') ? amount : 0,
+    cardCashback: roles.includes('cardCashback') ? amount : 0,
+  };
+}
 
-  for (const txn of transactions) {
-    const bucket = routeTransaction(txn);
-    result[bucket].push(txn);
-    if (typeof window !== 'undefined') {
-      debugCounts[bucket] = (debugCounts[bucket] ?? 0) + 1;
-    }
-  }
-
-  if (typeof window !== 'undefined' && transactions.length > 0) {
-    const totals: Record<string, number> = {};
-    for (const [bucket, txns] of Object.entries(result)) {
-      totals[bucket] = (txns as Transaction[]).reduce((sum: number, t: Transaction) => sum + t.amount, 0);
-    }
-    console.log('[Routing]', debugCounts, 'totals:', Object.fromEntries(
-      Object.entries(totals).map(([k, v]) => [k, v.toFixed(2)])
-    ));
-  }
-
-  return result;
+/** Excluded from bank flow/spending; descriptive receipt/activity roles do not change row styling. */
+export function isExcludedRole(t: Transaction): boolean {
+  return !rolesOf(t).some(role => role !== 'cardPayment' && role !== 'bankCashback' && role !== 'borrowingReceived');
 }

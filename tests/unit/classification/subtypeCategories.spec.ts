@@ -1,78 +1,103 @@
 import { describe, it, expect } from 'vitest';
-import { defaultSubtype, roleOf, ROLE, categoriesFor, isValidCombo } from '@/lib/classification/subtypeCategories';
+import { defaultSubtype, categoriesFor, isValidCombo } from '@/lib/classification/subtypeCategories';
 import { TransactionType } from '@/models/TransactionType';
+import { SourceType } from '@/models/SourceType';
+import { TRANSACTION_SUB_TYPES } from '@/models/Transaction';
+import { DEFAULT_CATEGORIES } from '@/lib/categorization/categories';
 // categoriesFor resolves ids through the Category registry, which is populated
 // by the module-load side effects of categories.ts. Import it so the registry
 // is populated (same precondition the app guarantees; categorizer.spec does
 // the same).
 import '@/lib/categorization/categories';
 
-// The producer guarantee (spec §3.4): when no real subtype is known, a deficient
-// row gets a direction-default subtype AND the signal that it was inferred
-// (llmConfidence 0). The reason label itself is derived later by the review
-// layer; this helper carries only the durable signal.
-describe('defaultSubtype', () => {
-  it('returns purchase + llmConfidence 0 for a debit', () => {
-    expect(defaultSubtype(TransactionType.Debit)).toEqual({
-      transactionSubType: 'purchase',
-      llmConfidence: 0,
-    });
-  });
+describe('source-aware classification permissions', () => {
+  // Independent expectations from the approved table, not derived from the helper.
+  const purchases = ['groceries', 'dining', 'transportation', 'utilities', 'housing',
+    'healthcare', 'entertainment', 'shopping', 'bills', 'insurance', 'education', 'travel', 'other'];
+  const debit = {
+    purchase: purchases, bank_charge: ['fees'], charge: ['fees', 'taxes'],
+    refund: [], income: [], interest: ['interest'], rewards: [], withdrawal: ['cash_withdrawal'],
+    debt: ['loans'], investment: ['investment', 'loans'], self_transfer: ['transfer'], adjustment: ['adjustment'],
+  };
+  const credit = {
+    purchase: [], bank_charge: [], charge: [], refund: [...purchases, 'fees', 'taxes'],
+    income: [], interest: ['interest'], rewards: ['cashback'], withdrawal: [],
+    debt: ['loans'], investment: ['investment', 'loans', 'dividends'], self_transfer: ['transfer'], adjustment: ['adjustment'],
+  };
 
-  it('returns income + llmConfidence 0 for a credit', () => {
-    expect(defaultSubtype(TransactionType.Credit)).toEqual({
-      transactionSubType: 'income',
-      llmConfidence: 0,
-    });
-  });
-});
-
-// roleOf is a switch over the subtype union with an `assertNever` default, so it
-// is compile-checked exhaustive — adding a subtype without a case fails to build.
-// These tests pin the per-subtype role semantics the switch must preserve.
-describe('roleOf', () => {
-  it('purchase/bank_charge/charge -> spending', () => {
-    expect(roleOf('purchase', TransactionType.Debit)).toBe(ROLE.SPENDING);
-    expect(roleOf('bank_charge', TransactionType.Debit)).toBe(ROLE.SPENDING);
-    expect(roleOf('charge', TransactionType.Debit)).toBe(ROLE.SPENDING);
-  });
-
-  it('income/rewards credit -> income', () => {
-    expect(roleOf('income', TransactionType.Credit)).toBe(ROLE.INCOME);
-    expect(roleOf('rewards', TransactionType.Credit)).toBe(ROLE.INCOME);
-  });
-
-  it('interest is direction-driven (debit spending, credit income)', () => {
-    expect(roleOf('interest', TransactionType.Debit)).toBe(ROLE.SPENDING);
-    expect(roleOf('interest', TransactionType.Credit)).toBe(ROLE.INCOME);
-  });
-
-  it('adjustment is direction-driven (debit spending, credit income)', () => {
-    expect(roleOf('adjustment', TransactionType.Debit)).toBe(ROLE.SPENDING);
-    expect(roleOf('adjustment', TransactionType.Credit)).toBe(ROLE.INCOME);
-  });
-
-  it('self_transfer/withdrawal/debt_payment/investment -> excluded', () => {
-    for (const sub of ['self_transfer', 'withdrawal', 'debt_payment', 'investment'] as const) {
-      expect(roleOf(sub, TransactionType.Debit)).toBe(ROLE.EXCLUDED);
+  it.each([SourceType.Bank, SourceType.CreditCard])('checks every direction, subtype and category for %s', source => {
+    for (const direction of [TransactionType.Debit, TransactionType.Credit]) {
+      for (const subtype of TRANSACTION_SUB_TYPES) {
+        let expected = [...(direction === TransactionType.Debit ? debit : credit)[subtype]];
+        if (subtype === 'income' && source === SourceType.Bank && direction === TransactionType.Credit) expected = ['income'];
+        if (subtype === 'debt' && ((source === SourceType.Bank && direction === TransactionType.Debit) ||
+          (source === SourceType.CreditCard && direction === TransactionType.Credit))) expected = ['cc_bill_payment', 'loans'];
+        expect(categoriesFor(subtype, direction, source).map(c => c.id), `${source}/${direction}/${subtype}`).toEqual(expected);
+        for (const category of DEFAULT_CATEGORIES) {
+          expect(isValidCombo(subtype, category.id, direction, source), `${source}/${direction}/${subtype}/${category.id}`)
+            .toBe(expected.includes(category.id));
+        }
+      }
     }
   });
 
-  it('refund -> undefined (an offset has no gross role)', () => {
-    expect(roleOf('refund', TransactionType.Credit)).toBeUndefined();
+  it.each([undefined, null, 'unknown'])('does not treat missing/invalid source %s as Bank', source => {
+    expect(categoriesFor('purchase', TransactionType.Debit, source as SourceType)).toEqual([]);
+    expect(isValidCombo('purchase', 'shopping', TransactionType.Debit, source as SourceType)).toBe(false);
   });
 
-  it('undefined subtype -> undefined', () => {
-    expect(roleOf(undefined, TransactionType.Debit)).toBeUndefined();
+  it.each([SourceType.Bank, SourceType.CreditCard])('allows explicit adjustments in either direction for %s without a bill-payment exception', source => {
+    for (const direction of [TransactionType.Debit, TransactionType.Credit]) {
+      expect(isValidCombo('adjustment', 'adjustment', direction, source)).toBe(true);
+    }
+    const reversalDirection = source === SourceType.Bank ? TransactionType.Credit : TransactionType.Debit;
+    expect(isValidCombo('debt', 'cc_bill_payment', reversalDirection, source)).toBe(false);
   });
 });
 
+describe('defaultSubtype', () => {
+  it('uses purchase as the debit routing placeholder', () => {
+    expect(defaultSubtype(TransactionType.Debit)).toEqual({
+      transactionSubType: 'purchase',
+    });
+  });
+
+  it('uses income as the credit routing placeholder', () => {
+    expect(defaultSubtype(TransactionType.Credit)).toEqual({
+      transactionSubType: 'income',
+    });
+  });
+});
+
+
+describe('direction-aware investment combinations', () => {
+  it.each([TransactionType.Debit, TransactionType.Credit])('allows investment and lending under %s', direction => {
+    expect(isValidCombo('investment', 'investment', direction, SourceType.Bank)).toBe(true);
+    expect(isValidCombo('investment', 'loans', direction, SourceType.Bank)).toBe(true);
+    expect(isValidCombo('debt', 'loans', direction, SourceType.Bank)).toBe(true);
+  });
+
+  it('allows dividends only on Investment credits', () => {
+    expect(categoriesFor('investment', TransactionType.Credit, SourceType.Bank).map(c => c.id))
+      .toEqual(['investment', 'loans', 'dividends']);
+    expect(categoriesFor('investment', TransactionType.Debit, SourceType.Bank).map(c => c.id))
+      .toEqual(['investment', 'loans']);
+    expect(isValidCombo('investment', 'dividends', TransactionType.Credit, SourceType.Bank)).toBe(true);
+    expect(isValidCombo('investment', 'dividends', TransactionType.Debit, SourceType.Bank)).toBe(false);
+    expect(isValidCombo('income', 'dividends', TransactionType.Credit, SourceType.Bank)).toBe(false);
+  });
+
+  it('does not offer categories for a direction-invalid subtype', () => {
+    expect(categoriesFor('income', TransactionType.Debit, SourceType.Bank)).toEqual([]);
+    expect(categoriesFor('purchase', TransactionType.Credit, SourceType.Bank)).toEqual([]);
+  });
+});
 // categoriesFor is the M:N subtype→category map. It drives the review-dropdown
 // cascade and the invalid_subtype_category reason, so its sets must be exactly
 // the categories reachable under each subtype.
 describe('categoriesFor', () => {
   it('returns the spending categories for purchase', () => {
-    const ids = categoriesFor('purchase').map((c) => c.id);
+    const ids = categoriesFor('purchase', TransactionType.Debit, SourceType.Bank).map((c) => c.id);
     expect(ids).toHaveLength(13);
     expect(ids).toEqual(expect.arrayContaining([
       'groceries', 'dining', 'transportation', 'utilities', 'housing',
@@ -85,19 +110,19 @@ describe('categoriesFor', () => {
   });
 
   it('returns the single-category set for each scalar subtype', () => {
-    expect(categoriesFor('bank_charge').map((c) => c.id)).toEqual(['fees']);
-    expect(categoriesFor('income').map((c) => c.id)).toEqual(['income']);
-    expect(categoriesFor('interest').map((c) => c.id)).toEqual(['interest']);
-    expect(categoriesFor('rewards').map((c) => c.id)).toEqual(['cashback']);
-    expect(categoriesFor('withdrawal').map((c) => c.id)).toEqual(['cash_withdrawal']);
-    expect(categoriesFor('investment').map((c) => c.id)).toEqual(['investment']);
-    expect(categoriesFor('self_transfer').map((c) => c.id)).toEqual(['transfer']);
-    expect(categoriesFor('adjustment').map((c) => c.id)).toEqual(['adjustment']);
+    expect(categoriesFor('bank_charge', TransactionType.Debit, SourceType.Bank).map((c) => c.id)).toEqual(['fees']);
+    expect(categoriesFor('income', TransactionType.Credit, SourceType.Bank).map((c) => c.id)).toEqual(['income']);
+    expect(categoriesFor('interest', TransactionType.Debit, SourceType.Bank).map((c) => c.id)).toEqual(['interest']);
+    expect(categoriesFor('rewards', TransactionType.Credit, SourceType.Bank).map((c) => c.id)).toEqual(['cashback']);
+    expect(categoriesFor('withdrawal', TransactionType.Debit, SourceType.Bank).map((c) => c.id)).toEqual(['cash_withdrawal']);
+    expect(categoriesFor('investment', TransactionType.Debit, SourceType.Bank).map((c) => c.id)).toEqual(['investment', 'loans']);
+    expect(categoriesFor('self_transfer', TransactionType.Debit, SourceType.Bank).map((c) => c.id)).toEqual(['transfer']);
+    expect(categoriesFor('adjustment', TransactionType.Debit, SourceType.Bank).map((c) => c.id)).toEqual(['adjustment']);
   });
 
-  it('returns the two-category sets for charge and debt_payment', () => {
-    expect(categoriesFor('charge').map((c) => c.id)).toEqual(['fees', 'taxes']);
-    expect(categoriesFor('debt_payment').map((c) => c.id)).toEqual(['cc_bill_payment', 'loans']);
+  it('returns the two-category sets for charge and debt', () => {
+    expect(categoriesFor('charge', TransactionType.Debit, SourceType.Bank).map((c) => c.id)).toEqual(['fees', 'taxes']);
+    expect(categoriesFor('debt', TransactionType.Debit, SourceType.Bank).map((c) => c.id)).toEqual(['cc_bill_payment', 'loans']);
   });
 
   it('never returns undefined entries — every mapped id resolves to a registered Category', () => {
@@ -106,11 +131,11 @@ describe('categoriesFor', () => {
     // shrinks, so assert every entry is a real Category instance.
     const subtypes = [
       'purchase', 'bank_charge', 'charge', 'income', 'interest', 'rewards',
-      'withdrawal', 'debt_payment', 'investment', 'self_transfer', 'adjustment',
+      'withdrawal', 'debt', 'investment', 'self_transfer', 'adjustment',
       'refund',
     ] as const;
     for (const sub of subtypes) {
-      for (const c of categoriesFor(sub)) {
+      for (const c of categoriesFor(sub, ['income', 'rewards', 'refund'].includes(sub) ? TransactionType.Credit : TransactionType.Debit, SourceType.Bank)) {
         expect(c).toBeTruthy();
         expect(typeof c.id).toBe('string');
       }
@@ -122,7 +147,7 @@ describe('categoriesFor', () => {
     // set is the union of the spending-eligible categories. 'fees' is listed
     // under both bank_charge and charge, so a naive concat lists it twice — the
     // union must dedup.
-    const ids = categoriesFor('refund').map((c) => c.id);
+    const ids = categoriesFor('refund', TransactionType.Credit, SourceType.Bank).map((c) => c.id);
 
     // A member from each contributing subtype is reachable.
     expect(ids).toEqual(expect.arrayContaining(['groceries', 'fees', 'taxes']));
@@ -138,29 +163,29 @@ describe('categoriesFor', () => {
 // that isn't reachable under its subtype (invalid_subtype_category).
 describe('isValidCombo', () => {
   it('is true for reachable (subtype, category) pairs', () => {
-    expect(isValidCombo('purchase', 'groceries')).toBe(true);
-    expect(isValidCombo('income', 'income')).toBe(true);
-    expect(isValidCombo('bank_charge', 'fees')).toBe(true);
-    expect(isValidCombo('charge', 'taxes')).toBe(true);
-    expect(isValidCombo('debt_payment', 'cc_bill_payment')).toBe(true);
+    expect(isValidCombo('purchase', 'groceries', TransactionType.Debit, SourceType.Bank)).toBe(true);
+    expect(isValidCombo('income', 'income', TransactionType.Credit, SourceType.Bank)).toBe(true);
+    expect(isValidCombo('bank_charge', 'fees', TransactionType.Debit, SourceType.Bank)).toBe(true);
+    expect(isValidCombo('charge', 'taxes', TransactionType.Debit, SourceType.Bank)).toBe(true);
+    expect(isValidCombo('debt', 'cc_bill_payment', TransactionType.Debit, SourceType.Bank)).toBe(true);
   });
 
   it('is false when the category is not reachable under the subtype', () => {
-    expect(isValidCombo('income', 'groceries')).toBe(false);
-    expect(isValidCombo('purchase', 'income')).toBe(false);
-    expect(isValidCombo('withdrawal', 'groceries')).toBe(false);
+    expect(isValidCombo('income', 'groceries', TransactionType.Credit, SourceType.Bank)).toBe(false);
+    expect(isValidCombo('purchase', 'income', TransactionType.Debit, SourceType.Bank)).toBe(false);
+    expect(isValidCombo('withdrawal', 'groceries', TransactionType.Debit, SourceType.Bank)).toBe(false);
   });
 
   it('is false for an unknown category id', () => {
-    expect(isValidCombo('purchase', 'nonexistent')).toBe(false);
+    expect(isValidCombo('purchase', 'nonexistent', TransactionType.Debit, SourceType.Bank)).toBe(false);
   });
 
   it('treats refund as reachable for purchase/bank_charge/charge categories only', () => {
-    expect(isValidCombo('refund', 'groceries')).toBe(true);
-    expect(isValidCombo('refund', 'fees')).toBe(true);
-    expect(isValidCombo('refund', 'taxes')).toBe(true);
+    expect(isValidCombo('refund', 'groceries', TransactionType.Credit, SourceType.Bank)).toBe(true);
+    expect(isValidCombo('refund', 'fees', TransactionType.Credit, SourceType.Bank)).toBe(true);
+    expect(isValidCombo('refund', 'taxes', TransactionType.Credit, SourceType.Bank)).toBe(true);
     // income and cash_withdrawal are not in the refund union.
-    expect(isValidCombo('refund', 'income')).toBe(false);
-    expect(isValidCombo('refund', 'cash_withdrawal')).toBe(false);
+    expect(isValidCombo('refund', 'income', TransactionType.Credit, SourceType.Bank)).toBe(false);
+    expect(isValidCombo('refund', 'cash_withdrawal', TransactionType.Credit, SourceType.Bank)).toBe(false);
   });
 });
