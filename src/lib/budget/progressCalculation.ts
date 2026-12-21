@@ -1,5 +1,3 @@
-import { monthKey } from '@/lib/dateFormatter';
-import { rolesOf, spendingContributionOf } from '@/lib/analytics';
 import type { Transaction } from '@/models/Transaction';
 import type { Currency, BudgetProgress } from '@/types';
 import { budgetUnits, budgetAmount, BudgetAmountError } from './allocationMoney';
@@ -18,23 +16,6 @@ export interface PeriodLike {
 
 export interface ProgressEntry extends Omit<BudgetProgress, 'status'> {
   status: BudgetProgress['status'] | 'fully-used';
-}
-
-export function aggregateSpendingByCategory(
-  transactions: Transaction[],
-  month: string,
-): Record<string, number> {
-  // General cashback is unallocated; only saved category spending and refunds belong here.
-  const spending: Record<string, number> = {};
-  for (const t of transactions) {
-    if (monthKey(t.date) !== month) continue;
-    const roles = rolesOf(t);
-    if (!roles.includes('spend') && !roles.includes('spendOffset')) continue;
-    const { grossSpend, spendRefunds } = spendingContributionOf(t);
-    const categoryId = t.category?.id || 'uncategorized';
-    spending[categoryId] = (spending[categoryId] || 0) + grossSpend - spendRefunds;
-  }
-  return spending;
 }
 
 // Compare exact integer units before rounding the displayed percentage.

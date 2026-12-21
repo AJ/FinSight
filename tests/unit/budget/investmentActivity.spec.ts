@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { SourceType } from '@/models/SourceType';
 import { rolesOf } from '@/lib/analytics';
-import { aggregateBudgetActivityByCategory } from '@/lib/budget/budgetActivity';
-import { computeBudgetProgress, aggregateSpendingByCategory } from '@/lib/budget/progressCalculation';
+import { spendingContributionOf } from '@/lib/analytics';
+import { computeBudgetProgress } from '@/lib/budget/progressCalculation';
 import { computeSparklineData } from '@/lib/budget/sparklineData';
 import { allocationHistory } from '@/lib/budget/allocationHistory';
 import { autoFillFromTransactions } from './planFromTransactions';
@@ -25,12 +25,11 @@ describe('E-07 budget investment activity', () => {
     const otherCategory = makeTransaction({ date: '2026-04-13', amount: 80,
       transactionSubType: 'investment', category: makeCategory('shopping') });
     expect(rolesOf(debit)).toEqual(['outflow', 'investment']);
-    expect(aggregateSpendingByCategory([debit], '2026-04')).toEqual({});
-    expect(aggregateBudgetActivityByCategory([debit, redemption, cardInvestment, otherCategory], '2026-04'))
-      .toEqual({ investment: 100 });
-    const { progress: [progress], history } = computeBudgetProgress({ allocations: [{ categoryId: 'investment', amount: 150 }] },
+    expect(spendingContributionOf(debit).grossSpend).toBe(0);
+    const { progress: entries, history } = computeBudgetProgress({ allocations: [{ categoryId: 'investment', amount: 150 }] },
       [debit, redemption, cardInvestment, otherCategory], '2026-04', currency);
-    expect(progress).toMatchObject({ categoryId: 'investment', budgeted: 150, spent: 100,
+    expect(entries).toHaveLength(1);
+    expect(entries[0]).toMatchObject({ categoryId: 'investment', budgeted: 150, spent: 100,
       remaining: 50, percentUsed: 66.7 });
     expect(computeSparklineData(history, 'investment', 1, new Date(2026, 3, 15)))
       .toEqual([{ month: '2026-04', amount: 100 }]);
@@ -60,7 +59,7 @@ describe('E-07 budget investment activity', () => {
       .toContain('Category budget activity in exactly those dates: 100.00');
   });
 
-  it('omits budget Insights when investment activity has a different billed currency', () => {
+  it('excludes foreign investment activity from both budget totals and category allocations', () => {
     const usdInvestment = makeTransaction({ date: '2025-12-10', amount: 100,
       type: 'debit', sourceType: SourceType.Bank, transactionSubType: 'investment',
       category: makeCategory('investment'), localCurrency: 'USD' });
@@ -68,7 +67,10 @@ describe('E-07 budget investment activity', () => {
       budgets: { '2025-12': makeBudgetPeriod({ month: '2025-12', income: 150,
         allocations: [{ categoryId: 'investment', amount: 150 }] }) },
       scope: 'all', currencyCode: 'INR', today: new Date(2025, 11, 20) });
-    expect(evidence?.budgetNotice).toContain('without currency conversion');
-    expect(evidence?.findings.some(f => f.family === 'budget')).toBe(false);
+    expect(evidence?.budgetNotice).toContain('1 transaction billed in USD');
+    expect(evidence?.findings.find(f => f.id === 'budget-overall')?.facts)
+      .toContain('Budget activity in matching dates: 0.00');
+    expect(evidence?.findings.find(f => f.id === 'budget-category-investment')?.facts)
+      .toContain('Category remaining across matching months: 150.00');
   });
 });

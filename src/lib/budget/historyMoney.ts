@@ -2,7 +2,7 @@ import { subMonths } from 'date-fns';
 import { currencyScale, minorUnits } from '@/lib/currencyPrecision';
 import { monthKey } from '@/lib/dateFormatter';
 import { budgetActivityContributionOf, isBudgetActivity } from './budgetActivity';
-import type { Currency, Transaction } from '@/types';
+import { SourceType, type Currency, type Transaction } from '@/types';
 import { moneyIssue } from '@/lib/analytics/monetaryPresentation';
 import { checkMonetaryInputs } from '@/lib/analytics/inputs';
 
@@ -45,6 +45,7 @@ export function monthlyActivity(
   });
   const scale = rows.length || !baseCurrency ? historyScale(rows, baseCurrency) : currencyScale(baseCurrency.code);
   const totals = new Map<string, bigint>();
+  const cardTotals = new Map<string, bigint>();
   const categories = new Map<string, Map<string, bigint>>();
   for (const row of rows) {
     const key = monthKey(row.date);
@@ -57,9 +58,12 @@ export function monthlyActivity(
     const group = categories.get(row.category.id) ?? new Map<string, bigint>();
     group.set(key, (group.get(key) ?? BigInt(0)) + BigInt(units));
     categories.set(row.category.id, group);
+    if (row.sourceType === SourceType.CreditCard) {
+      cardTotals.set(key, (cardTotals.get(key) ?? BigInt(0)) + BigInt(units));
+    }
     totals.set(key, (totals.get(key) ?? BigInt(0)) + BigInt(units));
   }
-  return { totals, categories, scale, rowCount: rows.length, excluded };
+  return { totals, cardTotals, categories, scale, rowCount: rows.length, excluded };
 }
 
 // Convert only the completed sum. Even a very large purchase followed by a

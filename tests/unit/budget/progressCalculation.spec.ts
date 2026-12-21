@@ -1,6 +1,5 @@
 import { describe, it, expect } from 'vitest';
 import {
-  aggregateSpendingByCategory,
   classifyBudgetStatus,
   computeBudgetProgress as track,
   computeSummaryTotals,
@@ -51,9 +50,13 @@ function income(overrides: { categoryId?: string; amount?: number; date?: Date }
   });
 }
 
-describe('aggregateSpendingByCategory', () => {
+function trackedAmounts(rows: Transaction[], month: string) {
+  return Object.fromEntries(computeBudgetProgress(null, rows, month).map(p => [p.categoryId, p.spent]));
+}
+
+describe('category spending in Budget Track', () => {
   it('returns empty record for no transactions', () => {
-    const result = aggregateSpendingByCategory([], '2026-04');
+    const result = trackedAmounts([], '2026-04');
     expect(result).toEqual({});
   });
 
@@ -64,7 +67,7 @@ describe('aggregateSpendingByCategory', () => {
       spend({ categoryId: 'dining', amount: 200 }),
     ];
 
-    const result = aggregateSpendingByCategory(txns, '2026-04');
+    const result = trackedAmounts(txns, '2026-04');
 
     expect(result).toEqual({ groceries: 800, dining: 200 });
   });
@@ -75,7 +78,7 @@ describe('aggregateSpendingByCategory', () => {
       spend({ categoryId: 'groceries', amount: 500 }),
     ];
 
-    const result = aggregateSpendingByCategory(txns, '2026-04');
+    const result = trackedAmounts(txns, '2026-04');
 
     expect(result).toEqual({ groceries: 500 });
   });
@@ -86,7 +89,7 @@ describe('aggregateSpendingByCategory', () => {
       spend({ categoryId: 'groceries', amount: 300 }),
     ];
 
-    const result = aggregateSpendingByCategory(txns, '2026-04');
+    const result = trackedAmounts(txns, '2026-04');
 
     expect(result).toEqual({ groceries: 300 });
   });
@@ -97,7 +100,7 @@ describe('aggregateSpendingByCategory', () => {
       refund({ categoryId: 'groceries', amount: 200 }),
     ];
 
-    const result = aggregateSpendingByCategory(txns, '2026-04');
+    const result = trackedAmounts(txns, '2026-04');
 
     expect(result).toEqual({ groceries: 300 });
   });
@@ -108,7 +111,7 @@ describe('aggregateSpendingByCategory', () => {
       refund({ categoryId: 'groceries', amount: 250 }),
     ];
 
-    const result = aggregateSpendingByCategory(txns, '2026-04');
+    const result = trackedAmounts(txns, '2026-04');
 
     expect(result).toEqual({ groceries: -150 });
   });
@@ -119,7 +122,7 @@ describe('aggregateSpendingByCategory', () => {
       spend({ categoryId: 'groceries', amount: 500 }),
     ];
 
-    const result = aggregateSpendingByCategory(txns, '2026-04');
+    const result = trackedAmounts(txns, '2026-04');
 
     expect(result).toEqual({ groceries: 500 });
   });
@@ -367,7 +370,7 @@ describe('computeAllocationSummary', () => {
 });
 
 it('counts negative stored debit magnitudes in spending', () => {
-  expect(aggregateSpendingByCategory([spend({ amount: -250 })], '2026-04')).toEqual({ shopping: 250 });
+  expect(trackedAmounts([spend({ amount: -250 })], '2026-04')).toEqual({ shopping: 250 });
 });
 
 it('cancels fractional refunds exactly in either order and sums category balances in paise', () => {

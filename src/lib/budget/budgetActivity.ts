@@ -1,4 +1,3 @@
-import { monthKey } from '@/lib/dateFormatter';
 import { rolesOf, spendingContributionOf } from '@/lib/analytics';
 import type { Transaction } from '@/models/Transaction';
 
@@ -14,16 +13,4 @@ export function budgetActivityContributionOf(t: Transaction): number {
   const { grossSpend, spendRefunds } = spendingContributionOf(t);
   return grossSpend - spendRefunds +
     (t.category?.id === 'investment' && roles.includes('investment') ? Math.abs(t.amount) : 0);
-}
-
-export function aggregateBudgetActivityByCategory(
-  transactions: Transaction[], month: string,
-): Record<string, number> {
-  const activity: Record<string, number> = {};
-  for (const row of transactions) {
-    if (Number.isNaN(row.date.getTime()) || monthKey(row.date) !== month || !isBudgetActivity(row)) continue;
-    const categoryId = row.category?.id || 'uncategorized';
-    activity[categoryId] = (activity[categoryId] ?? 0) + budgetActivityContributionOf(row);
-  }
-  return activity;
 }

@@ -2,7 +2,7 @@ import { describe, it, expect } from 'vitest';
 import { computeSparklineData as points, computeSparklineSVGPoints, getSparklineColor } from '@/lib/budget/sparklineData';
 import { makeTransaction, makeCategory } from '@tests/unit/factories';
 import '@/lib/categorization/categories';
-import { aggregateSpendingByCategory } from '@/lib/budget/progressCalculation';
+import { computeBudgetProgress } from '@/lib/budget/progressCalculation';
 import { monthlyActivity } from '@/lib/budget/historyMoney';
 import { addMonths, subMonths, startOfMonth } from 'date-fns';
 import { SourceType, type Transaction } from '@/types';
@@ -26,7 +26,8 @@ describe('computeSparklineData', () => {
       row('2026-02-12', 500, 'rewards', 'credit'), row('2026-02-13', 900, 'debt', 'credit')];
     const result = computeSparklineData(rows, groceriesId, 3, new Date(2026, 3, 30));
     expect(result.map(p => p.amount)).toEqual([60, -80, 0]);
-    result.forEach(point => expect(point.amount).toBe(aggregateSpendingByCategory(rows, point.month)[groceriesId]));
+    result.forEach(point => expect(point.amount).toBe(computeBudgetProgress(null, rows, point.month,
+      { code: 'INR', symbol: '₹', name: 'Indian Rupee' }).progress.find(p => p.categoryId === groceriesId)?.spent));
     expect(computeSparklineData([...rows].reverse(), groceriesId, 3, new Date(2026, 3, 30))).toEqual(result);
   });
   it('returns 5 points by default in chronological order', () => {
