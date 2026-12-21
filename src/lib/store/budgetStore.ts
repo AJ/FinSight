@@ -1,6 +1,6 @@
 import { create, type StateCreator } from 'zustand';
 import { persist } from 'zustand/middleware';
-import { BudgetPeriod, BudgetAllocation, BudgetProgress, Transaction, type Currency } from '@/types';
+import { BudgetPeriod, BudgetAllocation, Transaction, type Currency } from '@/types';
 import { computeBudgetProgress } from '@/lib/budget/progressCalculation';
 import { wholeBudgetAmount, splitBudgetUnits, BudgetAmountError } from '@/lib/budget/allocationMoney';
 
@@ -23,7 +23,7 @@ interface BudgetStore {
   clearAll: () => void;
   autoDistribute: (month: string, projectedSpending: Record<string, number>, currency: Currency) => void;
   dismissNotification: (type: 'noBudget' | 'eom', month: string) => void;
-  computeProgress: (month: string, transactions: Transaction[]) => BudgetProgress[];
+  computeProgress: (month: string, transactions: Transaction[], currency: Currency) => ReturnType<typeof computeBudgetProgress>;
 }
 
 type PersistedBudgetState = Pick<BudgetStore, 'periods' | 'notifications'>;
@@ -188,9 +188,9 @@ const budgetCreator: StateCreator<BudgetStore, [], [['zustand/persist', BudgetSt
         });
       },
 
-      computeProgress: (month, transactions) => {
+      computeProgress: (month, transactions, currency) => {
         const period = get().periods[month];
-        return computeBudgetProgress(period, transactions, month);
+        return computeBudgetProgress(period, transactions, month, currency);
       },
       }),
       {

@@ -1,10 +1,11 @@
 'use client';
 
-import { BudgetProgress, Currency } from '@/types';
+import type { ProgressEntry } from '@/lib/budget/progressCalculation';
+import { Currency } from '@/types';
 import { buildHighlights } from '@/lib/budget/highlights';
 
 interface BudgetHighlightsProps {
-  progress: BudgetProgress[];
+  progress: ProgressEntry[];
   currency: Currency;
 }
 

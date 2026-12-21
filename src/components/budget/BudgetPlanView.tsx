@@ -67,10 +67,13 @@ export function BudgetPlanView({
   const historyIssue = history instanceof BudgetHistoryError;
   const hasSpendingHistory = !historyIssue && Object.values(history.forecasts).some(value => value > 0);
   const historyWarning = !historyIssue && (!hasSpendingHistory || history.observedMonths.length < 3);
+  const exclusion = !historyIssue && history.exclusionNotice
+    ? `Budget history for ${history.windowLabel} includes only activity billed in ${currency.code}. ${history.exclusionNotice}`
+    : '';
   const historyNotice = historyIssue
     ? `${history.message} Auto-fill is unavailable; templates use their default categories. Manual allocations remain available.`
     : history.rowCount === 0
-      ? `Auto-fill unavailable: no recorded budget activity in ${history.windowLabel}, the three months before this budget. Templates and manual allocations are available.`
+      ? `Auto-fill unavailable: no recorded budget activity${exclusion ? ` billed in ${currency.code}` : ''} in ${history.windowLabel}, the three months before this budget. Templates and manual allocations are available.`
       : !hasSpendingHistory
         ? `Auto-fill unavailable: history in ${history.windowLabel} has no positive budget activity after refunds. Templates and manual allocations are available.`
         : `Auto-fill uses ${history.rowCount} budget activity ${history.rowCount === 1 ? 'record' : 'records'} from ${history.observedLabel}, within ${history.windowLabel}. Based only on imported records; missing months are not treated as zero activity. This budget month is excluded.`;
@@ -113,12 +116,13 @@ export function BudgetPlanView({
 
   const canApplyTemplate = income > 0 && !budgetIssue && !hasInvalidText;
   const canAutoFill = canApplyTemplate && hasSpendingHistory;
-  const historyHelp = hasInvalidText ? 'Correct the highlighted amounts to use Auto-fill or templates.'
-    : canApplyTemplate ? historyNotice : `${historyNotice} Enter a valid positive total budget to use Auto-fill or templates.`;
+  const historyHelp = [exclusion, hasInvalidText ? 'Correct the highlighted amounts to use Auto-fill or templates.'
+    : canApplyTemplate ? historyNotice : `${historyNotice} Enter a valid positive total budget to use Auto-fill or templates.`].filter(Boolean).join(' ');
   const HistoryIcon = historyIssue ? CircleAlert : historyWarning || !canApplyTemplate ? TriangleAlert : Info;
 
   return (
     <div className="space-y-5">
+      {exclusion && <p role="status" className="text-sm text-warning">{exclusion}</p>}
       {suggestionIssue && <p role="status" className="text-sm text-muted-foreground">{suggestionIssue} You can enter a budget manually.</p>}
       {/* Suggestions are applied only on request; history must not overwrite a draft. */}
       <div className="bg-card border-l-4 border-l-primary border border-border rounded-lg px-5 py-4">

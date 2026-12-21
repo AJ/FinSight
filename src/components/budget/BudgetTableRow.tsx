@@ -1,44 +1,41 @@
 'use client';
 
 import { createElement, memo, useMemo } from 'react';
-import { startOfMonth } from 'date-fns';
-import { BudgetProgress, Currency, Transaction } from '@/types';
+import { Currency } from '@/types';
 import { formatCurrency } from '@/lib/currencyFormatter';
 import { getCategoryDisplay, getCategoryIcon } from '@/components/transactions/CategoryBadge';
-import { computeSparklineData, computeSparklineSVGPoints, getSparklineColor } from '@/lib/budget/sparklineData';
-import { getStatusDisplay } from '@/lib/budget/progressCalculation';
+import { type SparklinePoint, computeSparklineSVGPoints, getSparklineColor } from '@/lib/budget/sparklineData';
+import { getStatusDisplay, type ProgressEntry } from '@/lib/budget/progressCalculation';
 import { cn } from '@/lib/utils';
+import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
+import { BUDGET_TABLE_COLUMNS } from './budgetTableLayout';
 
 interface BudgetTableRowProps {
-  progress: BudgetProgress;
+  progress: ProgressEntry;
   currency: Currency;
-  transactions: Transaction[];
-  selectedMonth: string;
-  hasBudget: boolean;
+  sparkline: SparklinePoint[];
+  exclusion?: string;
 }
 
 export const BudgetTableRow = memo(function BudgetTableRow({
   progress,
   currency,
-  transactions,
-  selectedMonth,
+  sparkline,
+  exclusion,
 }: BudgetTableRowProps) {
-  const { categoryId, budgeted, spent, remaining, percentUsed, status } = progress;
+  const { categoryId, budgeted, spent, remaining, status } = progress;
   const display = getCategoryDisplay(categoryId);
-  const sparkline = useMemo(
-    () => computeSparklineData(transactions, categoryId, 5, startOfMonth(new Date(selectedMonth + '-01'))),
-    [transactions, categoryId, selectedMonth]
-  );
   const config = getStatusDisplay(status);
+  const { polyline, dots, zeroY } = useMemo(() => computeSparklineSVGPoints(sparkline), [sparkline]);
 
-  const isOverBudget = percentUsed >= 100;
-  const sparklineColor = getSparklineColor(percentUsed);
+  const isOverBudget = status === 'over-budget';
+  const sparklineColor = getSparklineColor(status);
   const isNotSet = status === 'not-set';
 
   return (
     <div
       className={cn(
-        'grid grid-cols-[1.8fr_0.8fr_0.8fr_0.8fr_1.5fr_1.2fr_80px] items-center py-3.5 px-4 border-b border-border/40 hover:bg-muted/20 transition-colors text-sm',
+        `grid ${BUDGET_TABLE_COLUMNS} items-center py-3.5 px-4 border-b border-border/40 hover:bg-muted/20 transition-colors text-sm`,
         isNotSet && 'opacity-60'
       )}
     >
@@ -54,6 +51,16 @@ export const BudgetTableRow = memo(function BudgetTableRow({
           {createElement(getCategoryIcon(categoryId), { className: 'h-4 w-4' })}
         </div>
         <span className="font-medium text-sm">{display.name}</span>
+        {exclusion && (
+          <TooltipProvider>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <button type="button" aria-label={`Excluded transactions for ${display.name}`} className="text-warning px-1">*</button>
+              </TooltipTrigger>
+              <TooltipContent>{exclusion}</TooltipContent>
+            </Tooltip>
+          </TooltipProvider>
+        )}
       </div>
 
       {/* Budget */}
@@ -67,7 +74,7 @@ export const BudgetTableRow = memo(function BudgetTableRow({
 
       {/* Spent */}
       <div className={cn('text-center', isOverBudget && budgeted > 0 && 'text-red-400')}>
-        {formatCurrency(spent, currency, false)}
+        {formatCurrency(spent, currency, true)}
       </div>
 
       {/* Remaining */}
@@ -84,15 +91,13 @@ export const BudgetTableRow = memo(function BudgetTableRow({
 
       {/* Sparkline */}
       <div>
+        {!sparkline.length ? <span className="block text-center">—</span> :
         <svg width="100%" height="28" viewBox="0 0 100 28" preserveAspectRatio="none">
-          <line x1="0" y1="26" x2="100" y2="26" stroke="currentColor" strokeOpacity="0.06" strokeWidth="0.5" />
+          <line x1="0" y1={zeroY} x2="100" y2={zeroY} stroke="currentColor" strokeOpacity="0.06" strokeWidth="0.5" />
           {isOverBudget && budgeted > 0 && (
             <line x1="0" y1="8" x2="100" y2="8" stroke="#ef4444" strokeWidth="0.5" strokeDasharray="3,3" opacity="0.25" />
           )}
-          {sparkline.length > 1 && (() => {
-            const { polyline, dots } = computeSparklineSVGPoints(sparkline);
-
-            return (
+          {sparkline.length > 1 && (
               <g>
                 <polyline
                   fill="none"
@@ -113,9 +118,8 @@ export const BudgetTableRow = memo(function BudgetTableRow({
                   />
                 ))}
               </g>
-            );
-          })()}
-        </svg>
+          )}
+        </svg>}
       </div>
 
       {/* Status */}

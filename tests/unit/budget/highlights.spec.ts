@@ -1,11 +1,24 @@
 import { describe, it, expect } from 'vitest';
 import { buildHighlights } from '@/lib/budget/highlights';
-import { makeBudgetProgress } from '@tests/unit/factories';
+import { computeBudgetProgress } from '@/lib/budget/progressCalculation';
+import { makeBudgetProgress, makeCategory, makeTransaction } from '@tests/unit/factories';
 import '@/lib/categorization/categories';
 
 const INR = { code: 'INR', symbol: '₹', name: 'Indian Rupee' };
 
 describe('buildHighlights', () => {
+  it('distinguishes a fully used budget from an overrun', () => {
+    const [progress] = computeBudgetProgress(
+      { allocations: [{ categoryId: 'groceries', amount: 1000 }] },
+      [makeTransaction({ category: makeCategory('groceries'), amount: 1000,
+        date: '2026-04-10', type: 'debit', transactionSubType: 'purchase' })],
+      '2026-04', INR,
+    ).progress;
+
+    expect(progress.status).toBe('fully-used');
+    expect(buildHighlights([progress], INR)[0].text).toBe('Groceries has used the full budget');
+  });
+
   it('returns empty array when all budgets are zero', () => {
     const progress = [
       makeBudgetProgress({ categoryId: 'groceries', budgeted: 0, spent: 0, status: 'not-set' }),
@@ -54,7 +67,7 @@ describe('buildHighlights', () => {
 
     expect(result).toHaveLength(1);
     expect(result[0].type).toBe('warning');
-    expect(result[0].text).toContain('at 84%');
+    expect(result[0].text).toBe('Groceries: 84% of budget used');
     expect(result[0].dotColor).toBe('bg-yellow-500');
   });
 
@@ -74,7 +87,7 @@ describe('buildHighlights', () => {
 
     expect(result).toHaveLength(1);
     expect(result[0].type).toBe('on-track');
-    expect(result[0].text).toContain('on track at 40%');
+    expect(result[0].text).toBe('Groceries: 40% of budget used');
     expect(result[0].dotColor).toBe('bg-green-500');
   });
 
@@ -201,3 +214,11 @@ describe('buildHighlights', () => {
     expect(result[0].text).toContain('2,000');
   });
 });
+
+it.each([[799.99, '<80%'], [999.99, '<100%'], [996, '99.6%'], [-100, '₹100 more in refunds'] ] as const)(
+  'keeps the highlight consistent with the remaining balance for %s', (amount, expected) => {
+    const row = makeTransaction({category:makeCategory('groceries'), date:'2026-04-10', amount:Math.abs(amount),
+      type: amount < 0 ? 'credit' : 'debit', transactionSubType: amount < 0 ? 'refund' : 'purchase'});
+    const progress = computeBudgetProgress({allocations:[{categoryId:'groceries',amount:1000}]},[row],'2026-04', INR).progress;
+    expect(buildHighlights(progress,INR)[0].text).toContain(expected);
+  });

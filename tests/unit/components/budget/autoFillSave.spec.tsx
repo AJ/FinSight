@@ -46,7 +46,7 @@ describe('allocation history supplied to the Plan controls', () => {
     expect(fill().hasAttribute('disabled')).toBe(true);
     view.rerender(<BudgetPlanView {...props} transactions={dining} currency={{ code: 'USD', symbol: '$', name: 'US Dollar' }} />);
     expect(fill().hasAttribute('disabled')).toBe(true);
-    expect(screen.getByText(/budget is in USD/)).toBeTruthy();
+    expect(screen.getByRole('status').textContent?.includes('billed in INR')).toBeTruthy();
     view.rerender(<BudgetPlanView {...props} income={0} />);
     expect(screen.getByText(/Enter a valid total budget to get started/)).toBeTruthy();
     expect(props.onSave).not.toHaveBeenCalled();

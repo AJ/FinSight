@@ -40,7 +40,8 @@ export function computeTemplateAllocation(input: TemplateApplyInput): TemplateAp
   const categoryIds = getBudgetableCategoryIds();
   const forecasts = history instanceof BudgetHistoryError ? {} : history.forecasts;
   const historyIssue = history instanceof BudgetHistoryError
-    ? `${history.message} Template uses its default categories instead.` : undefined;
+    ? `${history.message} Template uses its default categories instead.`
+    : history.exclusionNotice && !history.rowCount ? 'No eligible activity in the budget currency. Template uses its default categories.' : undefined;
   const hasHistory = Object.values(forecasts).some(v => v > 0);
 
   const needsCats = Category.getByGroup('needs').map(c => c.id);

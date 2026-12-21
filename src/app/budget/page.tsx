@@ -19,7 +19,7 @@ import { computeTemplateAllocation, type TemplateId } from '@/lib/budget/templat
 import { computeAllocationSummary, computeSummaryTotals } from '@/lib/budget/progressCalculation';
 import { findCarryForwardState, isBudgetDirty } from '@/lib/budget/carryForward';
 import { suggestMonthlyBudget } from '@/lib/budget/suggestion';
-import { BudgetHistoryError } from '@/lib/budget/historyMoney';
+import { BudgetHistoryError, exclusionText } from '@/lib/budget/historyMoney';
 import { BudgetAmountError, wholeBudgetDraftIssue } from '@/lib/budget/allocationMoney';
 import { parseBudgetMonth } from '@/lib/budget/budgetMonth';
 import { startOfMonth } from 'date-fns';
@@ -75,22 +75,32 @@ function BudgetPageContent() {
     [selectedMonth, budgetStore.periods, transactions, currency]
   );
 
-  const monthTransactions = useMemo(
-    () => transactions.filter(t => monthKey(t.date) === selectedMonth),
-    [transactions, selectedMonth]
-  );
-
-  const progress = useMemo(
-    () => budgetStore.computeProgress(selectedMonth, monthTransactions),
-    [budgetStore, selectedMonth, monthTransactions]
-  );
-
-  const summaryData = useMemo(() =>
-    computeSummaryTotals(progress, period?.income ?? null),
-  [progress, period]);
+  const tracking = useMemo(() => {
+    if (tab !== 'track') return null;
+    try {
+      const { progress, history } = budgetStore.computeProgress(selectedMonth, transactions, currency);
+      const current = history.excluded.filter(row => row.month === selectedMonth);
+      const earlier = history.excluded.filter(row => row.month !== selectedMonth);
+      return {
+        progress, history,
+        summary: computeSummaryTotals(progress, period?.income ?? null, currency),
+        excluded: current.length > 0,
+        notice: current.length
+          ? `${history.totals.has(selectedMonth) ? 'Budget calculations include only activity' : 'No budget activity was'} billed in ${currency.code}. ${exclusionText(current)}`
+          : '',
+        trendNotice: history.trendIssue || (earlier.length
+          ? `Earlier months in the trend include only ${currency.code} activity. ${exclusionText(earlier)}` : ''),
+      };
+    } catch (error) {
+      if (error instanceof BudgetHistoryError || error instanceof BudgetAmountError) return error;
+      throw error;
+    }
+  }, [tab, selectedMonth, transactions, currency, budgetStore, period]);
 
   const hasBudget = !!period;
-  const hasAnyData = hasBudget || monthTransactions.length > 0;
+  const hasAnyData = useMemo(() => hasBudget || transactions.some(t =>
+    !Number.isNaN(t.date.getTime()) && monthKey(t.date) === selectedMonth),
+  [hasBudget, transactions, selectedMonth]);
 
   const initialPlan = useMemo(() => findCarryForwardState({
     month: selectedMonth,
@@ -346,29 +356,32 @@ function BudgetPageContent() {
             selectedMonth={selectedMonth}
             onSetupBudget={handleEditBudget}
           />
-        ) : tab === 'track' ? (
+        ) : tracking instanceof Error ? (
+          <p role="alert">{tracking.message}</p>
+        ) : tracking ? (
           <>
             <BudgetSummaryCards
-              income={summaryData.income}
-              budgeted={summaryData.budgeted}
-              spent={summaryData.spent}
-              remaining={summaryData.remaining}
+              {...tracking.summary}
+              selectedMonth={selectedMonth}
+              excluded={tracking.excluded}
               currency={currency}
               hasBudget={hasBudget}
             />
 
-            {!hasBudget && monthTransactions.length > 0 && (
+            {tracking.notice && <p role="status" className="text-sm text-warning">* {tracking.notice}</p>}
+            {!hasBudget && (
               <BudgetInfoBanner onSetBudget={handleEditBudget} />
             )}
 
             {hasBudget && (
-              <BudgetHighlights progress={progress} currency={currency} />
+              <BudgetHighlights progress={tracking.progress} currency={currency} />
             )}
 
+            {tracking.trendNotice && <p className="text-sm text-muted-foreground">{tracking.trendNotice}</p>}
             <BudgetTable
-              progress={progress}
+              progress={tracking.progress}
               currency={currency}
-              transactions={transactions}
+              history={tracking.history}
               selectedMonth={selectedMonth}
               hasBudget={hasBudget}
               onEditBudget={handleEditBudget}

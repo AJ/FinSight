@@ -2,7 +2,7 @@ import { format } from 'date-fns';
 import type { Currency, Transaction } from '@/types';
 import { forecastAllBudgetCategories } from '@/lib/forecaster';
 import { getBudgetableCategoryIds } from './categoryEligibility';
-import { BudgetHistoryError, monthlyActivity, previousBudgetMonths } from './historyMoney';
+import { BudgetHistoryError, exclusionText, monthlyActivity, previousBudgetMonths } from './historyMoney';
 import { budgetMonthDate, parseBudgetMonth } from './budgetMonth';
 
 /** One shared basis for Auto-fill, its availability notice and template categories. */
@@ -16,6 +16,7 @@ export function allocationHistory(transactions: Transaction[], month: string, cu
   const history = monthlyActivity(transactions, previous[0] ?? target, target, currency, new Set(categoryIds));
   const observedMonths = [...history.totals.keys()].sort();
   return {
+    exclusionNotice: exclusionText(history.excluded),
     forecasts: forecastAllBudgetCategories(categoryIds, history.categories, history.scale),
     rowCount: history.rowCount,
     observedMonths,

@@ -1,5 +1,6 @@
 'use client';
 
+import { toast } from 'sonner';
 import { useMemo } from 'react';
 import { useBudgetStore } from '@/lib/store/budgetStore';
 import { Button } from '@/components/ui/button';
@@ -7,15 +8,18 @@ import { format } from 'date-fns';
 import { useRouter } from 'next/navigation';
 import { AlertTriangle } from 'lucide-react';
 import { getApplicableNotification, getNotificationLabels } from '@/lib/budget/notificationLogic';
+import { budgetMonthDate } from '@/lib/budget/budgetMonth';
+import { useLocalCalendarDay } from '@/lib/useLocalCalendarDay';
 
 export function BudgetNotificationBanner() {
   const router = useRouter();
   const periods = useBudgetStore((s) => s.periods);
   const notifications = useBudgetStore((s) => s.notifications);
   const dismissNotification = useBudgetStore((s) => s.dismissNotification);
+  const today = useLocalCalendarDay();
 
   const notification = useMemo(() => {
-    const today = new Date();
+    if (!today) return null;
     const currentMonth = format(today, 'yyyy-MM');
     const nextMonth = format(
       new Date(today.getFullYear(), today.getMonth() + 1, 1),
@@ -31,28 +35,23 @@ export function BudgetNotificationBanner() {
       dismissedNoBudget: notifications.dismissedNoBudget,
       dismissedEOM: notifications.dismissedEOM,
     });
-  }, [notifications.dismissedEOM, notifications.dismissedNoBudget, periods]);
+  }, [today, notifications.dismissedEOM, notifications.dismissedNoBudget, periods]);
 
   if (!notification) return null;
 
   const handleAction = () => {
-    if (notification.type === 'eom') {
-      const currentMonth = format(new Date(), 'yyyy-MM');
-      const store = useBudgetStore.getState();
-      if (store.getPeriod(currentMonth)) {
-        store.carryForward(currentMonth, notification.month);
-      }
-      router.push(`/budget?tab=plan&month=${notification.month}`);
-    } else {
-      router.push(`/budget?tab=plan&month=${notification.month}`);
-    }
+    router.push(`/budget?tab=plan&month=${notification.month}`);
   };
 
   const handleDismiss = () => {
-    dismissNotification(notification.type === 'noBudget' ? 'noBudget' : 'eom', notification.month);
+    try {
+      dismissNotification(notification.type, notification.month);
+    } catch {
+      toast.error('Couldn’t dismiss the budget reminder. Please try again.');
+    }
   };
 
-  const monthLabel = format(new Date(notification.month + '-01'), 'MMMM yyyy');
+  const monthLabel = format(budgetMonthDate(notification.month), 'MMMM yyyy');
   const { message, actionLabel, dismissLabel } = getNotificationLabels(notification, monthLabel);
 
   return (

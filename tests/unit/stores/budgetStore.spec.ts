@@ -82,7 +82,7 @@ describe('useBudgetStore (redesigned)', () => {
       store.setAllocation('2026-04', 'dining', 8000);
       store.savePeriod('2026-04');
 
-      const progress = store.computeProgress('2026-04', []);
+      const progress = store.computeProgress('2026-04', [], {code:'INR', symbol:'₹', name:'Indian Rupee'}).progress;
       expect(progress).toHaveLength(2);
       expect(progress.find(p => p.categoryId === 'groceries')!.status).toBe('on-track');
       expect(progress.find(p => p.categoryId === 'groceries')!.spent).toBe(0);
@@ -97,13 +97,13 @@ describe('useBudgetStore (redesigned)', () => {
         makeTransaction({ category: makeCategory('groceries'), amount: 8500, date: new Date('2026-04-10') }),
       ];
 
-      const progress = store.computeProgress('2026-04', txns);
+      const progress = store.computeProgress('2026-04', txns, {code:'INR', symbol:'₹', name:'Indian Rupee'}).progress;
       const groceries = progress.find(p => p.categoryId === 'groceries')!;
       expect(groceries.percentUsed).toBe(85);
       expect(groceries.status).toBe('warning');
     });
 
-    it('marks category as over-budget at 100%+', () => {
+    it('marks category as over-budget above 100%', () => {
       const store = useBudgetStore.getState();
       store.setAllocation('2026-04', 'groceries', 10000);
       store.savePeriod('2026-04');
@@ -112,7 +112,7 @@ describe('useBudgetStore (redesigned)', () => {
         makeTransaction({ category: makeCategory('groceries'), amount: 12000, date: new Date('2026-04-10') }),
       ];
 
-      const progress = store.computeProgress('2026-04', txns);
+      const progress = store.computeProgress('2026-04', txns, {code:'INR', symbol:'₹', name:'Indian Rupee'}).progress;
       const groceries = progress.find(p => p.categoryId === 'groceries')!;
       expect(groceries.status).toBe('over-budget');
       expect(groceries.remaining).toBe(-2000);
@@ -126,7 +126,7 @@ describe('useBudgetStore (redesigned)', () => {
         makeTransaction({ category: makeCategory('groceries'), amount: 500, date: new Date('2026-04-10') }),
       ];
 
-      const progress = store.computeProgress('2026-04', txns);
+      const progress = store.computeProgress('2026-04', txns, {code:'INR', symbol:'₹', name:'Indian Rupee'}).progress;
       const groceries = progress.find(p => p.categoryId === 'groceries')!;
       expect(groceries.status).toBe('not-set');
       expect(groceries.budgeted).toBe(0);
@@ -278,7 +278,7 @@ describe('useBudgetStore (redesigned)', () => {
         makeTransaction({ category: makeCategory('dining'), amount: 3000, date: new Date('2026-04-10') }),
       ];
 
-      const progress = store.computeProgress('2026-04', txns);
+      const progress = store.computeProgress('2026-04', txns, {code:'INR', symbol:'₹', name:'Indian Rupee'}).progress;
       const groceries = progress.find(p => p.categoryId === 'groceries')!;
       const dining = progress.find(p => p.categoryId === 'dining')!;
 
@@ -290,7 +290,7 @@ describe('useBudgetStore (redesigned)', () => {
       const store = useBudgetStore.getState();
       store.savePeriod('2026-04');
 
-      const progress = store.computeProgress('2026-04', []);
+      const progress = store.computeProgress('2026-04', [], {code:'INR', symbol:'₹', name:'Indian Rupee'}).progress;
       expect(progress).toEqual([]);
     });
 
@@ -304,7 +304,7 @@ describe('useBudgetStore (redesigned)', () => {
         makeTransaction({ category: makeCategory('groceries'), amount: 3000, date: new Date('2026-04-10') }),
       ];
 
-      const progress = store.computeProgress('2026-04', txns);
+      const progress = store.computeProgress('2026-04', txns, {code:'INR', symbol:'₹', name:'Indian Rupee'}).progress;
       const groceries = progress.find(p => p.categoryId === 'groceries')!;
 
       expect(groceries.spent).toBe(3000);
@@ -320,7 +320,7 @@ describe('useBudgetStore (redesigned)', () => {
         makeTransaction({ category: makeCategory('groceries'), amount: 2000, date: new Date('2026-04-10') }),
       ];
 
-      const progress = store.computeProgress('2026-04', txns);
+      const progress = store.computeProgress('2026-04', txns, {code:'INR', symbol:'₹', name:'Indian Rupee'}).progress;
       const groceries = progress.find(p => p.categoryId === 'groceries')!;
 
       expect(groceries.spent).toBe(2000);

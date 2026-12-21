@@ -78,14 +78,15 @@ describe('Auto-fill history tooltip and availability', () => {
     expect(history().textContent).toContain('Sep 2025');
   });
 
-  it('distinguishes blocking currency errors from neutral full-window history', () => {
+  it('discloses excluded currencies without losing usable history', () => {
     const input = props([spend('2025-07-10'), spend('2025-08-10'), spend('2025-09-10')]);
     const view = render(<BudgetPlanView {...input} />);
     expect(history().textContent).toContain('Jul 2025–Sep 2025');
     view.rerender(<BudgetPlanView {...input} transactions={[...input.transactions,
       makeTransaction({ date: '2025-09-15', localCurrency: 'USD', transactionSubType: 'purchase' })]} />);
-    expect(history().textContent).toContain('Cannot combine billed currencies');
-    expect(autoFill().disabled).toBe(true);
+    expect(history().textContent).toContain('USD');
+    expect(history().textContent).toContain('3 budget activity records');
+    expect(autoFill().disabled).toBe(false);
   });
 
   it('uses a larger heading and allows the empty-state explanation to use available width', () => {

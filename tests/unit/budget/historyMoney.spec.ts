@@ -16,15 +16,18 @@ describe('budget history units', () => {
     expect(suggestMonthlyBudget('2026-04', { '2026-03': makeBudgetPeriod({ month: '2026-03', income: 700 }) },
       [row('USD')], base)?.amount).toBe(700);
   });
-  it('does not turn unusable recorded spending into zero or omit a conflicting month', () => {
-    expect(() => suggestMonthlyBudget('2026-04', {}, [row('INR'), row('USD', 'dining', '2026-02-15')], base)).toThrow(BudgetHistoryError);
-    expect(() => suggestMonthlyBudget('2026-04', {}, [row('USD')], base)).toThrow(/budget is in INR/);
+  it('excludes foreign-only months from averages and never proposes a zero for missing INR history', () => {
+    expect(suggestMonthlyBudget('2026-04', {}, [row('INR'), row('USD', 'dining', '2026-02-15')], base))
+      .toMatchObject({ amount: 100, months: ['2026-03'] });
+    expect(suggestMonthlyBudget('2026-04', {}, [row('USD')], base)).toBeNull();
   });
-  it('checks cross-category units before allocating and validates single-category forecasts', () => {
-    const rows = [row('INR'), row('USD', 'dining')];
-    expect(() => allocationHistory(rows, '2026-04', base)).toThrow(BudgetHistoryError);
-    expect(() => allocationHistory([rows[1]], '2026-04', base)).toThrow(BudgetHistoryError);
-    expect(() => autoFillFromTransactions({ month: '2026-04', localIncome: 1000, transactions: rows, baseCurrency: base })).toThrow(BudgetHistoryError);
+  it('uses only INR purchases for Auto-fill and template category choices', () => {
+    const transactions = [row('INR'), row('USD', 'dining')];
+    const input = { month: '2026-04', localIncome: 1000, transactions, baseCurrency: base };
+    expect(allocationHistory(transactions, input.month, base).rowCount).toBe(1);
+    expect(autoFillFromTransactions(input)?.allocations).toEqual({ groceries: 1000 });
+    expect(templateFromTransactions({ ...input, template: '50/30/20' })?.allocations).toEqual({ groceries: 500 });
+    expect(autoFillFromTransactions({ ...input, transactions: [transactions[1]] })).toBeNull();
   });
   it('keeps base-only templates usable with an explicit default-category notice', () => {
     const input = { month: '2026-04', template: '50/30/20' as const, localIncome: 1000, baseCurrency: base };

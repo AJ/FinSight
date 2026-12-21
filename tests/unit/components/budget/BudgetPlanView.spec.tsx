@@ -17,7 +17,7 @@ function setup(amount: number, suggestion: BudgetSuggestion | null) {
 }
 
 describe('budget suggestion controls', () => {
-  it('explains blocked history without disabling manual editing, saving or templates', () => {
+  it('explains excluded history without disabling manual editing, saving or templates', () => {
     const onIncomeChange = vi.fn();
     render(<BudgetPlanView month="2026-04" income={1000} allocations={{ groceries: 500 }}
       visibleCategoryIds={['groceries']} hiddenCategoryIds={[]}
@@ -28,7 +28,7 @@ describe('budget suggestion controls', () => {
       onAutoFill={vi.fn()} onApplyTemplate={vi.fn()} onReset={vi.fn()} onSave={vi.fn()} />);
     const autoFill = screen.getByRole('button', {
       name: 'Auto-fill',
-      description: /recorded activity is in USD, but your budget is in INR\. No conversion applied\./,
+      description: /1 transaction billed in USD/,
     });
     expect(autoFill.hasAttribute('disabled')).toBe(true);
     expect((screen.getByRole('button', { name: 'Template' }) as HTMLButtonElement).disabled).toBe(false);

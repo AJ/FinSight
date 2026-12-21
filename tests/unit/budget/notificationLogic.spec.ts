@@ -7,7 +7,7 @@ describe('getApplicableNotification', () => {
 
   it('returns null when current month has a budget and it is not the 28th', () => {
     const result = getApplicableNotification({
-      today: new Date('2026-04-15'),
+      today: new Date(2026, 3, 15),
       currentMonth: apr2026,
       nextMonth: may2026,
       hasCurrentMonthBudget: true,
@@ -18,9 +18,9 @@ describe('getApplicableNotification', () => {
     expect(result).toBeNull();
   });
 
-  it('returns "no budget" toast when no budget for current month (before 28th)', () => {
+  it('returns "no budget" banner when no budget for current month (before 28th)', () => {
     const result = getApplicableNotification({
-      today: new Date('2026-04-15'),
+      today: new Date(2026, 3, 15),
       currentMonth: apr2026,
       nextMonth: may2026,
       hasCurrentMonthBudget: false,
@@ -33,7 +33,7 @@ describe('getApplicableNotification', () => {
 
   it('returns null when "no budget" was already dismissed for this month', () => {
     const result = getApplicableNotification({
-      today: new Date('2026-04-15'),
+      today: new Date(2026, 3, 15),
       currentMonth: apr2026,
       nextMonth: may2026,
       hasCurrentMonthBudget: false,
@@ -44,9 +44,19 @@ describe('getApplicableNotification', () => {
     expect(result).toBeNull();
   });
 
+  it('waits until local midnight before showing the next-month reminder', () => {
+    const state = {
+      currentMonth: apr2026, nextMonth: may2026, hasCurrentMonthBudget: true,
+      hasNextMonthBudget: false, dismissedNoBudget: null, dismissedEOM: null,
+    };
+    expect(getApplicableNotification({ ...state, today: new Date(2026, 3, 27, 23, 59, 59) })).toBeNull();
+    expect(getApplicableNotification({ ...state, today: new Date(2026, 3, 28) }))
+      .toEqual({ type: 'eom', month: may2026 });
+  });
+
   it('returns EOM reminder on 28th when no budget for next month', () => {
     const result = getApplicableNotification({
-      today: new Date('2026-04-28'),
+      today: new Date(2026, 3, 28),
       currentMonth: apr2026,
       nextMonth: may2026,
       hasCurrentMonthBudget: true,
@@ -57,9 +67,9 @@ describe('getApplicableNotification', () => {
     expect(result).toEqual({ type: 'eom', month: may2026 });
   });
 
-  it('EOM reminder supersedes "no budget" toast (both apply)', () => {
+  it('EOM reminder supersedes "no budget" banner (both apply)', () => {
     const result = getApplicableNotification({
-      today: new Date('2026-04-28'),
+      today: new Date(2026, 3, 28),
       currentMonth: apr2026,
       nextMonth: may2026,
       hasCurrentMonthBudget: false,
@@ -72,7 +82,7 @@ describe('getApplicableNotification', () => {
 
   it('falls through to "no budget" when EOM was dismissed', () => {
     const result = getApplicableNotification({
-      today: new Date('2026-04-28'),
+      today: new Date(2026, 3, 28),
       currentMonth: apr2026,
       nextMonth: may2026,
       hasCurrentMonthBudget: false,
@@ -85,7 +95,7 @@ describe('getApplicableNotification', () => {
 
   it('returns null when both dismissed', () => {
     const result = getApplicableNotification({
-      today: new Date('2026-04-28'),
+      today: new Date(2026, 3, 28),
       currentMonth: apr2026,
       nextMonth: may2026,
       hasCurrentMonthBudget: false,
@@ -96,9 +106,9 @@ describe('getApplicableNotification', () => {
     expect(result).toBeNull();
   });
 
-  it('returns null when next month has budget (after 28th)', () => {
+  it('returns null when next month has budget (on the 28th)', () => {
     const result = getApplicableNotification({
-      today: new Date('2026-04-28'),
+      today: new Date(2026, 3, 28),
       currentMonth: apr2026,
       nextMonth: may2026,
       hasCurrentMonthBudget: true,

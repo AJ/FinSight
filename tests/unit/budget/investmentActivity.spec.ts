@@ -28,11 +28,11 @@ describe('E-07 budget investment activity', () => {
     expect(aggregateSpendingByCategory([debit], '2026-04')).toEqual({});
     expect(aggregateBudgetActivityByCategory([debit, redemption, cardInvestment, otherCategory], '2026-04'))
       .toEqual({ investment: 100 });
-    const [progress] = computeBudgetProgress({ allocations: [{ categoryId: 'investment', amount: 150 }] },
-      [debit, redemption, cardInvestment, otherCategory], '2026-04');
+    const { progress: [progress], history } = computeBudgetProgress({ allocations: [{ categoryId: 'investment', amount: 150 }] },
+      [debit, redemption, cardInvestment, otherCategory], '2026-04', currency);
     expect(progress).toMatchObject({ categoryId: 'investment', budgeted: 150, spent: 100,
-      remaining: 50, percentUsed: 67 });
-    expect(computeSparklineData([debit, redemption], 'investment', 1, new Date(2026, 3, 15)))
+      remaining: 50, percentUsed: 66.7 });
+    expect(computeSparklineData(history, 'investment', 1, new Date(2026, 3, 15)))
       .toEqual([{ month: '2026-04', amount: 100 }]);
   });
 

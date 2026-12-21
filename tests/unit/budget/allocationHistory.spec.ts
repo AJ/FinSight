@@ -62,7 +62,7 @@ describe('allocation history follows the selected budget month', () => {
   it('checks billed currencies only within the same eligible history window', () => {
     const foreign = makeTransaction({ date: '2026-09-15', localCurrency: 'USD' });
     expect(allocationHistory([spend('2025-09-15'), foreign], '2025-10', currency).rowCount).toBe(1);
-    expect(() => allocationHistory([foreign], '2026-10', currency)).toThrow(BudgetHistoryError);
+    expect(allocationHistory([foreign], '2026-10', currency)).toMatchObject({ rowCount: 0, observedMonths: [], exclusionNotice: expect.stringContaining('USD') });
   });
 
   it('uses the median of observed months; missing months are not zero', () => {

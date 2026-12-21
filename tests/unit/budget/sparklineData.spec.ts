@@ -1,13 +1,34 @@
 import { describe, it, expect } from 'vitest';
-import { computeSparklineData, computeSparklineSVGPoints, getSparklineColor } from '@/lib/budget/sparklineData';
+import { computeSparklineData as points, computeSparklineSVGPoints, getSparklineColor } from '@/lib/budget/sparklineData';
 import { makeTransaction, makeCategory } from '@tests/unit/factories';
-import { CategoryType } from '@/models';
 import '@/lib/categorization/categories';
+import { aggregateSpendingByCategory } from '@/lib/budget/progressCalculation';
+import { monthlyActivity } from '@/lib/budget/historyMoney';
+import { addMonths, subMonths, startOfMonth } from 'date-fns';
+import { SourceType, type Transaction } from '@/types';
+
+function computeSparklineData(rows: Transaction[], id: string, count: number, ref: Date) {
+  const start = startOfMonth(ref);
+  const history = monthlyActivity(rows, subMonths(start, count - 1), addMonths(start, 1),
+    {code:'INR', symbol:'₹', name:'Indian Rupee'});
+  return points(history, id, count, ref);
+}
 
 const groceriesId = 'groceries';
 const diningId = 'dining';
 
 describe('computeSparklineData', () => {
+  it('matches budget net spending including refund-only and cancelled months, excluding cashback and payments', () => {
+    const row = (date: string, amount: number, transactionSubType: string, type: 'credit' | 'debit' = 'debit') =>
+      makeTransaction({ date, amount, transactionSubType, type, category: makeCategory(groceriesId), sourceType: SourceType.CreditCard });
+    const rows = [row('2026-02-10', 100, 'purchase'), row('2026-02-11', 40, 'refund', 'credit'),
+      row('2026-03-10', 80, 'refund', 'credit'), row('2026-04-10', 20, 'purchase'), row('2026-04-11', 20, 'refund', 'credit'),
+      row('2026-02-12', 500, 'rewards', 'credit'), row('2026-02-13', 900, 'debt', 'credit')];
+    const result = computeSparklineData(rows, groceriesId, 3, new Date(2026, 3, 30));
+    expect(result.map(p => p.amount)).toEqual([60, -80, 0]);
+    result.forEach(point => expect(point.amount).toBe(aggregateSpendingByCategory(rows, point.month)[groceriesId]));
+    expect(computeSparklineData([...rows].reverse(), groceriesId, 3, new Date(2026, 3, 30))).toEqual(result);
+  });
   it('returns 5 points by default in chronological order', () => {
     const ref = new Date('2026-04-15');
 
@@ -19,11 +40,11 @@ describe('computeSparklineData', () => {
   });
 
   it('aggregates spending per month for category', () => {
-    const ref = new Date('2026-04-01');
+    const ref = new Date(2026, 3, 1);
     const transactions = [
-      makeTransaction({ category: makeCategory(groceriesId, CategoryType.Expense), amount: 100, date: new Date('2026-01-10') }),
-      makeTransaction({ category: makeCategory(groceriesId, CategoryType.Expense), amount: 200, date: new Date('2026-01-20') }),
-      makeTransaction({ category: makeCategory(groceriesId, CategoryType.Expense), amount: 300, date: new Date('2026-02-05') }),
+      makeTransaction({ category: makeCategory(groceriesId, true), amount: 100, date: new Date('2026-01-10') }),
+      makeTransaction({ category: makeCategory(groceriesId, true), amount: 200, date: new Date('2026-01-20') }),
+      makeTransaction({ category: makeCategory(groceriesId, true), amount: 300, date: new Date('2026-02-05') }),
     ];
 
     const result = computeSparklineData(transactions, groceriesId, 5, ref);
@@ -42,10 +63,10 @@ describe('computeSparklineData', () => {
   });
 
   it('ignores other categories', () => {
-    const ref = new Date('2026-04-01');
+    const ref = new Date(2026, 3, 1);
     const transactions = [
-      makeTransaction({ category: makeCategory(groceriesId, CategoryType.Expense), amount: 500, date: new Date('2026-03-10') }),
-      makeTransaction({ category: makeCategory(diningId, CategoryType.Expense), amount: 800, date: new Date('2026-03-10') }),
+      makeTransaction({ category: makeCategory(groceriesId, true), amount: 500, date: new Date('2026-03-10') }),
+      makeTransaction({ category: makeCategory(diningId, true), amount: 800, date: new Date('2026-03-10') }),
     ];
 
     const result = computeSparklineData(transactions, groceriesId, 5, ref);
@@ -55,13 +76,13 @@ describe('computeSparklineData', () => {
   });
 
   it('ignores non-expense transactions', () => {
-    const ref = new Date('2026-04-01');
-    const groceriesExpense = makeCategory(groceriesId, CategoryType.Expense);
-    const groceriesIncome = makeCategory(groceriesId, CategoryType.Income);
+    const ref = new Date(2026, 3, 1);
+    const groceriesExpense = makeCategory(groceriesId, true);
+    const groceriesIncome = makeCategory(groceriesId, false);
 
     const transactions = [
       makeTransaction({ category: groceriesExpense, amount: 500, date: new Date('2026-03-10') }),
-      makeTransaction({ category: groceriesIncome, amount: 1000, date: new Date('2026-03-10') }),
+      makeTransaction({ category: groceriesIncome, amount: 1000, type: 'credit', transactionSubType: 'income', date: new Date('2026-03-10') }),
     ];
 
     const result = computeSparklineData(transactions, groceriesId, 5, ref);
@@ -72,8 +93,8 @@ describe('computeSparklineData', () => {
   });
 
   it('uses absolute values for amounts', () => {
-    const ref = new Date('2026-04-01');
-    const groceriesExpense = makeCategory(groceriesId, CategoryType.Expense);
+    const ref = new Date(2026, 3, 1);
+    const groceriesExpense = makeCategory(groceriesId, true);
 
     const transactions = [
       makeTransaction({ category: groceriesExpense, amount: -250, date: new Date('2026-03-10') }),
@@ -86,7 +107,7 @@ describe('computeSparklineData', () => {
   });
 
   it('respects custom months parameter', () => {
-    const ref = new Date('2026-04-01');
+    const ref = new Date(2026, 3, 1);
 
     const result = computeSparklineData([], groceriesId, 3, ref);
 
@@ -106,7 +127,7 @@ describe('computeSparklineData', () => {
   });
 
   it('returns all amounts zero when no matching transactions', () => {
-    const ref = new Date('2026-04-01');
+    const ref = new Date(2026, 3, 1);
 
     const result = computeSparklineData([], groceriesId, 5, ref);
 
@@ -116,6 +137,18 @@ describe('computeSparklineData', () => {
 });
 
 describe('computeSparklineSVGPoints', () => {
+  it.each([[100, 0, -100], [-100, -50, 0], [-10, -10, -10], [0, 0, 0]])('keeps signed values within graph bounds: %j', (...amounts) => {
+    const data = amounts.map((amount, i) => ({ month: `2026-0${i + 1}`, amount }));
+    const { dots, zeroY } = computeSparklineSVGPoints(data);
+    dots.forEach(dot => { expect(Number.isFinite(dot.y)).toBe(true); expect(dot.y).toBeGreaterThanOrEqual(6); expect(dot.y).toBeLessThanOrEqual(22); });
+    expect(zeroY).toBeGreaterThanOrEqual(6);
+    expect(zeroY).toBeLessThanOrEqual(22);
+    dots.forEach((dot, i) => {
+      if (amounts[i] > 0) expect(dot.y).toBeLessThan(zeroY);
+      if (amounts[i] < 0) expect(dot.y).toBeGreaterThan(zeroY);
+      if (amounts[i] === 0) expect(dot.y).toBe(zeroY);
+    });
+  });
   it('returns empty result for single data point', () => {
     const result = computeSparklineSVGPoints([{ month: '2026-01', amount: 100 }]);
     expect(result.polyline).toBe('');
@@ -174,11 +207,6 @@ describe('computeSparklineSVGPoints', () => {
     // First dot at paddingX=10, last at width-paddingX=190
     expect(dots[0].x).toBeCloseTo(10);
     expect(dots[1].x).toBeCloseTo(190);
-    // Max value (100) should be at top (y = height - paddingBottom = 50 - 8 = 42)
-    // Min value (0) should be at bottom (y = 50 - 8 = 42... wait, min=0 so y = 50-8-(0/100)*34 = 42)
-    // Actually: max = 100, drawHeight = 50 - 8 - 8 = 34
-    // dot[0] amount=0: y = 50 - 8 - (0/100)*34 = 42
-    // dot[1] amount=100: y = 50 - 8 - (100/100)*34 = 8
     expect(dots[0].y).toBeCloseTo(42);
     expect(dots[1].y).toBeCloseTo(8);
   });
@@ -201,19 +229,24 @@ describe('computeSparklineSVGPoints', () => {
 });
 
 describe('getSparklineColor', () => {
-  it('returns red for 100% and above', () => {
-    expect(getSparklineColor(100)).toBe('#ef4444');
-    expect(getSparklineColor(150)).toBe('#ef4444');
+  it('returns red for the over-budget status', () => {
+    expect(getSparklineColor('over-budget')).toBe('#ef4444');
   });
 
-  it('returns yellow for 80-99%', () => {
-    expect(getSparklineColor(80)).toBe('#eab308');
-    expect(getSparklineColor(99)).toBe('#eab308');
+  it('returns yellow for the warning status', () => {
+    expect(getSparklineColor('warning')).toBe('#eab308');
   });
 
-  it('returns green for under 80%', () => {
-    expect(getSparklineColor(79)).toBe('#22c55e');
-    expect(getSparklineColor(0)).toBe('#22c55e');
-    expect(getSparklineColor(50)).toBe('#22c55e');
+  it('returns green for on-track and no-budget statuses', () => {
+    expect(getSparklineColor('on-track')).toBe('#22c55e');
+    expect(getSparklineColor('not-set')).toBe('#22c55e');
   });
+});
+
+it('draws December through leap February without shifting a local month boundary', () => {
+  const rows = [makeTransaction({date:new Date(2024,1,29,23,59), amount:90, category:makeCategory(groceriesId)}),
+    makeTransaction({date:new Date(2024,2,1), amount:30, category:makeCategory(groceriesId)})];
+  expect(computeSparklineData(rows, groceriesId, 3, new Date(2024,1,1))).toEqual([
+    {month:'2023-12',amount:0}, {month:'2024-01',amount:0}, {month:'2024-02',amount:90},
+  ]);
 });

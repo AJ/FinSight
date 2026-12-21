@@ -14,9 +14,6 @@ function historyScale(rows: Transaction[], baseCurrency?: Currency) {
     amount: row.amount, currency: row.localCurrency })), baseCurrency);
   const issue = moneyIssue(readiness);
   if (issue) throw new BudgetHistoryError(`Budget activity history unavailable. ${issue}`);
-  if (baseCurrency && readiness.status === 'ready' && readiness.currency.code !== baseCurrency.code) {
-    throw new BudgetHistoryError(`Budget activity history unavailable: recorded activity is in ${readiness.currency.code}, but your budget is in ${baseCurrency.code}. No conversion applied.`);
-  }
   return readiness.status === 'ready' ? currencyScale(readiness.currency.code) : 1;
 }
 
@@ -24,15 +21,29 @@ export function previousBudgetMonths(target: Date) {
   return [3, 2, 1].map(offset => subMonths(target, offset)).filter(date => date.getFullYear() >= 1);
 }
 
-// Validate the whole selection before grouping so different categories cannot
-// silently contribute amounts in different currencies to a single allocation.
+export type Exclusion = { month: string; categoryId: string; code: string };
+
+export function exclusionText(rows: Exclusion[]) {
+  const codes = [...new Set(rows.map(row => row.code))].sort().join(', ');
+  return rows.length ? `Excludes ${rows.length} transaction${rows.length === 1 ? '' : 's'} billed in ${codes}.` : '';
+}
+
+// Only eligible billed amounts affect a budget. Original foreign charges
+// already billed in the base currency are included at their billed amount.
 export function monthlyActivity(
   transactions: Transaction[], start: Date, target: Date, baseCurrency?: Currency,
   eligible?: ReadonlySet<string>,
 ) {
-  const rows = transactions.filter(row => row.date >= start && row.date < target &&
-    (!eligible || eligible.has(row.category.id)) && isBudgetActivity(row));
-  const scale = historyScale(rows, baseCurrency);
+  const excluded: Exclusion[] = [];
+  const rows = transactions.filter(row => {
+    if (!(row.date >= start && row.date < target) ||
+        (eligible && !eligible.has(row.category.id)) || !isBudgetActivity(row)) return false;
+    const code = row.localCurrency.code.trim().toUpperCase();
+    if (!baseCurrency || code === baseCurrency.code.trim().toUpperCase()) return true;
+    excluded.push({ month: monthKey(row.date), categoryId: row.category.id, code });
+    return false;
+  });
+  const scale = rows.length || !baseCurrency ? historyScale(rows, baseCurrency) : currencyScale(baseCurrency.code);
   const totals = new Map<string, bigint>();
   const categories = new Map<string, Map<string, bigint>>();
   for (const row of rows) {
@@ -48,7 +59,7 @@ export function monthlyActivity(
     categories.set(row.category.id, group);
     totals.set(key, (totals.get(key) ?? BigInt(0)) + BigInt(units));
   }
-  return { totals, categories, scale, rowCount: rows.length };
+  return { totals, categories, scale, rowCount: rows.length, excluded };
 }
 
 // Convert only the completed sum. Even a very large purchase followed by a
