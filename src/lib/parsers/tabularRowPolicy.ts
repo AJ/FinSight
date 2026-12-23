@@ -3,14 +3,20 @@ import type { ColumnMapping } from './columnDetection';
 
 const isEmpty = (value: unknown): boolean => value == null || String(value).trim() === '';
 
-/** Exact balance labels in a single Amount layout are snapshots, not movements.
- * A directional column or any additional narration prevents this exclusion. */
-export function isAmountOnlyBalanceSummary(row: Record<string, unknown>, mapping: ColumnMapping): boolean {
-  if (!mapping.amountCol || mapping.debitCol || mapping.creditCol || mapping.typeCol) return false;
+/** Only an exact label with no posting evidence can be a snapshot.
+ * A populated Type, extra narration or conflicting totals require review. */
+export function balanceSummary(row: Record<string, unknown>, mapping: ColumnMapping, values: AmountFields): 'skip' | 'conflict' | null {
   const narration = mapping.descriptionCols.map(column => String(row[column] ?? '').trim()).filter(Boolean);
-  if (narration.length !== 1) return false;
+  if (narration.length !== 1) return null;
   const label = narration[0].replace(/\s+/g, ' ').replace(/[:.]$/, '').trim();
-  return /^(?:(?:opening|closing|previous) balance|balance (?:brought forward|carried forward|b\/f|c\/f))$/i.test(label);
+  if (!/^(?:(?:opening|closing|previous) balance|balance (?:brought forward|carried forward|b\/f|c\/f))$/i.test(label)) return null;
+  const type = mapping.typeCol ? String(row[mapping.typeCol] ?? '').trim() : '';
+  if (type && type !== '0') return null;
+  if (values.debit || values.credit) return null;
+  if (values.balance !== null) {
+    return values.amount && values.amount !== values.balance ? 'conflict' : 'skip';
+  }
+  return values.amount !== null ? 'skip' : null;
 }
 
 /** Only source-proven non-data rows may be ignored; do not guess at footers. */

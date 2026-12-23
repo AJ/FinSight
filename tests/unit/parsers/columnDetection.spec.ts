@@ -1,107 +1,34 @@
 import { describe, it, expect } from 'vitest';
 import {
-  normalizeHeader,
-  matchesAny,
-  findColumn,
   detectColumns,
   resolveAmount,
-  DATE_KEYWORDS,
-  DEBIT_KEYWORDS,
-  CREDIT_KEYWORDS,
 } from '@/lib/parsers/columnDetection';
 import type { ColumnMapping } from '@/lib/parsers/columnDetection';
 import { TransactionType } from '@/types';
 
-describe('normalizeHeader', () => {
-  it('lowercases input', () => {
-    expect(normalizeHeader('DATE')).toBe('date');
+describe('header normalization through the production mapper', () => {
+  it.each(['DATE', ' date ', ' Date (DD/MM) ', 'Transaction Date'])('recognizes %s', header => {
+    expect(detectColumns([header]).dateCol).toBe(header);
   });
-
-  it('trims whitespace', () => {
-    expect(normalizeHeader('  date  ')).toBe('date');
+  it.each(['Amount (₹)', 'Amount 1', 'AMOUNT'])('preserves the supplied heading %s', header => {
+    expect(detectColumns([header]).amountCol).toBe(header);
   });
-
-  it('strips non-alphanumeric except spaces and forward slashes', () => {
-    expect(normalizeHeader('  Date (DD/MM)  ')).toBe('date dd/mm');
+  it.each(['credit', 'CREDIT', 'Credit Amount', 'cr'])('recognizes %s as credit', header => {
+    expect(detectColumns([header]).creditCol).toBe(header);
   });
-
-  it('keeps digits', () => {
-    expect(normalizeHeader('Column 1')).toBe('column 1');
+  it.each(['withdrawal amount', 'dr', 'Debit'])('recognizes %s as debit', header => {
+    expect(detectColumns([header]).debitCol).toBe(header);
   });
-
-  it('removes currency symbols and parentheses', () => {
-    expect(normalizeHeader('Amount (₹)')).toBe('amount');
+  it.each(['cr/dr', 'dr/cr'])('recognizes %s as a single indicator', header => {
+    expect(detectColumns([header])).toMatchObject({ typeCol: header, debitCol: null, creditCol: null });
   });
-
-  it('returns empty string for empty input', () => {
-    expect(normalizeHeader('')).toBe('');
+  it.each(['description', 'order', 'android', 'balance', ''])('ignores false direction matches in "%s"', header => {
+    expect(detectColumns([header])).toMatchObject({ debitCol: null, creditCol: null });
   });
 });
 
-describe('matchesAny — basic matching', () => {
-  it('matches an exact keyword', () => {
-    expect(matchesAny('credit', CREDIT_KEYWORDS)).toBe(true);
-  });
-
-  it('matches case-insensitively', () => {
-    expect(matchesAny('CREDIT', CREDIT_KEYWORDS)).toBe(true);
-    expect(matchesAny('Credit', CREDIT_KEYWORDS)).toBe(true);
-  });
-
-  it('matches multi-word keywords', () => {
-    expect(matchesAny('credit amount', CREDIT_KEYWORDS)).toBe(true);
-    expect(matchesAny('withdrawal amount', DEBIT_KEYWORDS)).toBe(true);
-  });
-
-  it('matches standalone short keywords', () => {
-    expect(matchesAny('cr', CREDIT_KEYWORDS)).toBe(true);
-    expect(matchesAny('dr', DEBIT_KEYWORDS)).toBe(true);
-  });
-
-  it('matches keyword inside slash-separated header via word boundary', () => {
-    expect(matchesAny('cr/dr', CREDIT_KEYWORDS)).toBe(true);
-    expect(matchesAny('dr/cr', DEBIT_KEYWORDS)).toBe(true);
-  });
-
-  it('returns false for non-matching header', () => {
-    expect(matchesAny('balance', CREDIT_KEYWORDS)).toBe(false);
-  });
-
-  it('returns false when keywords array is empty', () => {
-    expect(matchesAny('date', [])).toBe(false);
-  });
-});
-
-describe('matchesAny — word-boundary false positive prevention', () => {
-  it('"description" does NOT match CREDIT_KEYWORDS despite containing "cr"', () => {
-    expect(matchesAny('description', CREDIT_KEYWORDS)).toBe(false);
-  });
-
-  it('"order" does NOT match DEBIT_KEYWORDS', () => {
-    expect(matchesAny('order', DEBIT_KEYWORDS)).toBe(false);
-  });
-
-  it('"android" does NOT match DEBIT_KEYWORDS despite containing "dr"', () => {
-    expect(matchesAny('android', DEBIT_KEYWORDS)).toBe(false);
-  });
-});
-
-describe('findColumn', () => {
-  it('returns first matching header', () => {
-    expect(findColumn(['Date', 'Description', 'Amount'], DATE_KEYWORDS)).toBe('Date');
-  });
-
-  it('returns null when no header matches', () => {
-    expect(findColumn(['Foo', 'Bar'], DATE_KEYWORDS)).toBeNull();
-  });
-
-  it('returns first match when multiple headers match', () => {
-    expect(findColumn(['Date', 'Txn Date'], DATE_KEYWORDS)).toBe('Date');
-  });
-
-  it('returns null for empty headers', () => {
-    expect(findColumn([], DATE_KEYWORDS)).toBeNull();
-  });
+it('keeps the first date when several date headings exist', () => {
+  expect(detectColumns(['Date', 'Txn Date']).dateCol).toBe('Date');
 });
 
 describe('detectColumns', () => {
@@ -185,6 +112,25 @@ describe('detectColumns', () => {
 describe('resolveAmount', () => {
   const rawRow = { Debit: '500', Credit: '', Amount: '500', Type: '' };
 
+  it.each([[100, 20], [100, 100], [-100, 20], [100, -20], [-100, -20]])(
+    'rejects nonzero Debit %s and Credit %s without netting or selecting a side', (debit, credit) => {
+      const row = { Withdrawal: String(debit), Deposit: String(credit), Amount: '80', Type: 'debit' };
+      const result = resolveAmount({ debit, credit, amount: 80, typeValue: 'debit',
+        mapping: { dateCol: null, descriptionCols: [], amountCol: 'Amount', debitCol: 'Withdrawal', creditCol: 'Deposit', typeCol: 'Type', balanceCol: null },
+        rowIndex: 7, rawRow: row });
+      expect(result).toEqual({ ok: false, error: { rowIndex: 7, rawRow: row,
+        errorMessage: 'Row 7: both "Withdrawal" and "Deposit" contain nonzero amounts. FinSight cannot determine whether this is a debit or a credit.' } });
+    });
+
+  it.each([[100, 0, 'debit', 100], [0, 200, 'credit', 200], [-100, 0, 'debit', 100],
+    [0, -200, 'credit', 200], [100, null, 'debit', 100], [null, 200, 'credit', 200]] as const)(
+    'retains one-sided Debit %s and Credit %s', (debit, credit, type, amount) => {
+      const result = resolveAmount({ debit, credit, amount: null, typeValue: '',
+        mapping: { dateCol: null, descriptionCols: [], amountCol: null, debitCol: 'Debit', creditCol: 'Credit', typeCol: null, balanceCol: null },
+        rowIndex: 0, rawRow: { Debit: debit, Credit: credit } });
+      expect(result).toEqual({ ok: true, type, amount });
+    });
+
   it('returns debit when debit column has value and credit is empty', () => {
     const result = resolveAmount({
       debit: 500,
@@ -224,7 +170,7 @@ describe('resolveAmount', () => {
     expect(result.ok).toBe(false);
     if (!result.ok) {
       expect(result.error.rowIndex).toBe(3);
-      expect(result.error.errorMessage).toContain('both null or zero');
+      expect(result.error.errorMessage).toContain('Neither "Debit" nor "Credit" contains a transaction amount.');
     }
   });
 
@@ -303,7 +249,7 @@ describe('resolveAmount', () => {
     });
     expect(result.ok).toBe(false);
     if (!result.ok) {
-      expect(result.error.errorMessage).toContain('unparseable amount');
+      expect(result.error.errorMessage).toContain('The "Amount" column is missing a transaction amount.');
     }
   });
 
@@ -332,7 +278,7 @@ describe('resolveAmount', () => {
     });
     expect(result.ok).toBe(false);
     if (!result.ok) {
-      expect(result.error.errorMessage).toContain('unparseable debit');
+      expect(result.error.errorMessage).toContain('The "Debit" column is missing a transaction amount.');
     }
   });
 
@@ -361,7 +307,7 @@ describe('resolveAmount', () => {
     });
     expect(result.ok).toBe(false);
     if (!result.ok) {
-      expect(result.error.errorMessage).toContain('unparseable credit');
+      expect(result.error.errorMessage).toContain('The "Credit" column is missing a transaction amount.');
     }
   });
 

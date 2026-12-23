@@ -428,13 +428,13 @@ export function getLocaleForCurrency(code: string): string {
   return entry?.locale || "en-US";
 }
 
-/**
- * Try to detect currency from CSV/XLS column headers.
- * E.g. "Amount (INR)", "Debit (₹)", "Credit(Rs.)"
- */
-export function detectCurrencyFromHeaders(headers: string[]): Currency | null {
-  const joined = headers.join(" ");
-  return detectCurrencyFromText(joined);
+/** Read only a mapped monetary heading, cell format or currency field.
+ * Keep shared signs unresolved until all billed fields have been checked. */
+export function tabularCurrencyMarks(text: string): CurrencyMark[] {
+  return Array.from(text.matchAll(indicators), ([token]) => {
+    const key = token.toUpperCase();
+    return { text: token, codes: candidates.get(key) ?? [words.get(key)!] };
+  });
 }
 
 /**

@@ -1,69 +1,61 @@
 import * as XLSX from "xlsx";
-import { Transaction, Currency, Category, SourceType } from "@/types";
-import type { StatementType } from "@/types/creditCard";
-import { v4 as uuidv4 } from "uuid";
-import { parseDate, excelSerialToDate } from "./dateParser";
-import { detectCurrencyFromText } from "./currencyDetector";
-import type { ExtractionBundle, ParsingError } from "./contracts";
-import { debugLog, debugWarn } from '@/lib/utils/debug';
-import { detectColumns, type ColumnMapping, resolveAmount } from "./columnDetection";
+import { type Transaction, type Currency, SourceType } from '@/types';
+import type { StatementType } from '@/types/creditCard';
+import type { ExtractionBundle, ParsingError } from './contracts';
+import { debugLog, debugError } from '@/lib/utils/debug';
+import { detectColumns } from './columnDetection';
+import { readTabularStatement } from './tabularStatement';
+import { tabularCurrencyMarks } from './currencyDetector';
 
-export async function parseXLS(file: File, options?: { statementType?: StatementType }): Promise<ExtractionBundle> {
+export async function parseXLS(file: File, options: { statementType?: StatementType; defaultCurrency: Currency }): Promise<ExtractionBundle> {
   const statementType = options?.statementType ?? null;
   const sourceType = statementType === 'credit_card' ? SourceType.CreditCard : SourceType.Bank;
+  let workbook: XLSX.WorkBook;
   try {
     const arrayBuffer = await file.arrayBuffer();
-    const workbook = XLSX.read(arrayBuffer, {
+    workbook = XLSX.read(arrayBuffer, {
       type: 'array',
-      cellFormula: false,
+      cellFormula: true,
       cellHTML: false,
       cellStyles: false,
       cellNF: false,
-      sheetStubs: false,
+      sheetStubs: true,
     });
 
-    let best: { transactions: Transaction[]; currency: Currency | null; parsingErrors: ParsingError[]; warnings: string[] } = {
-      transactions: [],
-      currency: null,
-      parsingErrors: [],
-      warnings: [],
-    };
-    let rawText = '';
-
-    for (const sheetName of workbook.SheetNames) {
-      const worksheet = workbook.Sheets[sheetName];
-      const csv = XLSX.utils.sheet_to_csv(worksheet);
-      rawText += `Sheet: ${sheetName}\n${csv}\n\n`;
-
-      const result = parseSheet(worksheet, sourceType);
-      if (result.transactions.length > best.transactions.length) {
-        best = result;
-      }
-    }
-
-    const format = file.name.endsWith('.xls') ? 'xls' : 'xlsx';
-
-    return {
-      transactions: best.transactions,
-      currency: best.currency,
-      format,
-      fileName: file.name,
-      parseDate: new Date(),
-      statementType,
-      statementSummary: null,
-      verificationInputs: undefined,
-      warnings: best.warnings,
-      errors: [],
-      parsingErrors: best.parsingErrors,
-      rawText,
-    };
   } catch (error) {
-    console.error('Error parsing XLS/XLSX:', error);
+    debugError({ file: 'lib/parsers/xlsParser.ts', method: 'parseXLS', sensitive: true }, 'Error parsing XLS/XLSX:', error);
     throw new Error('Failed to parse Excel file');
   }
+
+  // Until worksheet selection is supported, never silently choose one or merge
+  // sheets. Count empty/hidden sheets too: their relevance is not ours to infer.
+  if (workbook.SheetNames.length > 1) {
+    throw new Error('This workbook contains multiple worksheets. Save the worksheet you want to import as a separate Excel or CSV file, then import it.');
+  }
+  const sheetName = workbook.SheetNames[0];
+  const worksheet = sheetName === undefined ? undefined : workbook.Sheets[sheetName];
+  if (!worksheet) throw new Error('This workbook contains no readable worksheet.');
+
+  const date1904 = workbook.Workbook?.WBProps?.date1904 === true;
+  const result = parseSheet(worksheet, sourceType, options.defaultCurrency, date1904);
+  const csv = XLSX.utils.sheet_to_csv(worksheet);
+  return {
+    transactions: result.transactions,
+    currency: result.currency,
+    format: file.name.toLowerCase().endsWith('.xls') ? 'xls' : 'xlsx',
+    fileName: file.name,
+    parseDate: new Date(),
+    statementType,
+    statementSummary: null,
+    verificationInputs: undefined,
+    warnings: result.warnings,
+    errors: [],
+    parsingErrors: result.parsingErrors,
+    rawText: `Sheet: ${sheetName}\n${csv}\n\n`,
+  };
 }
 
-function parseSheet(ws: XLSX.WorkSheet, sourceType: SourceType): {
+function parseSheet(ws: XLSX.WorkSheet, sourceType: SourceType, defaultCurrency: Currency, date1904: boolean): {
   transactions: Transaction[];
   currency: Currency | null;
   parsingErrors: ParsingError[];
@@ -74,164 +66,50 @@ function parseSheet(ws: XLSX.WorkSheet, sourceType: SourceType): {
   });
   if (rawRows.length === 0) return { transactions: [], currency: null, parsingErrors: [], warnings: [] };
 
-  const headers = Object.keys(rawRows[0]);
+  // Derive the schema from the actual headings. A formula without a cached
+  // result can cause SheetJS to omit even the key from the first data row.
+  const range = XLSX.utils.decode_range(ws['!ref']!);
+  const headers = XLSX.utils.sheet_to_json<string[]>(ws, {
+    header: 1, raw: false, range: { s: range.s, e: { r: range.s.r, c: range.e.c } }, defval: '',
+  })[0] ?? [];
   const mapping = detectColumns(headers);
 
   if (!mapping.dateCol || (!mapping.amountCol && !mapping.debitCol && !mapping.creditCol)) {
-    return { transactions: [], currency: null, parsingErrors: [], warnings: [] };
+    return { transactions: [], currency: null, parsingErrors: [{ rowIndex: -1, rawRow: {},
+      location: 'Worksheet header', errorMessage: 'Could not find both date and amount/debit/credit columns.' }], warnings: [] };
   }
 
-  const sampleText =
-    headers.join(' ') +
-    ' ' +
-    rawRows
-      .slice(0, 20)
-      .map((r) => Object.values(r).join(' '))
-      .join(' ');
-  const currency = detectCurrencyFromText(sampleText);
-
-  const transactions: Transaction[] = [];
-  const parsingErrors: ParsingError[] = [];
-
-  rawRows.forEach((row, index) => {
-    const result = parseRow(row, mapping, index, sourceType);
-    if (result.transaction) transactions.push(result.transaction);
-    if (result.error) parsingErrors.push(result.error);
+  // sheet_to_json turns error cells into blanks and returns raw numbers
+  // without display currencies. Inspect the original mapped cells as well.
+  // Use physical column positions, including blank columns and offset ranges.
+  const positions = new Map(headers.map((header, index) => [header, range.s.c + index]));
+  const billed = [mapping.amountCol, mapping.debitCol, mapping.creditCol];
+  const columns = [...billed, mapping.balanceCol, mapping.typeCol, ...(mapping.currencyCols ?? []),
+    ...(mapping.otherAmounts ?? [])];
+  const result = readTabularStatement({
+    rows: rawRows, mapping, sourceType, defaultCurrency, date1904,
+    location: (row, index) => typeof row.__rowNum__ === 'number'
+      ? `Worksheet row ${row.__rowNum__ + 1}` : `Excel data record ${index + 1}`,
+    inspectCells(row, marks) {
+      if (typeof row.__rowNum__ !== 'number') return;
+      for (const column of columns) {
+        if (!column) continue;
+        const c = positions.get(column);
+        if (c === undefined) continue;
+        const cell: XLSX.CellObject | undefined = ws[XLSX.utils.encode_cell({ c, r: row.__rowNum__ })];
+        if (!cell) continue;
+        if (cell.t === 'e') return `The ${column} column contains an Excel error (${cell.w ?? cell.v}).`;
+        if (cell.f && (cell.v == null || cell.t === 'z' || cell.v === '')) {
+          return `The ${column} formula has no saved result. Recalculate and save the workbook before importing.`;
+        }
+        if (cell.t === 'n' && billed.includes(column) && cell.w) {
+          marks.push(...tabularCurrencyMarks(cell.w));
+        }
+      }
+    },
   });
-
-  debugLog(`[XLS] Parsed ${transactions.length} transactions from ${rawRows.length} rows`);
-
-  const warnings: string[] = [];
-  if (parsingErrors.length > 0) {
-    warnings.push(`${parsingErrors.length} row(s) failed to parse. Check debug logs for details.`);
-  }
-
-  return { transactions, currency, parsingErrors, warnings };
-}
-
-function cleanAmount(raw: unknown): number | null {
-  if (raw === null || raw === undefined || raw === '') return null;
-  if (typeof raw === 'number') return raw === 0 ? null : raw;
-
-  const s = String(raw).trim();
-  if (s === '' || s === '-' || s === '--') return null;
-
-  let cleaned = s.replace(/[₹$€£¥₺₽₩₪₦₱₫৳฿A-Za-z\s]/g, '');
-  const isNeg = cleaned.startsWith('(') && cleaned.endsWith(')');
-  if (isNeg) cleaned = cleaned.slice(1, -1);
-
-  const lastComma = cleaned.lastIndexOf(',');
-  const lastDot = cleaned.lastIndexOf('.');
-  if (lastComma > lastDot && lastComma > 0) {
-    const after = cleaned.substring(lastComma + 1);
-    if (after.length <= 2 && /^\d+$/.test(after)) {
-      cleaned = cleaned.replace(/\./g, '').replace(',', '.');
-    } else {
-      cleaned = cleaned.replace(/,/g, '');
-    }
-  } else {
-    cleaned = cleaned.replace(/,/g, '');
-  }
-
-  const num = parseFloat(cleaned);
-  if (isNaN(num)) return null;
-  return isNeg ? -Math.abs(num) : num;
-}
-
-function parseRow(
-  row: Record<string, unknown>,
-  mapping: ColumnMapping,
-  rowIndex: number,
-  sourceType: SourceType,
-): { transaction: Transaction | null; error: ParsingError | null } {
-  const rawRow = row;
-
-  const rawDate = row[mapping.dateCol!];
-  let date: Date | null = null;
-  if (typeof rawDate === 'number') {
-    date = excelSerialToDate(rawDate);
-  } else {
-    date = parseDate(String(rawDate));
-  }
-  if (!date) {
-    const msg = `Row ${rowIndex}: unparseable date "${rawDate}"`;
-    debugWarn('xlsParser', msg, row);
-    return { transaction: null, error: { rowIndex, rawRow, errorMessage: msg } };
-  }
-
-  const descParts: string[] = [];
-  for (const col of mapping.descriptionCols) {
-    const val = String(row[col] ?? '').trim();
-    if (val.length > 0) descParts.push(val);
-  }
-  let description = descParts.join(' — ').trim();
-  if (!description) description = 'Transaction';
-
-  const debit = cleanAmount(row[mapping.debitCol!]);
-  const credit = cleanAmount(row[mapping.creditCol!]);
-  const amountRaw = cleanAmount(row[mapping.amountCol!]);
-  const typeValue = String(row[mapping.typeCol!] || '');
-
-  const result = resolveAmount({
-    debit,
-    credit,
-    amount: amountRaw,
-    typeValue,
-    mapping,
-    rowIndex,
-    rawRow,
+  debugLog({ file: 'lib/parsers/xlsParser.ts', method: 'parseSheet' }, 'Excel parsed', {
+    records: rawRows.length, transactions: result.transactions.length, issues: result.parsingErrors.length,
   });
-
-  if (!result.ok) {
-    debugWarn('xlsParser', result.error.errorMessage, row);
-    return { transaction: null, error: result.error };
-  }
-
-  const amount = result.amount;
-  const type = result.type;
-
-  let balance: number | undefined;
-  if (mapping.balanceCol) {
-    const bal = cleanAmount(row[mapping.balanceCol]);
-    if (bal !== null) balance = bal;
-  }
-
-  // D1: XLS emits type only — NO subtype. The classification pass (which runs on every
-  // import via enrichImportedTransactions) is the subtype authority and sets it.
-
-  return {
-    transaction: new Transaction(
-      uuidv4(),
-      date,
-      description,
-      amount,
-      type,
-      Category.fromId('other')!,
-      balance,
-      undefined,
-      JSON.stringify(row),
-      undefined,
-      undefined,
-      undefined,
-      sourceType,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      false,                                  // isInternational
-      undefined,                              // isAnomaly
-      undefined,                              // anomalyTypes
-      undefined,                              // anomalyDetails
-      undefined,                              // anomalyDismissed
-      undefined,                              // transactionSubType — set by the classification pass
-      undefined,                              // suggestedCategory
-      undefined,                              // llmConfidence — set by classification
-      1.0,                                    // verificationConfidence
-      undefined,                              // sourceFileHash
-    ),
-    error: null,
-  };
+  return result;
 }

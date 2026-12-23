@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { detectCurrencyFromText, detectCurrencyFromHeaders, getCurrencyByCode, getLocaleForCurrency } from '@/lib/parsers/currencyDetector';
+import { detectCurrencyFromText, getCurrencyByCode, getLocaleForCurrency } from '@/lib/parsers/currencyDetector';
 
 describe('detectCurrencyFromText — symbol detection', () => {
   it('detects INR by symbol ₹', () => {
@@ -69,18 +69,6 @@ describe('currency evidence', () => {
     ['kr 50', 'INR', undefined], ['TRYST', 'INR', undefined],
   ])('reads %s with %s configured', (text, preferred, expected) => {
     expect(detectCurrencyFromText(text!, preferred)?.code).toBe(expected);
-  });
-});
-
-describe('detectCurrencyFromHeaders', () => {
-  it('detects from column header with symbol', () => {
-    const result = detectCurrencyFromHeaders(['Amount (₹)', 'Date']);
-    expect(result?.code).toBe('INR');
-  });
-
-  it('detects from ISO code in header', () => {
-    const result = detectCurrencyFromHeaders(['Amount', 'INR']);
-    expect(result?.code).toBe('INR');
   });
 });
 

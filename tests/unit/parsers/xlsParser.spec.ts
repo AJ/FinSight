@@ -1,622 +1,103 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
-
-const mockSheetToJson = vi.fn();
-const mockSheetToCsv = vi.fn();
-const mockRead = vi.fn();
-
-vi.mock('xlsx', () => ({
-  read: (...args: unknown[]) => mockRead(...args),
-  utils: {
-    sheet_to_json: (...args: unknown[]) => mockSheetToJson(...args),
-    sheet_to_csv: (...args: unknown[]) => mockSheetToCsv(...args),
-  },
-}));
-
+import { describe, it, expect } from 'vitest';
+import { workbookFile } from '../helpers/workbookFixture';
 import { parseXLS } from '@/lib/parsers/xlsParser';
-import { makeFile } from '../factories';
+const INR = { code: 'INR', symbol: '₹', name: 'Indian Rupee' };
+const USD = { code: 'USD', symbol: '$', name: 'US Dollar' };
 
-function makeXlsFile(name = 'test.xlsx'): File {
-  return makeFile('dummy binary', name, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
-}
+const row = { Date: '2024-01-01', Description: 'Grocery', Amount: 50 };
+const parse = (rows: Record<string, unknown>[]) => parseXLS(workbookFile(rows), { defaultCurrency: INR });
 
-function makeWorkbookData(headers: string[], rows: Record<string, unknown>[]) {
-  return { headers, rows };
-}
-
-beforeEach(() => {
-  vi.clearAllMocks();
-});
-
-describe('parseXLS', () => {
-  it('parses single-sheet XLSX with standard headers', async () => {
-    const data = makeWorkbookData(
-      ['Date', 'Description', 'Debit', 'Credit', 'Balance'],
-      [
-        { Date: '01/01/2024', Description: 'Grocery', Debit: 50, Credit: '', Balance: 950 },
-        { Date: '02/01/2024', Description: 'Salary', Debit: '', Credit: 3000, Balance: 3950 },
-      ],
-    );
-
-    mockRead.mockReturnValue({
-      SheetNames: ['Sheet1'],
-      Sheets: { Sheet1: {} },
-    });
-    mockSheetToJson.mockReturnValue(data.rows);
-    mockSheetToCsv.mockReturnValue('Date,Description,Debit,Credit,Balance\n...');
-
-    const result = await parseXLS(makeXlsFile());
-
-    expect(result.transactions).toHaveLength(2);
-    expect(result.format).toBe('xlsx');
-    expect(result.fileName).toBe('test.xlsx');
+describe('real Excel workbook parsing', () => {
+  it.each(['test.xls', 'test.xlsx'])('decodes genuine %s bytes and preserves financial fields', async name => {
+    const result = await parseXLS(workbookFile([
+      { Date: '2024-01-01', Description: 'Grocery', Debit: 50, Credit: '', Balance: 950 },
+      { Date: '2024-01-02', Description: 'Salary', Debit: '', Credit: 3000, Balance: 3950 },
+    ], name), { defaultCurrency: INR });
+    expect(result.fileName).toBe(name);
+    expect(result.parsingErrors).toEqual([]);
+    expect(result.format).toBe(name.endsWith('.xls') ? 'xls' : 'xlsx');
+    expect(result.transactions.map(t => [t.description, t.amount, t.type, t.balance])).toEqual([
+      ['Grocery', 50, 'debit', 950], ['Salary', 3000, 'credit', 3950],
+    ]);
+    expect(result.transactions.every(t => t.transactionSubType === undefined && t.llmConfidence === undefined)).toBe(true);
     expect(result.statementType).toBeNull();
   });
-
-  it('does NOT assign a subtype — XLS emits type only; classification owns subtype (D1)', async () => {
-    const data = makeWorkbookData(
-      ['Date', 'Description', 'Debit', 'Credit', 'Balance'],
-      [
-        { Date: '01/01/2024', Description: 'Grocery', Debit: 50, Credit: '', Balance: 950 },
-        { Date: '02/01/2024', Description: 'Salary', Debit: '', Credit: 3000, Balance: 3950 },
-      ],
-    );
-
-    mockRead.mockReturnValue({ SheetNames: ['Sheet1'], Sheets: { Sheet1: {} } });
-    mockSheetToJson.mockReturnValue(data.rows);
-    mockSheetToCsv.mockReturnValue('Date,Description,Debit,Credit,Balance\n...');
-
-    const result = await parseXLS(makeXlsFile());
-
-    const grocery = result.transactions[0]; // debit
-    expect(grocery.transactionSubType).toBeUndefined();
-    expect(grocery.llmConfidence).toBeUndefined();
-
-    const salary = result.transactions[1]; // credit
-    expect(salary.transactionSubType).toBeUndefined();
-    expect(salary.llmConfidence).toBeUndefined();
-  });
-
-  it('parses multi-sheet workbook, selecting sheet with most rows', async () => {
-    const goodRows = [
-      { Date: '01/01/2024', Description: 'Grocery', Amount: 50 },
-      { Date: '02/01/2024', Description: 'Gas', Amount: 40 },
-    ];
-    const sparseRows = [
-      { Date: '01/01/2024', Amount: 10 },
-    ];
-
-    mockRead.mockReturnValue({
-      SheetNames: ['Summary', 'Transactions'],
-      Sheets: { Summary: {}, Transactions: {} },
-    });
-    mockSheetToJson
-      .mockReturnValueOnce(sparseRows)
-      .mockReturnValueOnce(goodRows);
-    mockSheetToCsv.mockReturnValue('');
-
-    const result = await parseXLS(makeXlsFile());
-
-    expect(result.transactions).toHaveLength(2);
-    expect(result.transactions[0].description).toBe('Grocery');
-  });
-
-  it('handles Excel serial date numbers with correct date', async () => {
-    const rows = [
-      { Date: 45292, Description: 'Test', Amount: 100 },
-    ];
-
-    mockRead.mockReturnValue({
-      SheetNames: ['Sheet1'],
-      Sheets: { Sheet1: {} },
-    });
-    mockSheetToJson.mockReturnValue(rows);
-    mockSheetToCsv.mockReturnValue('');
-
-    const result = await parseXLS(makeXlsFile());
-
-    expect(result.transactions).toHaveLength(1);
-    const d = result.transactions[0].date;
-    expect(d.getFullYear()).toBe(2024);
-    expect(d.getMonth()).toBe(0); // January
-    expect(d.getDate()).toBe(1);
-  });
-
-  it('detects .xls format from file extension', async () => {
-    mockRead.mockReturnValue({
-      SheetNames: ['Sheet1'],
-      Sheets: { Sheet1: {} },
-    });
-    mockSheetToJson.mockReturnValue([
-      { Date: '01/01/2024', Description: 'Test', Debit: 10, Credit: '' },
-    ]);
-    mockSheetToCsv.mockReturnValue('');
-
-    const result = await parseXLS(makeXlsFile('legacy.xls'));
-
-    expect(result.format).toBe('xls');
-  });
-
-  it('returns empty transactions for sheet with no matching headers', async () => {
-    mockRead.mockReturnValue({
-      SheetNames: ['Sheet1'],
-      Sheets: { Sheet1: {} },
-    });
-    mockSheetToJson.mockReturnValue([
-      { Foo: 'bar', Baz: 'qux' },
-    ]);
-    mockSheetToCsv.mockReturnValue('Foo,Baz\nbar,qux');
-
-    const result = await parseXLS(makeXlsFile());
-
-    expect(result.transactions).toHaveLength(0);
-  });
-
-  it('returns empty transactions for empty sheet', async () => {
-    mockRead.mockReturnValue({
-      SheetNames: ['Sheet1'],
-      Sheets: { Sheet1: {} },
-    });
-    mockSheetToJson.mockReturnValue([]);
-
-    const result = await parseXLS(makeXlsFile());
-
-    expect(result.transactions).toHaveLength(0);
-  });
-
-  it('sets credit_card sourceType when statementType option provided', async () => {
-    mockRead.mockReturnValue({
-      SheetNames: ['Sheet1'],
-      Sheets: { Sheet1: {} },
-    });
-    mockSheetToJson.mockReturnValue([
-      { Date: '01/01/2024', Description: 'Purchase', Amount: 500 },
-    ]);
-    mockSheetToCsv.mockReturnValue('');
-
-    const result = await parseXLS(makeXlsFile(), { statementType: 'credit_card' });
-
-    expect(result.statementType).toBe('credit_card');
-    expect(result.transactions[0].sourceType).toBe('credit_card');
-  });
-
-  it('throws on corrupt file', async () => {
-    mockRead.mockImplementation(() => {
-      throw new Error('Invalid XLS');
-    });
-
-    await expect(parseXLS(makeXlsFile())).rejects.toThrow('Failed to parse Excel file');
-  });
-
-  it('includes rawText from all sheets', async () => {
-    mockRead.mockReturnValue({
-      SheetNames: ['Sheet1', 'Sheet2'],
-      Sheets: { Sheet1: {}, Sheet2: {} },
-    });
-    mockSheetToJson.mockReturnValue([]);
-    mockSheetToCsv.mockReturnValue('csv-content');
-
-    const result = await parseXLS(makeXlsFile());
-
-    expect(result.rawText).toContain('Sheet: Sheet1');
-    expect(result.rawText).toContain('Sheet: Sheet2');
-  });
-
-  it('skips rows with zero or empty amounts', async () => {
-    mockRead.mockReturnValue({
-      SheetNames: ['Sheet1'],
-      Sheets: { Sheet1: {} },
-    });
-    mockSheetToJson.mockReturnValue([
-      { Date: '01/01/2024', Description: 'Valid', Debit: 10, Credit: '' },
-      { Date: '02/01/2024', Description: 'Zero', Debit: 0, Credit: 0 },
-      { Date: '03/01/2024', Description: 'Empty', Debit: '', Credit: '' },
-    ]);
-    mockSheetToCsv.mockReturnValue('');
-
-    const result = await parseXLS(makeXlsFile());
-
-    expect(result.transactions).toHaveLength(1);
-    expect(result.transactions[0].description).toBe('Valid');
-  });
-
-  it('captures balance when Balance column present', async () => {
-    mockRead.mockReturnValue({
-      SheetNames: ['Sheet1'],
-      Sheets: { Sheet1: {} },
-    });
-    mockSheetToJson.mockReturnValue([
-      { Date: '01/01/2024', Description: 'Grocery', Debit: 50, Credit: '', Balance: 950 },
-      { Date: '02/01/2024', Description: 'Salary', Debit: '', Credit: 3000, Balance: 3950 },
-    ]);
-    mockSheetToCsv.mockReturnValue('Date,Description,Debit,Credit,Balance\n...');
-
-    const result = await parseXLS(makeXlsFile());
-
-    expect(result.transactions[0].balance).toBe(950);
-    expect(result.transactions[1].balance).toBe(3950);
-  });
-
-  it('detects currency from cell content', async () => {
-    mockRead.mockReturnValue({
-      SheetNames: ['Sheet1'],
-      Sheets: { Sheet1: {} },
-    });
-    mockSheetToJson.mockReturnValue([
-      { Date: '01/01/2024', Description: 'Grocery ₹', Amount: 500 },
-    ]);
-    mockSheetToCsv.mockReturnValue('Date,Description,Amount\n01/01/2024,Grocery ₹,500');
-
-    const result = await parseXLS(makeXlsFile());
-
-    expect(result.currency).toBeDefined();
-    expect(result.currency?.code).toBe('INR');
-  });
-
-  it('populates parsingErrors for rows that fail', async () => {
-    mockRead.mockReturnValue({
-      SheetNames: ['Sheet1'],
-      Sheets: { Sheet1: {} },
-    });
-    mockSheetToJson.mockReturnValue([
-      { Date: 'not-a-date', Description: 'Bad', Amount: 100 },
-      { Date: '01/01/2024', Description: 'Good', Amount: 200 },
-    ]);
-    mockSheetToCsv.mockReturnValue('');
-
-    const result = await parseXLS(makeXlsFile());
-
-    expect(result.transactions).toHaveLength(1);
-    expect(result.transactions[0].description).toBe('Good');
-  });
-
-  // ── cleanAmount branches (exercised via parseXLS) ────────────────────────
-
-  it('parses negative parenthetical amount like (100) as -100', async () => {
-    mockRead.mockReturnValue({
-      SheetNames: ['Sheet1'],
-      Sheets: { Sheet1: {} },
-    });
-    mockSheetToJson.mockReturnValue([
-      { Date: '01/01/2024', Description: 'Grocery', Debit: '(100)', Credit: '' },
-    ]);
-    mockSheetToCsv.mockReturnValue('');
-
-    const result = await parseXLS(makeXlsFile());
-
-    expect(result.transactions).toHaveLength(1);
-    expect(result.transactions[0].amount).toBe(100);
-    expect(result.transactions[0].type).toBe('debit');
-  });
-
-  it('treats "--" amount as null, skipping the row', async () => {
-    mockRead.mockReturnValue({
-      SheetNames: ['Sheet1'],
-      Sheets: { Sheet1: {} },
-    });
-    mockSheetToJson.mockReturnValue([
-      { Date: '01/01/2024', Description: 'Skip', Debit: '--', Credit: '' },
-      { Date: '02/01/2024', Description: 'Keep', Debit: 50, Credit: '' },
-    ]);
-    mockSheetToCsv.mockReturnValue('');
-
-    const result = await parseXLS(makeXlsFile());
-
-    expect(result.transactions).toHaveLength(1);
-    expect(result.transactions[0].description).toBe('Keep');
-  });
-
-  it('treats "-" amount as null, skipping the row', async () => {
-    mockRead.mockReturnValue({
-      SheetNames: ['Sheet1'],
-      Sheets: { Sheet1: {} },
-    });
-    mockSheetToJson.mockReturnValue([
-      { Date: '01/01/2024', Description: 'Skip', Debit: '-', Credit: '' },
-      { Date: '02/01/2024', Description: 'Keep', Debit: 75, Credit: '' },
-    ]);
-    mockSheetToCsv.mockReturnValue('');
-
-    const result = await parseXLS(makeXlsFile());
-
-    expect(result.transactions).toHaveLength(1);
-    expect(result.transactions[0].description).toBe('Keep');
-  });
-
-  it('treats comma-as-decimal separator when lastComma > lastDot', async () => {
-    mockRead.mockReturnValue({
-      SheetNames: ['Sheet1'],
-      Sheets: { Sheet1: {} },
-    });
-    mockSheetToJson.mockReturnValue([
-      { Date: '01/01/2024', Description: 'Euro style', Debit: '1000,50', Credit: '' },
-    ]);
-    mockSheetToCsv.mockReturnValue('');
-
-    const result = await parseXLS(makeXlsFile());
-
-    expect(result.transactions).toHaveLength(1);
-    expect(result.transactions[0].amount).toBeCloseTo(1000.5);
-  });
-
-  it('handles comma-as-decimal with internal dots like 1.000,50', async () => {
-    mockRead.mockReturnValue({
-      SheetNames: ['Sheet1'],
-      Sheets: { Sheet1: {} },
-    });
-    mockSheetToJson.mockReturnValue([
-      { Date: '01/01/2024', Description: 'Thousand sep', Debit: '1.000,50', Credit: '' },
-    ]);
-    mockSheetToCsv.mockReturnValue('');
-
-    const result = await parseXLS(makeXlsFile());
-
-    expect(result.transactions).toHaveLength(1);
-    expect(result.transactions[0].amount).toBeCloseTo(1000.5);
-  });
-
-  it('returns null for non-numeric amount string, skipping the row', async () => {
-    mockRead.mockReturnValue({
-      SheetNames: ['Sheet1'],
-      Sheets: { Sheet1: {} },
-    });
-    mockSheetToJson.mockReturnValue([
-      { Date: '01/01/2024', Description: 'BadAmt', Debit: 'xyz', Credit: '' },
-      { Date: '02/01/2024', Description: 'GoodAmt', Debit: 30, Credit: '' },
-    ]);
-    mockSheetToCsv.mockReturnValue('');
-
-    const result = await parseXLS(makeXlsFile());
-
-    expect(result.transactions).toHaveLength(1);
-    expect(result.transactions[0].description).toBe('GoodAmt');
-  });
-
-  // ── parseRow type column branches ────────────────────────────────────────
-
-  it('detects debit from type column with "dr"', async () => {
-    mockRead.mockReturnValue({
-      SheetNames: ['Sheet1'],
-      Sheets: { Sheet1: {} },
-    });
-    mockSheetToJson.mockReturnValue([
-      { Date: '01/01/2024', Description: 'ATM', Amount: 200, Type: 'dr' },
-    ]);
-    mockSheetToCsv.mockReturnValue('');
-
-    const result = await parseXLS(makeXlsFile());
-
-    expect(result.transactions).toHaveLength(1);
-    expect(result.transactions[0].type).toBe('debit');
-    expect(result.transactions[0].amount).toBe(200);
-  });
-
-  it('detects debit from type column with "withdrawal"', async () => {
-    mockRead.mockReturnValue({
-      SheetNames: ['Sheet1'],
-      Sheets: { Sheet1: {} },
-    });
-    mockSheetToJson.mockReturnValue([
-      { Date: '01/01/2024', Description: 'ATM', Amount: 200, Type: 'withdrawal' },
-    ]);
-    mockSheetToCsv.mockReturnValue('');
-
-    const result = await parseXLS(makeXlsFile());
-
-    expect(result.transactions).toHaveLength(1);
-    expect(result.transactions[0].type).toBe('debit');
-  });
-
-  it('detects credit from type column with "cr"', async () => {
-    mockRead.mockReturnValue({
-      SheetNames: ['Sheet1'],
-      Sheets: { Sheet1: {} },
-    });
-    mockSheetToJson.mockReturnValue([
-      { Date: '01/01/2024', Description: 'Refund', Amount: 50, Type: 'cr' },
-    ]);
-    mockSheetToCsv.mockReturnValue('');
-
-    const result = await parseXLS(makeXlsFile());
-
-    expect(result.transactions).toHaveLength(1);
-    expect(result.transactions[0].type).toBe('credit');
+  it.each([['Amount', USD], ['Amount (INR)', INR]] as const)('resolves %s without losing currency provenance', async (header, currency) => {
+    const result = await parseXLS(workbookFile([{ Date: '2024-01-01', Description: 'Purchase', [header]: -50 }]), { defaultCurrency: USD });
+    expect(result.currency).toEqual(currency);
+    expect(result.transactions[0].localCurrency).toEqual(currency);
     expect(result.transactions[0].amount).toBe(50);
   });
-
-  it('detects credit from type column with "deposit"', async () => {
-    mockRead.mockReturnValue({
-      SheetNames: ['Sheet1'],
-      Sheets: { Sheet1: {} },
-    });
-    mockSheetToJson.mockReturnValue([
-      { Date: '01/01/2024', Description: 'Salary', Amount: 5000, Type: 'deposit' },
-    ]);
-    mockSheetToCsv.mockReturnValue('');
-
-    const result = await parseXLS(makeXlsFile());
-
-    expect(result.transactions).toHaveLength(1);
-    expect(result.transactions[0].type).toBe('credit');
+  it('rejects multiple worksheets rather than silently choosing one', async () => {
+    await expect(parseXLS(workbookFile([row], 'two.xlsx', 2), { defaultCurrency: INR })).rejects.toThrow('multiple worksheets');
   });
-
-  it('falls back to sign-based detection for unrecognized type value', async () => {
-    mockRead.mockReturnValue({
-      SheetNames: ['Sheet1'],
-      Sheets: { Sheet1: {} },
-    });
-    mockSheetToJson.mockReturnValue([
-      { Date: '01/01/2024', Description: 'Income', Amount: 500, Type: 'unknown' },
-    ]);
-    mockSheetToCsv.mockReturnValue('');
-
-    const result = await parseXLS(makeXlsFile());
-
-    expect(result.transactions).toHaveLength(1);
-    // Positive amount with unrecognized type defaults to credit
-    expect(result.transactions[0].type).toBe('credit');
-    expect(result.transactions[0].amount).toBe(500);
+  it('rejects corrupt workbook bytes instead of relying on a fabricated decoder exception', async () => {
+    const file = new File([new Uint8Array([80, 75, 3, 4, 1, 2])], 'corrupt.xlsx');
+    await expect(parseXLS(file, { defaultCurrency: INR })).rejects.toThrow('Failed to parse Excel file');
   });
-
-  // ── parseRow debit-only / credit-only column branches ────────────────────
-
-  it('parses standalone debit column when no credit column', async () => {
-    mockRead.mockReturnValue({
-      SheetNames: ['Sheet1'],
-      Sheets: { Sheet1: {} },
-    });
-    // Header "Withdrawal" matches DEBIT_KEYWORDS but no credit header present
-    mockSheetToJson.mockReturnValue([
-      { Date: '01/01/2024', Description: 'Grocery', Withdrawal: 120 },
-    ]);
-    mockSheetToCsv.mockReturnValue('');
-
-    const result = await parseXLS(makeXlsFile());
-
-    expect(result.transactions).toHaveLength(1);
-    expect(result.transactions[0].type).toBe('debit');
-    expect(result.transactions[0].amount).toBe(120);
+  it('supports an empty worksheet without inventing transactions', async () => {
+    expect((await parse([])).transactions).toEqual([]);
   });
-
-  it('parses standalone credit column when no debit column', async () => {
-    mockRead.mockReturnValue({
-      SheetNames: ['Sheet1'],
-      Sheets: { Sheet1: {} },
-    });
-    // Header "Deposit" matches CREDIT_KEYWORDS but no debit header present
-    mockSheetToJson.mockReturnValue([
-      { Date: '01/01/2024', Description: 'Salary', Deposit: 3000 },
-    ]);
-    mockSheetToCsv.mockReturnValue('');
-
-    const result = await parseXLS(makeXlsFile());
-
-    expect(result.transactions).toHaveLength(1);
-    expect(result.transactions[0].type).toBe('credit');
-    expect(result.transactions[0].amount).toBe(3000);
+  it('has no financial rows when headers do not describe transactions', async () => {
+    expect((await parse([{ Foo: 'bar', Baz: 'qux' }])).transactions).toEqual([]);
   });
-
-  // ── parseRow edge cases ──────────────────────────────────────────────────
-
-  it('skips rows with no parseable date', async () => {
-    mockRead.mockReturnValue({
-      SheetNames: ['Sheet1'],
-      Sheets: { Sheet1: {} },
-    });
-    mockSheetToJson.mockReturnValue([
-      { Date: '', Description: 'NoDate', Amount: 100 },
-      { Date: '01/01/2024', Description: 'Valid', Amount: 200 },
-    ]);
-    mockSheetToCsv.mockReturnValue('');
-
-    const result = await parseXLS(makeXlsFile());
-
-    expect(result.transactions).toHaveLength(1);
-    expect(result.transactions[0].description).toBe('Valid');
+  it('handles Excel serial dates without shifting the printed day', async () => {
+    const result = await parse([{ ...row, Date: 45292 }]);
+    const date = result.transactions[0].date;
+    expect([date.getFullYear(), date.getMonth() + 1, date.getDate()]).toEqual([2024, 1, 1]);
   });
-
-  it('joins multiple description columns with em dash', async () => {
-    mockRead.mockReturnValue({
-      SheetNames: ['Sheet1'],
-      Sheets: { Sheet1: {} },
-    });
-    // "Description" and "Narration" both match DESC_KEYWORDS
-    mockSheetToJson.mockReturnValue([
-      { Date: '01/01/2024', Description: 'Part A', Narration: 'Part B', Amount: 100 },
-    ]);
-    mockSheetToCsv.mockReturnValue('');
-
-    const result = await parseXLS(makeXlsFile());
-
-    expect(result.transactions).toHaveLength(1);
-    expect(result.transactions[0].description).toBe('Part A — Part B');
+  it('retains the explicit card source and raw worksheet text', async () => {
+    const result = await parseXLS(workbookFile([row]), { defaultCurrency: INR, statementType: 'credit_card' });
+    expect(result.statementType).toBe('credit_card');
+    expect(result.transactions[0].sourceType).toBe('credit_card');
+    expect(result.rawText).toContain('Sheet: Sheet1');
+    expect(result.rawText).toContain('Grocery');
   });
-
-  it('defaults description to "Transaction" when all description columns are empty', async () => {
-    mockRead.mockReturnValue({
-      SheetNames: ['Sheet1'],
-      Sheets: { Sheet1: {} },
-    });
-    mockSheetToJson.mockReturnValue([
-      { Date: '01/01/2024', Description: '', Amount: 100 },
-    ]);
-    mockSheetToCsv.mockReturnValue('');
-
-    const result = await parseXLS(makeXlsFile());
-
-    expect(result.transactions).toHaveLength(1);
-    expect(result.transactions[0].description).toBe('Transaction');
+  it.each([
+    ['(100)', 100, 'debit'], ['1,000.50', 1000.50, 'credit'],
+    ['1.000,50', 1000.50, 'credit'], ['100,50', 100.50, 'credit'],
+    [-100, 100, 'debit'],
+  ])('parses the entire amount cell %s', async (amount, expected, type) => {
+    const result = await parse([{ ...row, Amount: amount }]);
+    expect(result.transactions.map(t => [t.amount, t.type])).toEqual([[expected, type]]);
   });
-
-  it('records a parsingError for a malformed row and keeps parseable rows', async () => {
-    mockRead.mockReturnValue({
-      SheetNames: ['Sheet1'],
-      Sheets: { Sheet1: {} },
-    });
-    // The good row parses normally. The bad row has a non-numeric amount:
-    // cleanAmount strips the letters from 'abc', leaving nothing to parseFloat,
-    // so resolveAmount returns ok:false and parseRow records a parsingError
-    // instead of a transaction. A good row is included because parseXLS reports
-    // the selected sheet's errors — and a sheet is only selected when it has the
-    // most transactions, so an all-malformed sheet's errors would not surface.
-    mockSheetToJson.mockReturnValue([
-      { Date: '01/01/2024', Description: 'Good', Amount: 200 },
-      { Date: '02/01/2024', Description: 'Bad', Amount: 'abc' },
-    ]);
-    mockSheetToCsv.mockReturnValue('');
-
-    const result = await parseXLS(makeXlsFile());
-
-    expect(result.transactions).toHaveLength(1);
-    expect(result.transactions[0].description).toBe('Good');
-    expect(result.parsingErrors).toHaveLength(1);
-    expect(result.parsingErrors[0].rowIndex).toBe(1);
-    expect(result.parsingErrors[0].errorMessage).toContain('unparseable amount');
+  it.each(['--', '-', '', 0, 'ABC', '1,23,4', '100junk'])('never fabricates a transaction from amount %s', async amount => {
+    const result = await parse([{ ...row, Amount: amount }]);
+    expect(result.transactions).toEqual([]);
+    expect(result.parsingErrors).toHaveLength(amount === 0 ? 0 : 1);
   });
-
-  // ── Warning generation for parsing errors ──────────────────────────────────
-
-  it('includes a warning string when a row fails to parse', async () => {
-    mockRead.mockReturnValue({
-      SheetNames: ['Sheet1'],
-      Sheets: { Sheet1: {} },
-    });
-    // A malformed row (non-numeric amount) alongside a parseable one. parseSheet
-    // turns the parsingError count into a human-readable warning. The good row
-    // is required so the sheet is selected (parseXLS reports the selected
-    // sheet's warnings); an all-malformed sheet would surface no warning.
-    mockSheetToJson.mockReturnValue([
-      { Date: '01/01/2024', Description: 'Bad', Amount: 'abc' },
-      { Date: '02/01/2024', Description: 'Good', Amount: 200 },
-    ]);
-    mockSheetToCsv.mockReturnValue('');
-
-    const result = await parseXLS(makeXlsFile());
-
-    expect(result.transactions).toHaveLength(1);
-    expect(result.parsingErrors).toHaveLength(1);
-    expect(result.warnings).toEqual(
-      expect.arrayContaining([expect.stringMatching(/1 row\(s\) failed to parse/)]),
-    );
+  it.each([
+    ['dr', 'debit'], ['withdrawal', 'debit'], ['cr', 'credit'], ['deposit', 'credit'], ['unknown', 'credit'],
+  ])('uses type cell %s or the documented sign fallback', async (type, expected) => {
+    const result = await parse([{ ...row, Type: type }]);
+    expect(result.transactions[0].type).toBe(expected);
   });
-
-  // ── cleanAmount: comma-as-thousands separator (afterComma > 2 digits) ──────
-
-  it('treats comma as thousands separator when afterComma has more than 2 digits', async () => {
-    mockRead.mockReturnValue({
-      SheetNames: ['Sheet1'],
-      Sheets: { Sheet1: {} },
-    });
-    // "12,3456" — last comma is at index 2, after comma is "3456" (4 digits > 2)
-    // This should NOT be treated as decimal separator; comma is stripped.
-    mockSheetToJson.mockReturnValue([
-      { Date: '01/01/2024', Description: 'Large', Debit: '12,3456', Credit: '' },
-    ]);
-    mockSheetToCsv.mockReturnValue('');
-
-    const result = await parseXLS(makeXlsFile());
-
-    expect(result.transactions).toHaveLength(1);
-    // Comma stripped: "123456"
-    expect(result.transactions[0].amount).toBe(123456);
+  it.each([['Debit', 'debit'], ['Credit', 'credit']])('supports standalone %s columns', async (column, expected) => {
+    const result = await parse([{ Date: '2024-01-01', Description: 'Purchase', [column]: 10 }]);
+    expect(result.transactions[0].type).toBe(expected);
+  });
+  it.each([
+    { ...row, Date: 'not-a-date' }, { ...row, Amount: 'invalid' },
+  ])('reports malformed rows and preserves valid neighboring rows', async bad => {
+    const result = await parse([bad, { ...row, Description: 'Valid neighbor' }]);
+    expect(result.transactions.map(t => t.description)).toEqual(['Valid neighbor']);
+    expect(result.parsingErrors?.length).toBeGreaterThan(0);
+    expect(result.warnings?.length).toBeGreaterThan(0);
+  });
+  it('reports errors when every financial row is malformed', async () => {
+    const result = await parse([{ ...row, Date: 'not-a-date' }]);
+    expect(result.transactions).toEqual([]);
+    expect(result.parsingErrors?.length).toBeGreaterThan(0);
+    expect(result.warnings?.length).toBeGreaterThan(0);
+  });
+  it('retains the established Transaction placeholder when narration is blank', async () => {
+    const result = await parse([{ ...row, Description: '' }]);
+    expect(result.transactions.map(t => [t.description, t.amount])).toEqual([['Transaction', 50]]);
+  });
+  it('joins narration columns without borrowing financial fields', async () => {
+    const result = await parse([{ Date: '2024-01-01', Description: 'Merchant', Narration: 'Reference 123', Amount: 50 }]);
+    expect(result.transactions[0].description).toBe('Merchant — Reference 123');
+    expect(result.transactions[0].description).toContain('Reference 123');
+    expect(result.transactions[0].description).not.toContain('50');
   });
 });
