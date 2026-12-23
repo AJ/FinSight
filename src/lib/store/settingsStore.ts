@@ -4,6 +4,8 @@ import { Currency, Settings } from "@/types";
 import { LLMProvider, PROVIDERS } from "@/lib/llm/types";
 import { debugWarn } from '@/lib/utils/debug';
 import validator from 'validator';
+import { CURRENCY_DB, getCurrencyByCode } from '@/lib/parsers/currencyDetector';
+import { getBaseCurrencyLock } from './baseCurrencyPolicy';
 
 /* ============================================================
    URL Validation for LLM Server Connections (Ollama, LM Studio)
@@ -23,7 +25,13 @@ export interface URLValidationResult {
 
 export function validateLlmServerUrl(inputUrl: string): URLValidationResult {
   try {
-    let url = inputUrl.trim().replace(/\/+$/, '');
+    const entered = inputUrl.trim();
+    // Check for a missing host before trimming trailing slashes. Otherwise
+    // "http://" becomes "http:" and can be mistaken for a hostname.
+    if (/^https?:\/*$/i.test(entered)) {
+      return { valid: false, sanitized: '', error: 'Invalid URL format', isRemote: false };
+    }
+    let url = entered.replace(/\/+$/, '');
 
     // If input has an explicit scheme, it must be http or https
     if (validator.isURL(url, { require_protocol: true, protocols: ['http', 'https'], require_tld: false, allow_underscores: true })) {
@@ -53,7 +61,8 @@ export function validateLlmServerUrl(inputUrl: string): URLValidationResult {
     const isLocal = 
       hostname === 'localhost' || 
       hostname === '[::1]' || 
-      hostname.startsWith('127.') ||
+      // A DNS name such as 127.example.com is remote, even though it has this prefix.
+      (hostname.startsWith('127.') && validator.isIP(hostname, 4)) ||
       hostname === '0.0.0.0';
 
     // Warn for non-localhost connections
@@ -106,7 +115,7 @@ export function confirmRemoteUrl(url: string): void {
     localStorage.setItem('confirmedRemoteLlmUrls', JSON.stringify([...confirmed]));
   } catch {
     // localStorage might be unavailable or full
-    debugWarn('SettingsStore', 'Could not save confirmed remote URL');
+    debugWarn({ file: 'lib/store/settingsStore.ts', method: 'confirmRemoteUrl' }, 'SettingsStore', 'Could not save confirmed remote URL');
   }
 }
 
@@ -118,60 +127,24 @@ export function isRemoteUrlConfirmed(url: string): boolean {
   return confirmed.has(url);
 }
 
-const availableCurrencies: Currency[] = [
-  { code: "USD", symbol: "$", name: "US Dollar" },
-  { code: "EUR", symbol: "€", name: "Euro" },
-  { code: "GBP", symbol: "£", name: "British Pound" },
-  { code: "INR", symbol: "₹", name: "Indian Rupee" },
-  { code: "JPY", symbol: "¥", name: "Japanese Yen" },
-  { code: "CNY", symbol: "¥", name: "Chinese Yuan" },
-  { code: "AUD", symbol: "A$", name: "Australian Dollar" },
-  { code: "CAD", symbol: "C$", name: "Canadian Dollar" },
-  { code: "CHF", symbol: "Fr", name: "Swiss Franc" },
-  { code: "SEK", symbol: "kr", name: "Swedish Krona" },
-  { code: "SGD", symbol: "S$", name: "Singapore Dollar" },
-  { code: "HKD", symbol: "HK$", name: "Hong Kong Dollar" },
-  { code: "NZD", symbol: "NZ$", name: "New Zealand Dollar" },
-  { code: "ZAR", symbol: "R", name: "South African Rand" },
-  { code: "BRL", symbol: "R$", name: "Brazilian Real" },
-  { code: "MXN", symbol: "MX$", name: "Mexican Peso" },
-  { code: "MYR", symbol: "RM", name: "Malaysian Ringgit" },
-  { code: "THB", symbol: "฿", name: "Thai Baht" },
-  { code: "IDR", symbol: "Rp", name: "Indonesian Rupiah" },
-  { code: "PHP", symbol: "₱", name: "Philippine Peso" },
-  { code: "KRW", symbol: "₩", name: "South Korean Won" },
-  { code: "TRY", symbol: "₺", name: "Turkish Lira" },
-  { code: "RUB", symbol: "₽", name: "Russian Ruble" },
-  { code: "PLN", symbol: "zł", name: "Polish Zloty" },
-  { code: "AED", symbol: "د.إ", name: "UAE Dirham" },
-  { code: "SAR", symbol: "﷼", name: "Saudi Riyal" },
-  { code: "NGN", symbol: "₦", name: "Nigerian Naira" },
-  { code: "EGP", symbol: "E£", name: "Egyptian Pound" },
-  { code: "PKR", symbol: "₨", name: "Pakistani Rupee" },
-  { code: "BDT", symbol: "৳", name: "Bangladeshi Taka" },
-];
+// Store only display fields in user settings, never parsing metadata.
+const availableCurrencies: Currency[] = CURRENCY_DB.map(({ code, symbol, name }) => ({ code, symbol, name }));
 
-/**
- * Measured input/output token ratios for one (provider, model). Produced by the calibration
- * probe (calibrationProbe.ts) and cached so each model is probed at most once — re-selecting a
- * previously-probed model is a cache hit, no re-probe.
- */
-export interface CalibrationRatios {
-  inputCharsPerToken: number;
-  outputTokensPerInputLine: number;
+import type { BudgetProfile } from '@/lib/llm/contextWindow';
+
+type RuntimeSelection = { provider: LLMProvider; baseUrl: string; model: string | null };
+
+export function normalizeLlmBaseUrl(url: string): string {
+  return url.trim().replace(/\/+$/, '');
 }
 
-/**
- * Cache key for per-model calibration. Returns null when no model is selected — callers must
- * not cache against a null model. Embeds provider so ratios never leak across providers even
- * if two providers happen to serve a model with the same id. The probe-v2 suffix invalidates
- * every pre-v2 measurement: the probe's field set gained amountCell and sourceLine (2026-08-19),
- * and ratios measured against the thinner output under-reserved the output budget and truncated
- * real imports. Bump the suffix whenever the probe's output shape changes.
- */
-export function calibrationKey(provider: LLMProvider, model: string | null): string | null {
-  if (!model) return null;
-  return `${provider}|${model}|probe-v2`;
+export function getLlmRuntime(settings: Pick<SettingsStore, 'llmProvider' | 'llmServerUrl' | 'llmModel'>): RuntimeSelection {
+  return { provider: settings.llmProvider, baseUrl: settings.llmServerUrl, model: settings.llmModel };
+}
+
+export function sameLlmRuntime(a: RuntimeSelection, b: RuntimeSelection): boolean {
+  return a.provider === b.provider && a.model === b.model
+    && normalizeLlmBaseUrl(a.baseUrl) === normalizeLlmBaseUrl(b.baseUrl);
 }
 
 interface SettingsStore extends Settings {
@@ -180,24 +153,24 @@ interface SettingsStore extends Settings {
   llmServerUrl: string; // Active LLM server URL (auto-switches on provider change)
   llmModel: string | null;
   llmModelContextLength: number | null;
-  calibrationByModel: Record<string, CalibrationRatios>;
+  tokenBudgetProfiles: Record<string, BudgetProfile>;
+  setTokenBudgetProfile: (key: string, profile: BudgetProfile) => void;
 
-  setCurrency: (currency: Currency) => void;
+  setCurrency: (currency: Currency) => boolean;
   setDateFormat: (format: string) => void;
   setTheme: (theme: "light" | "dark") => void;
   getAvailableCurrencies: () => Currency[];
   setLLMProvider: (provider: LLMProvider) => void;
   setLLMServerUrl: (url: string) => void;
   setLLMModel: (model: string | null) => void;
-  setModelContextLength: (length: number | null) => void;
-  setModelCalibration: (ratios: CalibrationRatios) => void;
-  setModelCalibrationFor: (provider: LLMProvider, model: string, ratios: CalibrationRatios) => void;
+  activateLLMRuntime: (runtime: RuntimeSelection, contextLength: number | null) => void;
+  setModelContextLength: (length: number | null, runtime: RuntimeSelection) => void;
 }
 
 export const useSettingsStore = create<SettingsStore>()(
   persist(
-    (set) => ({
-      currency: { code: "INR", symbol: "₹", name: "Indian Rupee" },
+    (set, get) => ({
+      currency: getCurrencyByCode('INR')!,
       dateFormat: "auto",
       theme: "light",
 
@@ -206,18 +179,22 @@ export const useSettingsStore = create<SettingsStore>()(
       llmServerUrl: PROVIDERS.ollama.defaultUrl,
       llmModel: null,
       llmModelContextLength: null,
-      calibrationByModel: {},
+      tokenBudgetProfiles: {},
+      setTokenBudgetProfile: (key, profile) => set(state => ({ tokenBudgetProfiles: { ...state.tokenBudgetProfiles, [key]: profile } })),
 
-      setCurrency: (currency) => set({ currency }),
+      setCurrency: (currency) => {
+        if (currency.code === get().currency.code) return true;
+        if (getBaseCurrencyLock() !== 'unlocked') return false;
+        set({ currency });
+        return true;
+      },
       setDateFormat: (format) => set({ dateFormat: format }),
       setTheme: (theme) => set({ theme }),
       getAvailableCurrencies: () => availableCurrencies,
       setLLMProvider: (provider) => set((state) => {
         // Re-affirming the same provider must be a no-op. Radix Select fires onValueChange on
         // re-select (no dedup), so without this guard re-picking the current provider would
-        // silently wipe a custom server URL and the selected model. calibrationByModel is
-        // retained regardless of provider change — it is keyed by (provider, model), so entries
-        // for other providers stay and become cache hits when that provider+model returns.
+        // silently wipe a custom server URL and the selected model.
         if (state.llmProvider === provider) return {};
         return {
           llmProvider: provider,
@@ -228,40 +205,35 @@ export const useSettingsStore = create<SettingsStore>()(
       }),
       setLLMServerUrl: (url) => {
         const result = validateLlmServerUrl(url);
-        if (result.valid) {
-          set({ llmServerUrl: result.sanitized });
-        } else {
-          // Still set the URL but it will fail on connection test
-          set({ llmServerUrl: url });
-        }
+        const nextUrl = result.valid ? result.sanitized : url;
+        set(state => ({
+          llmServerUrl: nextUrl,
+          llmModelContextLength: normalizeLlmBaseUrl(state.llmServerUrl) === normalizeLlmBaseUrl(nextUrl)
+            ? state.llmModelContextLength : null,
+        }));
       },
       setLLMModel: (model) => set((state) => {
         // Re-affirming the same model id must be a no-op. Callers like AIConnectionBar's connect
         // handler re-select the current model on every connection check; an unconditional clear
-        // there would wipe llmModelContextLength (re-fetched on the next connection). Calibration
-        // ratios are NOT cleared on model switch — they live in calibrationByModel keyed by
-        // (provider, model), so switching back to a previously probed model is a cache hit with
-        // no re-probe. Only the single-slot contextLength is invalidated.
+        // there would wipe llmModelContextLength (re-fetched on the next connection).
         if (state.llmModel === model) return {};
         return {
           llmModel: model,
           llmModelContextLength: null,
         };
       }),
-      setModelContextLength: (length) => set({ llmModelContextLength: length }),
-      setModelCalibration: (ratios) => set((state) => {
-        const key = calibrationKey(state.llmProvider, state.llmModel);
-        if (!key) return {}; // No model selected — nothing to cache against.
-        return {
-          calibrationByModel: { ...state.calibrationByModel, [key]: ratios },
-        };
+      activateLLMRuntime: (runtime, contextLength) => set({
+        llmProvider: runtime.provider,
+        llmServerUrl: runtime.baseUrl,
+        llmModel: runtime.model,
+        llmModelContextLength: runtime.model && contextLength !== null
+          && Number.isSafeInteger(contextLength) && contextLength > 0 ? contextLength : null,
       }),
-      setModelCalibrationFor: (provider, model, ratios) => set((state) => {
-        const key = calibrationKey(provider, model);
-        if (!key) return {};
-        return {
-          calibrationByModel: { ...state.calibrationByModel, [key]: ratios },
-        };
+      setModelContextLength: (length, runtime) => set(state => {
+        if (!sameLlmRuntime(runtime, getLlmRuntime(state))) return state;
+        const contextLength = runtime.model && length !== null && Number.isSafeInteger(length) && length > 0
+          ? length : null;
+        return { llmModelContextLength: contextLength };
       }),
     }),
     {
@@ -272,35 +244,15 @@ export const useSettingsStore = create<SettingsStore>()(
         if (!state.llmProvider) {
           state.llmProvider = "ollama";
         }
-        // v1 → v2: added llmModelContextLength
-        if (state.llmModelContextLength === undefined) {
-          state.llmModelContextLength = null;
-        }
-        // v3 → v4: calibration ratios moved from single slots to a map keyed by
-        // (provider, model), so each model is probed at most once and re-selecting a previously
-        // probed model is a cache hit. Migrate any existing single-slot ratios for the current
-        // model into the map. llmModelContextLength stays a single slot (cheap to re-fetch).
-        if (state.calibrationByModel === undefined) {
-          const map: Record<string, CalibrationRatios> = {};
-          const oldInput = state.llmModelInputCharsPerToken;
-          const oldOutput = state.llmModelOutputTokensPerInputLine;
-          const model = state.llmModel;
-          const provider = state.llmProvider;
-          if (
-            typeof model === 'string' &&
-            typeof oldInput === 'number' &&
-            typeof oldOutput === 'number'
-          ) {
-            const key = `${typeof provider === 'string' ? provider : 'ollama'}|${model}`;
-            map[key] = { inputCharsPerToken: oldInput, outputTokensPerInputLine: oldOutput };
-          }
-          state.calibrationByModel = map;
-        }
+        // Older limits could have been written for a different runtime.
+        state.llmModelContextLength = null;
+        // Retired probe data is not used by request-based token budgeting.
+        delete state.calibrationByModel;
         delete state.llmModelInputCharsPerToken;
         delete state.llmModelOutputTokensPerInputLine;
         return state as unknown as SettingsStore;
       },
-      version: 4,
+      version: 6,
     },
   ),
 );

@@ -19,7 +19,7 @@ test('international charge details can be added, reloaded and cleared without ch
   const dialog = page.getByRole('dialog', { name: 'Edit Transaction' });
   const checkbox = dialog.getByRole('checkbox', { name: 'International transaction', exact: true });
   const currency = dialog.getByRole('combobox', { name: 'Original currency' });
-  const amount = dialog.getByRole('spinbutton', { name: 'Original amount' });
+  const amount = dialog.getByRole('textbox', { name: 'Original amount' });
   const save = dialog.getByRole('button', { name: 'Save', exact: true });
   await expect(checkbox).not.toBeChecked();
   await expect(currency).toHaveCount(0);
@@ -33,7 +33,10 @@ test('international charge details can be added, reloaded and cleared without ch
   await amount.fill('-1');
   await expect(dialog.getByRole('alert')).toHaveText('Enter a valid non-negative original amount.');
   await expect(save).toBeDisabled();
-  await amount.fill('31.08');
+  await amount.fill('EUR 31.08');
+  await expect(amount).toHaveAccessibleDescription('Enter the original amount in USD or change the original currency.');
+  await expect(save).toBeDisabled();
+  await amount.fill('US$31.08');
   await expect(save).toBeEnabled();
   await expect(dialog.getByRole('alert')).toHaveCount(0);
   await save.click();
@@ -45,6 +48,17 @@ test('international charge details can be added, reloaded and cleared without ch
   let [saved] = await getTransactionsFromStorage(page);
   expect(saved).toMatchObject({ isInternational: true, originalAmount: 31.08, originalCurrency: { code: 'USD' },
     amount: row.amount, localCurrency: row.localCurrency });
+  await expect(currency.locator('option')).toHaveCount(50);
+  await amount.fill('EUR 31.08');
+  await dialog.getByLabel('Billed amount').fill('INR 2500');
+  await expect(save).toBeDisabled();
+  await currency.selectOption('EUR');
+  await expect(save).toBeEnabled();
+  await currency.selectOption('VND');
+  await expect(save).toBeDisabled();
+  await amount.fill('₫750000');
+  await expect(save).toBeEnabled();
+  await dialog.getByLabel('Billed amount').fill('2693.29');
   await checkbox.uncheck();
   await expect(amount).toHaveCount(0);
   await save.click();
@@ -69,7 +83,11 @@ test('Review keeps invalid billed input visible and saves only the corrected val
     await expect(save).toBeDisabled();
     expect(await stagedAmount()).toBe(120);
   }
-  await amount.fill('5.25');
+  await amount.fill('USD 5.25');
+  await expect(amount).toHaveAccessibleDescription('Enter the billed amount in INR.');
+  await expect(save).toBeDisabled();
+  expect(await stagedAmount()).toBe(120);
+  await amount.fill('₹5.25');
   await expect(amount).toHaveAttribute('aria-invalid', 'false');
   await save.click();
   await expect.poll(stagedAmount).toBe(5.25);

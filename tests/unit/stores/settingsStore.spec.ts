@@ -1,12 +1,16 @@
 import { describe, it, expect, beforeEach } from 'vitest';
 import {
   useSettingsStore,
+  getLlmRuntime,
   validateLlmServerUrl,
   getConfirmedRemoteUrls,
   confirmRemoteUrl,
   isRemoteUrlConfirmed,
 } from '@/lib/store/settingsStore';
+import { formatCurrency } from '@/lib/currencyFormatter';
+import { currencyScale, minorUnits } from '@/lib/currencyPrecision';
 import { PROVIDERS } from '@/lib/llm/types';
+import { getBaseCurrencyLock } from '@/lib/store/baseCurrencyPolicy';
 
 const initialState = {
   currency: { code: 'INR', symbol: '₹', name: 'Indian Rupee' },
@@ -25,6 +29,68 @@ describe('useSettingsStore', () => {
   });
 
   describe('setCurrency', () => {
+    it.each([
+      ['transaction-storage', { transactions: [{}], bankSummaries: [] }],
+      ['transaction-storage', { transactions: [], bankSummaries: [{}] }],
+      ['credit-card-storage', { statements: [{}] }],
+    ])('blocks a currency change for imported data in %s without modifying storage', (key, state) => {
+      localStorage.setItem(key, JSON.stringify({ state, version: 4 }));
+      const savedData = localStorage.getItem(key);
+      const settings = useSettingsStore.getState();
+      const savedSettings = localStorage.getItem('settings-storage');
+      expect(getBaseCurrencyLock()).toBe('imported_data');
+      expect(settings.setCurrency({ code: 'USD', symbol: '$', name: 'US Dollar' })).toBe(false);
+      expect(useSettingsStore.getState()).toBe(settings);
+      expect(localStorage.getItem(key)).toBe(savedData);
+      expect(localStorage.getItem('settings-storage')).toBe(savedSettings);
+    });
+
+    it('blocks changes during a pending review, including an empty review', () => {
+      sessionStorage.setItem('review-session-v1', JSON.stringify({ transactions: [] }));
+      expect(useSettingsStore.getState().setCurrency({ code: 'USD', symbol: '$', name: 'US Dollar' })).toBe(false);
+      expect(useSettingsStore.getState().currency.code).toBe('INR');
+      expect(sessionStorage.getItem('review-session-v1')).not.toBeNull();
+    });
+
+    it('blocks changing currency when only saved budgets exist', () => {
+      const budget = { month: '2026-04', income: 1000, allocations: [], hiddenCategories: [], createdAt: '', updatedAt: '' };
+      const saved = JSON.stringify({ state: { periods: { '2026-04': budget } }, version: 0 });
+      localStorage.setItem('budget-storage', saved);
+      expect(getBaseCurrencyLock()).toBe('saved_budgets');
+      expect(useSettingsStore.getState().setCurrency({ code: 'USD', symbol: '$', name: 'US Dollar' })).toBe(false);
+      expect(useSettingsStore.getState().currency.code).toBe('INR');
+      expect(localStorage.getItem('budget-storage')).toBe(saved);
+    });
+
+    it.each(['not json', '{"state":{}}', '{"state":{"periods":[]}}'])('fails closed for unreadable budgets: %s', raw => {
+      localStorage.setItem('budget-storage', raw);
+      expect(getBaseCurrencyLock()).toBe('storage_unavailable');
+      expect(useSettingsStore.getState().setCurrency({ code: 'USD', symbol: '$', name: 'US Dollar' })).toBe(false);
+    });
+
+    it.each(['not json', '{"state":null}', '{"state":{}}', '{"state":{"transactions":null}}'])('fails closed for unreadable saved data: %s', raw => {
+      localStorage.setItem('transaction-storage', raw);
+      expect(getBaseCurrencyLock()).toBe('storage_unavailable');
+      expect(useSettingsStore.getState().setCurrency({ code: 'USD', symbol: '$', name: 'US Dollar' })).toBe(false);
+      expect(localStorage.getItem('transaction-storage')).toBe(raw);
+    });
+
+    it('allows changes with empty saved stores and no pending review', () => {
+      localStorage.setItem('transaction-storage', JSON.stringify({ state: { transactions: [], bankSummaries: [] } }));
+      localStorage.setItem('credit-card-storage', JSON.stringify({ state: { statements: [] } }));
+      localStorage.setItem('budget-storage', JSON.stringify({ state: { periods: {} } }));
+      expect(getBaseCurrencyLock()).toBe('unlocked');
+      expect(useSettingsStore.getState().setCurrency({ code: 'USD', symbol: '$', name: 'US Dollar' })).toBe(true);
+      expect(useSettingsStore.getState().currency.code).toBe('USD');
+    });
+
+    it('treats selecting the current currency as a no-op even while locked', () => {
+      sessionStorage.setItem('review-session-v1', '{}');
+      const before = useSettingsStore.getState();
+      expect(before.setCurrency({ ...before.currency, name: 'Another label' })).toBe(true);
+      expect(useSettingsStore.getState()).toBe(before);
+    });
+
     it('updates currency', () => {
       useSettingsStore.getState().setCurrency({ code: 'USD', symbol: '$', name: 'US Dollar' });
       expect(useSettingsStore.getState().currency.code).toBe('USD');
@@ -46,6 +112,24 @@ describe('useSettingsStore', () => {
   });
 
   describe('getAvailableCurrencies', () => {
+    it('offers the complete supported list and handles currency precision without persisting parser rules', () => {
+      const expected = 'INR USD EUR GBP JPY CNY AUD CAD CHF SEK NOK DKK SGD HKD NZD ZAR BRL MXN ARS CLP COP MYR THB IDR PHP VND KRW TWD TRY RUB PLN CZK HUF RON ILS AED SAR QAR KWD BHD OMR EGP NGN KES GHS PKR BDT LKR NPR'.split(' ');
+      const available = useSettingsStore.getState().getAvailableCurrencies();
+      expect(available.map(c => c.code).sort()).toEqual(expected.sort());
+      // Start with a change. Re-selecting the initial INR is a no-op without a storage write.
+      for (const currency of [...available].reverse()) {
+        const { code } = currency;
+        const scale = ['KWD','BHD','OMR'].includes(code) ? 1000
+          : ['JPY','CLP','VND','KRW'].includes(code) ? 1 : 100;
+        expect(currencyScale(code), code).toBe(scale);
+        expect(minorUnits(1 / scale, scale)).toBe(1);
+        expect(formatCurrency(1 / scale, currency)).not.toEqual(formatCurrency(0, currency));
+        expect(useSettingsStore.getState().setCurrency(currency)).toBe(true);
+        const saved = JSON.parse(localStorage.getItem('settings-storage')!).state.currency;
+        expect(saved).toEqual({ code, symbol: currency.symbol, name: currency.name });
+      }
+    });
+
     it('returns a non-empty currency list', () => {
       const currencies = useSettingsStore.getState().getAvailableCurrencies();
       expect(currencies.length).toBeGreaterThan(0);
@@ -72,7 +156,9 @@ describe('useSettingsStore', () => {
     });
 
     it('clears context length when switching providers', () => {
-      useSettingsStore.getState().setModelContextLength(4096);
+      useSettingsStore.getState().setLLMModel('llama3');
+      const settings = useSettingsStore.getState();
+      settings.setModelContextLength(4096, getLlmRuntime(settings));
       useSettingsStore.getState().setLLMProvider('lmstudio');
       expect(useSettingsStore.getState().llmModelContextLength).toBeNull();
     });
@@ -105,14 +191,32 @@ describe('useSettingsStore', () => {
 
   describe('setModelContextLength', () => {
     it('sets context length', () => {
-      useSettingsStore.getState().setModelContextLength(8192);
+      useSettingsStore.getState().setLLMModel('llama3');
+      const settings = useSettingsStore.getState();
+      settings.setModelContextLength(8192, getLlmRuntime(settings));
       expect(useSettingsStore.getState().llmModelContextLength).toBe(8192);
     });
 
     it('clears with null', () => {
-      useSettingsStore.getState().setModelContextLength(8192);
-      useSettingsStore.getState().setModelContextLength(null);
+      useSettingsStore.getState().setLLMModel('llama3');
+      const settings = useSettingsStore.getState();
+      settings.setModelContextLength(8192, getLlmRuntime(settings));
+      settings.setModelContextLength(null, getLlmRuntime(settings));
       expect(useSettingsStore.getState().llmModelContextLength).toBeNull();
+    });
+
+    it('discards an old-server observation while preserving the cache for equivalent URLs', () => {
+      useSettingsStore.getState().setLLMModel('llama3');
+      const settings = useSettingsStore.getState();
+      const oldRuntime = getLlmRuntime(settings);
+      settings.setModelContextLength(8192, oldRuntime);
+      settings.setLLMServerUrl('  http://localhost:11434/  ');
+      expect(useSettingsStore.getState().llmModelContextLength).toBe(8192);
+      settings.setLLMServerUrl('http://localhost:11435');
+      expect(useSettingsStore.getState().llmModelContextLength).toBeNull();
+      settings.setModelContextLength(16384, { ...oldRuntime, baseUrl: 'http://localhost:11435' });
+      settings.setModelContextLength(8192, oldRuntime);
+      expect(useSettingsStore.getState().llmModelContextLength).toBe(16384);
     });
   });
 });
@@ -169,11 +273,28 @@ describe('validateLlmServerUrl', () => {
     expect(result.warning).toBeUndefined();
   });
 
-  it('recognizes hostname starting with 127. as local', () => {
+  it('recognizes a numeric 127.x.x.x loopback address as local', () => {
     const result = validateLlmServerUrl('http://127.0.0.5:11434');
     expect(result.valid).toBe(true);
     expect(result.isRemote).toBe(false);
     expect(result.warning).toBeUndefined();
+  });
+
+  it.each(['127.attacker.com', 'localhost.attacker.com'])(
+    'warns for a remote hostname that resembles a local address: %s', hostname => {
+      const result = validateLlmServerUrl(`http://${hostname}:1234`);
+      expect(result.valid).toBe(true);
+      expect(result.isRemote).toBe(true);
+      expect(result.warning).toContain(hostname);
+    },
+  );
+
+  it('still accepts a valid non-loopback IPv4 server URL with a remote warning', () => {
+    const result = validateLlmServerUrl('http://192.168.0.122:8888');
+    expect(result.valid).toBe(true);
+    expect(result.sanitized).toBe('http://192.168.0.122:8888');
+    expect(result.isRemote).toBe(true);
+    expect(result.warning).toContain('192.168.0.122');
   });
 
   it('recognizes 0.0.0.0 as local', () => {
@@ -195,11 +316,11 @@ describe('validateLlmServerUrl', () => {
     expect(result.sanitized).toBe('http://localhost:11434');
   });
 
-  it('treats bare http:// as valid with empty hostname (flags as remote)', () => {
-    const result = validateLlmServerUrl('http://');
-    // validator.isURL and new URL('http://') both accept it
-    expect(result.valid).toBe(true);
-    expect(result.isRemote).toBe(true);
+  it.each(['http://', 'https://', 'http:///'])('rejects a scheme with no server hostname: %s', input => {
+    const result = validateLlmServerUrl(input);
+    expect(result.valid).toBe(false);
+    expect(result.error).toBe('Invalid URL format');
+    expect(result.sanitized).toBe('');
   });
 
   it('includes hostname in remote warning', () => {
@@ -258,6 +379,19 @@ describe('remote URL confirmation', () => {
 describe('settingsStore persist migrate', () => {
   beforeEach(() => {
     localStorage.clear();
+  });
+
+  it('drops a legacy unowned capacity while retaining its runtime and usage measurements', async () => {
+    const profiles = { example: { inputs: [{ characters: 100, tokens: 30 }], outputs: [] } };
+    localStorage.setItem('settings-storage', JSON.stringify({ version: 4, state: {
+      llmProvider: 'lmstudio', llmServerUrl: 'http://localhost:1235', llmModel: 'same-model',
+      llmModelContextLength: 4096, tokenBudgetProfiles: profiles,
+    } }));
+    await useSettingsStore.persist.rehydrate();
+    expect(useSettingsStore.getState()).toMatchObject({
+      llmProvider: 'lmstudio', llmServerUrl: 'http://localhost:1235', llmModel: 'same-model',
+      llmModelContextLength: null, tokenBudgetProfiles: profiles,
+    });
   });
 
   it('fills missing fields from old persisted state', async () => {

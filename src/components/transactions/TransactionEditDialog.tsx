@@ -136,6 +136,9 @@ export function TransactionEditDialog(props: TransactionEditDialogProps) {
     amount: initialOriginalAmount,
   };
   const currencies = getAvailableCurrencies();
+  const billedAmount = amountText === null ? null : parseMonetaryCell(amountText);
+  const billedMismatch = billedAmount?.kind === 'value' && billedAmount.currency
+    && !billedAmount.currency.codes.includes(transaction.localCurrency.code.toUpperCase());
   const originalAmount = international.amount.trim() ? parseMonetaryCell(international.amount) : null;
   const internationalEdit: InternationalTransactionEdit | undefined = internationalDraft ? {
     isInternational: international.checked,
@@ -149,9 +152,15 @@ export function TransactionEditDialog(props: TransactionEditDialogProps) {
     internationalEdit.originalCurrency?.code !== transaction.originalCurrency?.code ||
     internationalEdit.originalAmount !== (transaction.originalAmount ?? undefined)
   );
-  const internationalError = internationalEdit && internationalChanged
-    ? validateInternationalTransactionEdit(internationalEdit) : null;
+  // Even a paste with the same number can contradict the selected currency.
+  const originalMismatch = international.checked && international.currency && originalAmount?.kind === 'value'
+    && originalAmount.currency && !originalAmount.currency.codes.includes(international.currency.code.toUpperCase());
+  const internationalError = originalMismatch
+    ? `Enter the original amount in ${international.currency?.code} or change the original currency.`
+    : internationalEdit && internationalChanged ? validateInternationalTransactionEdit(internationalEdit) : null;
   const fieldErrors = editableTransactionFieldErrors(sourceFields);
+  const amountError = billedMismatch
+    ? `Enter the billed amount in ${transaction.localCurrency.code}.` : fieldErrors.amount;
   const descriptionError = fieldErrors.description;
   const subtypeFieldValid = !!currentSubType && subtypes.includes(currentSubType);
   const categoryFieldValid = !!currentCategory && allowedCategories.some(category => category.id === currentCategory);
@@ -176,7 +185,7 @@ export function TransactionEditDialog(props: TransactionEditDialogProps) {
   const savedValidation = props.mode === 'saved'
     ? validateSavedEdit(transaction, savedEdit)
     : null;
-  const canSave = isDirty && hardReasons.length === 0 && !savedValidation && !internationalError;
+  const canSave = isDirty && !amountError && hardReasons.length === 0 && !savedValidation && !internationalError;
   // Banner = carried reasons, live-filtered (decision 2). Hard reasons present on the row
   // at open stay on the banner only while still unresolved against the live form; advisories
   // ride through. The set only ever shrinks during editing — it can never grow — so the
@@ -364,8 +373,8 @@ export function TransactionEditDialog(props: TransactionEditDialogProps) {
               id="edit-amount"
               type="text"
               inputMode="decimal"
-              aria-invalid={fieldErrors.amount !== null}
-              aria-describedby={fieldErrors.amount ? 'edit-amount-error' : undefined}
+              aria-invalid={amountError !== null}
+              aria-describedby={amountError ? 'edit-amount-error' : undefined}
               value={amountText ?? String(transaction.amount)}
               onChange={event => {
                 // Preserve incomplete or invalid input until the user corrects it.
@@ -375,8 +384,8 @@ export function TransactionEditDialog(props: TransactionEditDialogProps) {
               }}
               className="col-span-3"
             />
-            {fieldErrors.amount && <p id="edit-amount-error" role="alert"
-              className="col-span-3 col-start-2 text-sm text-destructive">{fieldErrors.amount}</p>}
+            {amountError && <p id="edit-amount-error" role="alert"
+              className="col-span-3 col-start-2 text-sm text-destructive">{amountError}</p>}
           </div>
 
           {/* Type */}
@@ -504,7 +513,7 @@ export function TransactionEditDialog(props: TransactionEditDialogProps) {
                   ))}
                 </select>
                 <label htmlFor="edit-original-amount" className="text-right text-sm font-medium">Original amount</label>
-                <Input id="edit-original-amount" className="col-span-3" type="number" min={0} step="any"
+                <Input id="edit-original-amount" className="col-span-3" type="text" aria-invalid={!!internationalError}
                   aria-describedby={internationalError ? 'edit-original-error' : undefined}
                   inputMode="decimal" value={international.amount}
                   onChange={event => setInternationalDraft({ ...international, amount: event.target.value })} />

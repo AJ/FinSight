@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest';
 import { buildColumnSchemas } from '@/lib/parsers/extraction/schemaBuilder';
 import { assignColumns } from '@/lib/parsers/extraction/columnAssigner';
 import { buildTransactionRows } from '@/lib/parsers/extraction/rowBuilder';
+import { parseMonetaryCell } from '@/lib/parsers/monetaryCell';
 import type { Line, TableRegion, RawTextItem } from '@/lib/parsers/extraction/extractionTypes';
 
 function item(text: string, x: number, right: number, y = 0): RawTextItem {
@@ -20,6 +21,83 @@ function makeRegion(): { lines: Line[]; regions: TableRegion[] } {
   }
   return { lines, regions: [{ startLineIndex: 0, endLineIndex: 11, page: 1 }] };
 }
+
+// Capability probes with deliberately clear synthetic geometry. These isolate
+// column semantics; they do not establish reliability on arbitrary PDF files.
+describe('billed-column identification feasibility', () => {
+  function table(headers: string[], values: string[][]) {
+    const lines = [headers, ...values].map((cells, row) =>
+      line(cells.flatMap((text, column) => text
+        ? [item(text, column * 220, column * 220 + text.length * 5, 100 - row * 10)]
+        : []), 100 - row * 10));
+    const regions = [{ startLineIndex: 0, endLineIndex: lines.length, page: 1 }];
+    const schemas = buildColumnSchemas(lines, regions);
+    const assigned = assignColumns(lines, regions, schemas);
+    const { rows } = buildTransactionRows(assigned, schemas);
+    return { schema: schemas[0], rows: rows.filter(row => !row.lines.some(entry => entry.isHeader)) };
+  }
+
+  it('preserves the supplied six-cell layout and recognizes its sole Amount heading', () => {
+    const values = [
+      ['16/07/2025', 'SPACESHIP.COM* MKW90W', 'SPACESHIP.', '$32.68', '90', '2,812.95'],
+      ['27/07/2025', 'SPACESHIP.COM* 8GVSOX', 'SPACESHIP.', '$31.08', '85', '2,693.29'],
+    ];
+    const result = table(['Date', 'Transaction Description', '', '', '', 'Amount (in )'], values);
+    expect(result.schema.columns.map(column => column.type)).toEqual([
+      'date', 'description', 'unknown', 'unknown', 'unknown', 'amount',
+    ]);
+    expect(result.rows.map(row => row.columnValues)).toEqual(values);
+    expect(parseMonetaryCell(result.rows[1].columnValues[5])).toEqual({ kind: 'value', value: 2693.29 });
+    expect(parseMonetaryCell(result.rows[1].columnValues[3])).toEqual({ kind: 'value', value: 31.08,
+        currency: { text: '$', codes: expect.arrayContaining(['USD', 'CAD', 'AUD']) } });
+  });
+
+  it.each([
+    ['Billed Amount (INR)', 'Original Amount (USD)'],
+    ['Original Amount (USD)', 'Billed Amount (INR)'],
+  ])('cannot distinguish monetary roles for %s followed by %s', (first, second) => {
+    const result = table(['Date', 'Description', first, second], [
+      ['16/07/2025', 'MERCHANT A', '981.26', '11.40'],
+      ['27/07/2025', 'MERCHANT B', '2693.29', '31.08'],
+    ]);
+    expect(result.schema.columns.filter(column => column.type === 'amount')
+      .map(column => column.headerText)).toEqual([first, second]);
+    expect(result.schema.columns.map(column => column.type)).toEqual(['date', 'description', 'amount', 'amount']);
+  });
+
+  it('disproves the shortcut that a sole recognized Amount column must be billed money', () => {
+    const result = table(['Date', 'Description', 'Original Amount', ''], [
+      ['16/07/2025', 'MERCHANT A', '$11.40', '981.26'],
+      ['27/07/2025', 'MERCHANT B', '$31.08', '2,693.29'],
+    ]);
+    const candidates = result.schema.columns.filter(column => column.type === 'amount');
+    expect(candidates).toHaveLength(1);
+    expect(candidates[0].index).toBe(2);
+    expect(result.schema.columns[3].type).toBe('unknown');
+    expect(parseMonetaryCell(result.rows[1].columnValues[candidates[0].index]))
+      .toEqual({ kind: 'value', value: 31.08,
+        currency: { text: '$', codes: expect.arrayContaining(['USD', 'CAD', 'AUD']) } });
+    expect(result.rows[1].columnValues[3]).toBe('2,693.29');
+  });
+
+  it.each(['Montant', 'Betrag'])('does not recognize the monetary meaning of %s', heading => {
+    const result = table(['Date', 'Description', heading], [
+      ['16/07/2025', 'MERCHANT A', '981.26'],
+      ['27/07/2025', 'MERCHANT B', '2693.29'],
+    ]);
+    expect(result.schema.columns[2].headerText).toBe(heading);
+    expect(result.schema.columns[2].type).toBe('unknown');
+  });
+
+  it('recognizes directional columns without identifying any general Amount column', () => {
+    const result = table(['Date', 'Description', 'Debit', 'Credit', 'Balance'], [
+      ['16/07/2025', 'MERCHANT A', '981.26', '0.00', '2000.00'],
+      ['27/07/2025', 'MERCHANT B', '0.00', '31.08', '2031.08'],
+    ]);
+    expect(result.schema.columns.map(column => column.type))
+      .toEqual(['date', 'description', 'debit', 'credit', 'balance']);
+  });
+});
 
 describe('buildColumnSchemas (stack-based)', () => {
   it('builds one schema per region with stack x-ranges and concept types', () => {

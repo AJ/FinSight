@@ -34,8 +34,7 @@ describe('detectCurrencyFromText — symbol detection', () => {
 
   it('picks highest weighted match in mixed currency text', () => {
     const result = detectCurrencyFromText('₹100 and $50 and €25');
-    // ₹ (symbol weight=3) vs $ (symbol weight=3) vs € (symbol weight=3)
-    // All score 3; INR comes first in the DB so it wins
+    // Two distinct unambiguous marks tie. The bare dollar sign is weaker.
     expect(result?.code).toBe('INR');
   });
 
@@ -53,9 +52,23 @@ describe('detectCurrencyFromText — symbol detection', () => {
 
   it('handles large text with currency at the end', () => {
     // Currency detector samples first 5000 + last 2000 chars
-    const text = 'A'.repeat(6000) + '₹500';
+    const text = 'A'.repeat(8000) + ' ₹500';
     const result = detectCurrencyFromText(text);
     expect(result?.code).toBe('INR');
+  });
+});
+
+describe('currency evidence', () => {
+  it.each([
+    ['HK$500', 'USD', 'HKD'], ['500NT$', 'USD', 'TWD'], ['R$50', 'USD', 'BRL'], ['E£500', 'GBP', 'EGP'],
+    ['RMB 500', 'JPY', 'CNY'], ['人民币 500', 'JPY', 'CNY'],
+    ['500USD', 'INR', 'USD'], ['SGD500', 'USD', 'SGD'], ['500円', 'INR', 'JPY'],
+    ['$500', 'SGD', 'SGD'], ['¥500', 'CNY', 'CNY'], ['¥500', 'INR', 'JPY'],
+    ['$500', 'INR', 'USD'], ['Amount (CAD) $40 $45 $50', 'USD', 'CAD'],
+    ['Amount (CNY) ¥100', 'JPY', 'CNY'], ['kr 50', 'DKK', 'DKK'],
+    ['kr 50', 'INR', undefined], ['TRYST', 'INR', undefined],
+  ])('reads %s with %s configured', (text, preferred, expected) => {
+    expect(detectCurrencyFromText(text!, preferred)?.code).toBe(expected);
   });
 });
 
