@@ -1,3 +1,4 @@
+import { debugWarn } from '@/lib/utils/debug';
 /**
  * Direction of money flow from the account perspective.
  * - Credit: Money coming into the account (deposits, refunds, payments received)
@@ -9,17 +10,14 @@ export enum TransactionType {
 }
 
 /**
- * Flexible input type - accepts legacy formats (income/expense).
- */
-export type TransactionTypeInput = TransactionType | 'income' | 'expense';
-
-/**
  * Normalize a transaction type value to standard format.
  *
  * Accepts: "credit", "debit", "income", "expense" (case-insensitive)
  * Rejects: null, undefined, invalid strings, numbers, objects
  *
  * @param raw - The raw type value to normalize
+ * @param options - Legacy aliases are enabled by default; extraction disables them
+ * to accept only debit/credit and return validation feedback without console warnings.
  * @returns Normalized type or null if invalid
  *
  * @example
@@ -28,39 +26,26 @@ export type TransactionTypeInput = TransactionType | 'income' | 'expense';
  * normalizeTransactionType("invalid")  // null
  * normalizeTransactionType(null)       // null
  */
-export function normalizeTransactionType(raw: unknown): TransactionType | null {
-  if (raw === null || raw === undefined) {
+export function normalizeTransactionType(
+  raw: unknown,
+  options: { allowLegacyAliases?: boolean } = {},
+): TransactionType | null {
+  if (typeof raw !== 'string') {
     return null;
   }
 
-  const value = String(raw).toLowerCase().trim();
+  const value = raw.toLowerCase().trim();
+  const allowLegacyAliases = options.allowLegacyAliases !== false;
 
-  if (value === 'credit' || value === 'income') {
+  if (value === 'credit' || allowLegacyAliases && value === 'income') {
     return TransactionType.Credit;
   }
 
-  if (value === 'debit' || value === 'expense') {
+  if (value === 'debit' || allowLegacyAliases && value === 'expense') {
     return TransactionType.Debit;
   }
 
-  // Invalid input - log for debugging
-  console.warn(`[TransactionType] Invalid type: "${String(raw)}"`);
+  // Extraction returns structured validation errors instead of logging raw model fields.
+  if (allowLegacyAliases) debugWarn({ file: 'models/TransactionType.ts', method: 'normalizeTransactionType', sensitive: true }, `[TransactionType] Invalid type: "${raw}"`);
   return null;
-}
-
-/**
- * Normalize transaction type, throwing on invalid input.
- * Use when invalid types should fail fast.
- *
- * @throws Error if input is not a valid transaction type
- */
-export function normalizeTransactionTypeStrict(raw: unknown): TransactionType {
-  const result = normalizeTransactionType(raw);
-  if (result === null) {
-    throw new Error(
-      `Invalid transaction type: "${String(raw)}". ` +
-      `Expected: credit, debit, income, or expense.`
-    );
-  }
-  return result;
 }

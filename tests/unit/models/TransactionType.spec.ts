@@ -2,10 +2,23 @@ import { describe, it, expect, vi } from 'vitest';
 import {
   TransactionType,
   normalizeTransactionType,
-  normalizeTransactionTypeStrict,
 } from '@/models/TransactionType';
 
 describe('normalizeTransactionType', () => {
+  it('keeps legacy aliases enabled by default but excludes them for extraction', () => {
+    expect(normalizeTransactionType('income')).toBe(TransactionType.Credit);
+    expect(normalizeTransactionType('expense')).toBe(TransactionType.Debit);
+    expect(normalizeTransactionType('income', { allowLegacyAliases: false })).toBeNull();
+    expect(normalizeTransactionType('expense', { allowLegacyAliases: false })).toBeNull();
+    expect(normalizeTransactionType(' CREDIT ', { allowLegacyAliases: false })).toBe(TransactionType.Credit);
+    expect(normalizeTransactionType('\tDEBIT\n', { allowLegacyAliases: false })).toBe(TransactionType.Debit);
+  });
+  it('rejects arrays and objects without invoking their string coercion', () => {
+    const toString = vi.fn(() => 'credit');
+    expect(normalizeTransactionType(['credit'])).toBeNull();
+    expect(normalizeTransactionType({ toString })).toBeNull();
+    expect(toString).not.toHaveBeenCalled();
+  });
   it('returns Credit for "credit"', () => {
     expect(normalizeTransactionType('credit')).toBe(TransactionType.Credit);
   });
@@ -42,13 +55,24 @@ describe('normalizeTransactionType', () => {
     expect(normalizeTransactionType(undefined)).toBeNull();
   });
 
-  it('returns null for invalid string and warns', () => {
+  it.each([false, true])('rejects an invalid string with sensitive logging set to %s', (sensitive) => {
+    vi.stubEnv('DEBUG_LOGGING', 'false');
+    vi.stubEnv('SENSITIVE_DEBUG_LOGGING', String(sensitive));
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-
-    expect(normalizeTransactionType('invalid')).toBeNull();
-    expect(warn).toHaveBeenCalledWith(expect.stringContaining('Invalid type'));
-
-    warn.mockRestore();
+    try {
+      expect(normalizeTransactionType('invalid')).toBeNull();
+      if (sensitive) {
+        expect(warn).toHaveBeenCalledExactlyOnceWith(
+          '[models/TransactionType.ts:normalizeTransactionType]',
+          '[TransactionType] Invalid type: "invalid"',
+        );
+      } else {
+        expect(warn).not.toHaveBeenCalled();
+      }
+    } finally {
+      warn.mockRestore();
+      vi.unstubAllEnvs();
+    }
   });
 
   it('returns null for number input', () => {
@@ -76,43 +100,5 @@ describe('TransactionType enum', () => {
 
   it('has Debit with value "debit"', () => {
     expect(TransactionType.Debit).toBe('debit');
-  });
-});
-
-describe('normalizeTransactionTypeStrict', () => {
-  it('returns Credit for valid input', () => {
-    expect(normalizeTransactionTypeStrict('credit')).toBe(TransactionType.Credit);
-  });
-
-  it('returns Debit for valid input', () => {
-    expect(normalizeTransactionTypeStrict('debit')).toBe(TransactionType.Debit);
-  });
-
-  it('throws on invalid input', () => {
-    expect(() => normalizeTransactionTypeStrict('invalid')).toThrow(
-      'Invalid transaction type',
-    );
-  });
-
-  it('throws on null', () => {
-    expect(() => normalizeTransactionTypeStrict(null)).toThrow(
-      'Invalid transaction type',
-    );
-  });
-
-  it('accepts legacy "income" alias', () => {
-    expect(normalizeTransactionTypeStrict('income')).toBe(TransactionType.Credit);
-  });
-
-  it('accepts legacy "expense" alias', () => {
-    expect(normalizeTransactionTypeStrict('expense')).toBe(TransactionType.Debit);
-  });
-
-  it('includes raw value in error message', () => {
-    expect(() => normalizeTransactionTypeStrict('bogus')).toThrow(/"bogus"/);
-  });
-
-  it('throws on undefined', () => {
-    expect(() => normalizeTransactionTypeStrict(undefined)).toThrow();
   });
 });

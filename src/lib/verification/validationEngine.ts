@@ -7,48 +7,169 @@
 import { ValidationResult } from '../parsers/retryEngine';
 import type { CCSummary, BankSummary } from '../parsers/extractSummary';
 import type { TransactionsOutput } from '../parsers/extractTransactions';
+import type { RewardsOutput } from '../parsers/extractRewards';
 import { ExtractedTransaction } from '@/types/extractedTransaction';
 import { debugLog } from '@/lib/utils/debug';
-import { parseDate } from '@/lib/parsers/dateParser';
+import { parseDate, readSourceDateText } from '@/lib/parsers/dateParser';
+import { readStatementDate } from '@/lib/statements/statementDates';
+import { endOfDay } from 'date-fns';
+import { formatDate } from '@/lib/dateFormatter';
+import { isFiniteMonetaryNumber } from '@/lib/parsers/monetaryCell';
+import { checkExtractedTransactionFields } from '@/lib/validation/extractedTransactionFields';
+import { checkRewardDetails } from '@/lib/creditCard/rewardDetails';
+
+const PAST_SUMMARY_DATES = new Map([
+  ['statementDate', 'Statement date'],
+  ['statementPeriodStart', 'Statement period start'],
+  ['statementPeriodEnd', 'Statement period end'],
+  ['closingBalanceDate', 'Closing-balance date'],
+]);
+
+/** Import policy, not a general parser rule. Future payment due dates remain valid. */
+export function summaryDateErrors(fields: Record<string, unknown>, today = new Date()): string[] {
+  if (!Number.isFinite(today.getTime())) return ['Statement dates cannot be validated because the current date is invalid.'];
+  const cutoff = endOfDay(today);
+  const errors: string[] = [];
+  for (const [key, value] of Object.entries(fields)) {
+    if (value == null) continue;
+    const date = typeof value === 'string' ? readStatementDate(value) : null;
+    if (!date) {
+      errors.push(`summary.${key} is invalid. Expected format: YYYY-MM-DD, DD/MM/YYYY, or MM/DD/YYYY`);
+      continue;
+    }
+    const label = PAST_SUMMARY_DATES.get(key);
+    if (label && date > cutoff) {
+      errors.push(`${label} (summary.${key}) "${value}" cannot be after today (${formatDate(today)}).`);
+    }
+  }
+  if (typeof fields.statementPeriodStart === 'string' && typeof fields.statementPeriodEnd === 'string') {
+    const start = readStatementDate(fields.statementPeriodStart);
+    const end = readStatementDate(fields.statementPeriodEnd);
+    if (start && end && end < start) errors.push('summary.statementPeriodEnd must be >= statementPeriodStart');
+  }
+  return errors;
+}
 
 // Coerce an LLM-supplied balance value to number | null. Non-numeric values (strings the model
 // sometimes returns) collapse to null rather than poisoning downstream arithmetic.
 function coerceNullableNumber(value: unknown): number | null {
-  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+  return isFiniteMonetaryNumber(value) ? value : null;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function nullableText(value: unknown, path: string, errors: string[]): string | null {
+  if (value == null) return null;
+  if (typeof value === 'string') return value;
+  errors.push(`${path} must be text or null`);
+  return null;
+}
+
+function nullableNumber(value: unknown, path: string, errors: string[]): number | null {
+  if (value == null) return null;
+  if (isFiniteMonetaryNumber(value)) return value;
+  errors.push(`${path} must be a finite number`);
+  return null;
+}
+
+function summaryFields(summary: Record<string, unknown>, errors: string[]) {
+  return {
+    text: (field: string) => nullableText(summary[field], `summary.${field}`, errors),
+    number: (field: string) => nullableNumber(summary[field], `summary.${field}`, errors),
+  };
+}
+
+function checkedRewardPoints(value: unknown, errors: string[], path = 'summary.rewardPoints'): CCSummary['rewardPoints'] {
+  if (value == null) return null;
+  if (!isRecord(value)) {
+    errors.push(`${path} must be an object or null`);
+    return null;
+  }
+  const details = checkRewardDetails(value, path);
+  errors.push(...details.errors);
+  return {
+    opening: nullableNumber(value.opening, `${path}.opening`, errors),
+    earned: nullableNumber(value.earned, `${path}.earned`, errors),
+    redeemed: nullableNumber(value.redeemed, `${path}.redeemed`, errors),
+    closing: nullableNumber(value.closing, `${path}.closing`, errors),
+    ...details.data,
+  };
+}
+
+/** Optional extraction still needs a checked shape; failure is handled by its caller. */
+export function validateRewardsOutput(value: unknown): ValidationResult<RewardsOutput> {
+  if (!isRecord(value)) return { valid: false, errors: ['rewards must be an object'], warnings: [], data: null };
+  if (!Object.hasOwn(value, 'cashback') && !Object.hasOwn(value, 'rewardPoints')) {
+    return { valid: false, errors: ['rewards must contain cashback or rewardPoints; use null when unknown'], warnings: [], data: null };
+  }
+  const errors: string[] = [];
+  const cashback = nullableNumber(value.cashback, 'rewards.cashback', errors);
+  if (cashback !== null && cashback < 0) errors.push('rewards.cashback must be >= 0');
+  const rewardPoints = checkedRewardPoints(value.rewardPoints, errors, 'rewards.rewardPoints');
+  return { valid: errors.length === 0, errors, warnings: [], data: errors.length ? null : { cashback, rewardPoints } };
+}
+
+function checkedBalanceCandidates(value: unknown, errors: string[]): CCSummary['previousBalanceCandidates'] {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value)) {
+    errors.push('summary.previousBalanceCandidates must be an array');
+    return undefined;
+  }
+  const candidates: NonNullable<CCSummary['previousBalanceCandidates']> = [];
+  value.forEach((candidate: unknown, index) => {
+    const path = `summary.previousBalanceCandidates[${index}]`;
+    if (!isRecord(candidate)) { errors.push(`${path} must be an object`); return; }
+    if (typeof candidate.label !== 'string') errors.push(`${path}.label must be text`);
+    if (!isFiniteMonetaryNumber(candidate.value)) errors.push(`${path}.value must be a finite number`);
+    if (typeof candidate.label === 'string' && isFiniteMonetaryNumber(candidate.value)) {
+      candidates.push({ label: candidate.label, value: candidate.value });
+    }
+  });
+  return candidates;
 }
 
 /**
  * Validate CC summary.
  */
-export function validateCCSummary(summary: unknown): ValidationResult<CCSummary> {
-  if (!summary) {
+export function validateCCSummary(summary: unknown, today = new Date()): ValidationResult<CCSummary> {
+  if (!isRecord(summary)) {
     return {
       valid: false,
-      errors: ['Summary is missing'],
+      errors: [summary == null ? 'Summary is missing' : 'Summary must be an object'],
       warnings: [],
       data: null
     };
   }
 
-  const s = summary as Partial<CCSummary & { previousBalanceCandidates?: Array<{ label: string; value: number }> }>;
   const errors: string[] = [];
   const warnings: string[] = [];
+  const read = summaryFields(summary, errors);
+  const candidates = checkedBalanceCandidates(summary.previousBalanceCandidates, errors);
+  const s: CCSummary = {
+    cardIssuer: read.text('cardIssuer'), cardLastFour: read.text('cardLastFour'), cardHolder: read.text('cardHolder'),
+    statementDate: read.text('statementDate'), paymentDueDate: read.text('paymentDueDate'),
+    statementPeriodStart: read.text('statementPeriodStart'), statementPeriodEnd: read.text('statementPeriodEnd'),
+    totalDue: read.number('totalDue'), minimumDue: read.number('minimumDue'), creditLimit: read.number('creditLimit'),
+    availableCredit: read.number('availableCredit'), previousBalance: read.number('previousBalance'),
+    paymentsReceived: read.number('paymentsReceived'), purchasesAndCharges: read.number('purchasesAndCharges'),
+    interestCharged: read.number('interestCharged'), lateFee: read.number('lateFee'), otherCharges: read.number('otherCharges'),
+    cashbackEarned: read.number('cashbackEarned'), rewardPoints: checkedRewardPoints(summary.rewardPoints, errors),
+    ...(candidates === undefined ? {} : { previousBalanceCandidates: candidates }),
+  };
 
-  // Date format checks - validate and convert to Date objects
-  if (s.statementDate !== null && s.statementDate !== undefined) {
-    if (typeof s.statementDate === 'string' && !parseDate(s.statementDate)) {
-      errors.push(`summary.statementDate is invalid: "${s.statementDate}". Expected format: YYYY-MM-DD, DD/MM/YYYY, or MM/DD/YYYY`);
-    }
+  // A suffix is an identifier. Preserve leading zeroes and never turn a
+  // malformed value into a plausible card by taking its last four characters.
+  if (s.cardLastFour != null && !/^[0-9]{4}$/.test(s.cardLastFour)) {
+    errors.push('summary.cardLastFour must be exactly four digits as text or null');
   }
 
-  if (s.paymentDueDate !== null && s.paymentDueDate !== undefined) {
-    if (typeof s.paymentDueDate === 'string' && !parseDate(s.paymentDueDate)) {
-      errors.push(`summary.paymentDueDate is invalid: "${s.paymentDueDate}". Expected format: YYYY-MM-DD, DD/MM/YYYY, or MM/DD/YYYY`);
-    }
-  }
+  errors.push(...summaryDateErrors({ statementDate: s.statementDate, paymentDueDate: s.paymentDueDate,
+    statementPeriodStart: s.statementPeriodStart, statementPeriodEnd: s.statementPeriodEnd }, today));
 
   // Numeric type + range checks
-  const ccNumericFields: [string, unknown][] = [
+  const ccNumericFields: [string, number | null][] = [
     ['totalDue', s.totalDue],
     ['minimumDue', s.minimumDue],
     ['creditLimit', s.creditLimit],
@@ -56,16 +177,14 @@ export function validateCCSummary(summary: unknown): ValidationResult<CCSummary>
     ['previousBalance', s.previousBalance],
     ['paymentsReceived', s.paymentsReceived],
     ['purchasesAndCharges', s.purchasesAndCharges],
+    ['interestCharged', s.interestCharged],
+    ['lateFee', s.lateFee],
+    ['otherCharges', s.otherCharges],
+    ['cashbackEarned', s.cashbackEarned],
   ];
 
   for (const [name, value] of ccNumericFields) {
-    if (value !== null && value !== undefined) {
-      if (typeof value !== 'number' || isNaN(value)) {
-        errors.push(`summary.${name} must be a number, got ${typeof value}: ${JSON.stringify(value)}`);
-      } else if (value < 0) {
-        errors.push(`summary.${name} must be >= 0`);
-      }
-    }
+    if (value !== null && value < 0) errors.push(`summary.${name} must be >= 0`);
   }
 
   // Cross-field logical checks
@@ -101,93 +220,74 @@ export function validateCCSummary(summary: unknown): ValidationResult<CCSummary>
     );
   }
 
-  // Check that previousBalanceCandidates was populated (helps debug extraction strategy)
-  if (!s.previousBalanceCandidates || s.previousBalanceCandidates.length === 0) {
-    // Not an error, but worth logging for debugging
-    // Some statements genuinely have no previous balance
-  }
-
   return {
     valid: errors.length === 0,
     errors,
     warnings,
-    data: s as CCSummary
+    data: errors.length === 0 ? s : null
   };
 }
 
 /**
  * Validate bank summary.
  */
-export function validateBankSummary(summary: unknown): ValidationResult<BankSummary> {
-  if (!summary) {
+export function validateBankSummary(summary: unknown, today = new Date()): ValidationResult<BankSummary> {
+  if (!isRecord(summary)) {
     return {
       valid: false,
-      errors: ['Summary is missing'],
+      errors: [summary == null ? 'Summary is missing' : 'Summary must be an object'],
       warnings: [],
       data: null
     };
   }
 
-  const s = summary as Partial<BankSummary>;
   const errors: string[] = [];
+  const read = summaryFields(summary, errors);
+  const s: BankSummary = {
+    accountNumber: read.text('accountNumber'), accountHolderName: read.text('accountHolderName'),
+    bankName: read.text('bankName'), accountType: read.text('accountType'),
+    statementDate: read.text('statementDate'), closingBalanceDate: read.text('closingBalanceDate'),
+    statementPeriodStart: read.text('statementPeriodStart'), statementPeriodEnd: read.text('statementPeriodEnd'),
+    openingBalance: read.number('openingBalance'), closingBalance: read.number('closingBalance'),
+  };
 
   // Date format checks - validate and convert to Date objects
   const dateFields = {
     statementDate: s.statementDate,
     statementPeriodStart: s.statementPeriodStart,
-    statementPeriodEnd: s.statementPeriodEnd
+    statementPeriodEnd: s.statementPeriodEnd,
+    closingBalanceDate: s.closingBalanceDate,
   };
 
-  for (const [key, val] of Object.entries(dateFields)) {
-    if (val !== null && val !== undefined) {
-      if (typeof val === 'string' && !parseDate(val)) {
-        errors.push(`summary.${key} is invalid. Expected format: YYYY-MM-DD, DD/MM/YYYY, or MM/DD/YYYY`);
-      }
-    }
-  }
+  errors.push(...summaryDateErrors(dateFields, today));
 
-  // openingBalance and closingBalance can be negative (overdraft)
-  // No range constraint needed, but type must be number
-  const bankNumericFields: [string, unknown][] = [
-    ['openingBalance', s.openingBalance],
-    ['closingBalance', s.closingBalance],
-  ];
+  // Readers check finite numbers; negative bank balances remain valid overdrafts.
 
-  for (const [name, value] of bankNumericFields) {
-    if (value !== null && value !== undefined) {
-      if (typeof value !== 'number' || isNaN(value)) {
-        errors.push(`summary.${name} must be a number, got ${typeof value}: ${JSON.stringify(value)}`);
-      }
-    }
-  }
-
-  // Period ordering check
-  if (
-    typeof s.statementPeriodStart === 'string' &&
-    typeof s.statementPeriodEnd === 'string'
-  ) {
-    const startDate = parseDate(s.statementPeriodStart);
-    const endDate = parseDate(s.statementPeriodEnd);
-    if (startDate && endDate && endDate < startDate) {
-      errors.push('summary.statementPeriodEnd must be >= statementPeriodStart');
-    }
-  }
-
-  // Add balance reconciliation warning if transactions have balance data
-  // This will be checked in mergeEngine when transactions are available
+  // Full bank reconciliation is checked once transaction totals are available.
+  // Ordinary running balances are not opening/closing statement endpoints.
 
   return {
     valid: errors.length === 0,
     errors,
     warnings: [],
-    data: s as BankSummary
+    data: errors.length === 0 ? s : null
   };
 }
 
 /**
  * Validate transactions output.
  */
-export function validateTransactions(data: unknown): ValidationResult<TransactionsOutput> {
+export interface DateValidatedTransaction {
+  readonly transaction: ExtractedTransaction;
+  readonly date: Date;
+}
+
+interface TransactionValidationResult extends ValidationResult<TransactionsOutput> {
+  /** Internal validation evidence, separate from the raw model-output DTO. */
+  readonly datedTransactions: readonly DateValidatedTransaction[];
+}
+
+export function validateTransactions(data: unknown): TransactionValidationResult {
   // Handle both raw array and wrapped object { transactions: [...] }
   const normalized = Array.isArray(data)
     ? { transactions: data }
@@ -198,13 +298,20 @@ export function validateTransactions(data: unknown): ValidationResult<Transactio
       valid: false,
       errors: ['transactions must be an array'],
       warnings: [],
-      data: { transactions: [] }
+      data: { transactions: [] },
+      datedTransactions: [],
     };
   }
 
   const errors: string[] = [];
   const warnings: string[] = [];
   const validTxns: ExtractedTransaction[] = [];
+  const datedTransactions: DateValidatedTransaction[] = [];
+
+  for (const field of ['openingBalance', 'closingBalance'] as const) {
+    const value = isRecord(data) ? data[field] : undefined;
+    if (value != null && !isFiniteMonetaryNumber(value)) errors.push(`${field} must be a finite number`);
+  }
 
   // Noise row patterns to reject - must match ENTIRE description exactly
   const NOISE_ROW_PATTERNS = [
@@ -218,7 +325,12 @@ export function validateTransactions(data: unknown): ValidationResult<Transactio
   ];
 
   for (let i = 0; i < normalized.transactions.length; i++) {
-    const tx = normalized.transactions[i] as Partial<ExtractedTransaction>;
+    const row: unknown = normalized.transactions[i];
+    if (!isRecord(row)) {
+      errors.push(`Transaction[${i}]: must be an object`);
+      continue;
+    }
+    const tx = row as Partial<ExtractedTransaction>;
 
     // Date format check - LLM returns string
     if (!tx.date) {
@@ -226,8 +338,8 @@ export function validateTransactions(data: unknown): ValidationResult<Transactio
       continue;
     }
 
-    // Validate the string format (no mutation - conversion happens during parser canonicalization)
-    // Be lenient - LLM may return various formats
+    // Keep the raw text for extraction diagnostics, but carry the parsed result
+    // separately so transaction creation cannot reinterpret it with another parser.
     if (typeof tx.date !== 'string') {
       errors.push(`Transaction[${i}]: date must be a string`);
       continue;
@@ -235,18 +347,28 @@ export function validateTransactions(data: unknown): ValidationResult<Transactio
 
     const parsed = parseDate(tx.date);
     if (parsed === null) {
-      // Don't reject - just warn. LLM date formats can vary.
-      warnings.push(`Transaction[${i}]: date "${tx.date}" format not recognized`);
+      errors.push(`Transaction[${i}]: date "${tx.date}" is invalid or has an unsupported format. Required extraction output is YYYY-MM-DD with a valid calendar month and day. Re-read the transaction's source date using the statement-wide date-order guidance in this request. If none is supplied, use explicit format labels or the pattern established by all transaction dates in the supplied input/chunk. Do not guess or blindly swap date components.`);
+      continue;
     }
 
     // Amount check
-    if (typeof tx.amount !== 'number' || isNaN(tx.amount)) {
+    if (!isFiniteMonetaryNumber(tx.amount)) {
       errors.push(`Transaction[${i}]: amount is not a valid number`);
       continue;
     }
 
     if (tx.amount <= 0) {
       errors.push(`Transaction[${i}]: amount must be > 0, got ${tx.amount}`);
+      continue;
+    }
+
+    if (tx.originalAmount != null && !isFiniteMonetaryNumber(tx.originalAmount)) {
+      errors.push(`Transaction[${i}]: originalAmount must be a finite number`);
+      continue;
+    }
+
+    if (tx.balance != null && !isFiniteMonetaryNumber(tx.balance)) {
+      errors.push(`Transaction[${i}]: balance must be a finite number`);
       continue;
     }
 
@@ -263,7 +385,7 @@ export function validateTransactions(data: unknown): ValidationResult<Transactio
     }
 
     // Noise row rejection - only reject if description EXACTLY matches pattern
-    if (tx.description && NOISE_ROW_PATTERNS.some(p => p.test(tx.description!.trim()))) {
+    if (typeof tx.description === 'string' && NOISE_ROW_PATTERNS.some(p => p.test(tx.description!.trim()))) {
       // Observability: the opening/closing balance rows live in the transaction table for many
       // statements, and the transaction regime (column-extracted) is more reliable than the
       // summary section (whose label/value grid scrambles under PDF text flattening). Log these
@@ -271,9 +393,20 @@ export function validateTransactions(data: unknown): ValidationResult<Transactio
       // recovery source for the summary pass.
       const descLower = tx.description.trim().toLowerCase();
       if (/^opening\s+balance/.test(descLower) || /^closing\s+balance/.test(descLower)) {
-        debugLog('validation', `Balance row dropped: desc="${tx.description}" amount=${tx.amount} type=${tx.type} subType=${tx.transactionSubType ?? '(none)'}`);
+        debugLog({ file: 'lib/verification/validationEngine.ts', method: 'validateTransactions', sensitive: true }, 'validation: balance row dropped', {
+          description: tx.description,
+          amount: tx.amount,
+          type: tx.type,
+          subType: tx.transactionSubType,
+        });
       }
       warnings.push(`Transaction[${i}]: "${tx.description}" looks like a balance/total row — skipped`);
+      continue;
+    }
+
+    const fields = checkExtractedTransactionFields(tx);
+    if (!fields.ok) {
+      errors.push(...fields.errors.map(error => `Transaction[${i}]: ${error}`));
       continue;
     }
 
@@ -291,27 +424,36 @@ export function validateTransactions(data: unknown): ValidationResult<Transactio
       warnings.push(`Transaction[${i}] (${tx.date}, ${tx.description}, ₹${tx.amount}): marked as international but missing originalCurrency`);
     }
 
-    validTxns.push(tx as ExtractedTransaction);
+    // Overlapping chunks are compared before transaction creation. Remove unusable
+    // scores here so they cannot win that comparison. Keep the raw reply intact.
+    if (tx.confidence != null && fields.confidence === undefined) {
+      warnings.push(`Transaction[${i}]: ignored invalid extraction confidence. Expected a number from 0 to 1.`);
+    }
+    const sourceDateText = readSourceDateText(tx.sourceDateText);
+    const accepted = tx.type === fields.type && tx.sourceDateText === sourceDateText && tx.confidence === fields.confidence
+      ? tx as ExtractedTransaction
+      : { ...tx, type: fields.type, sourceDateText, confidence: fields.confidence } as ExtractedTransaction;
+    validTxns.push(accepted);
+    datedTransactions.push({ transaction: accepted, date: parsed });
   }
 
-  // DEBUG: Log validation results
-  debugLog("ValidationEngine", `Transactions from LLM → ${validTxns.length} valid (${errors.length} errors, ${warnings.length} warnings)`);
-
-  // Additional debugging for better visibility into parsing process
-  if (errors.length > 0 || warnings.length > 0) {
-    debugLog('validation', `Validation Summary - Errors: ${errors.length}, Warnings: ${warnings.length}`);
-    if (errors.length > 0) {
-      debugLog('validation', 'Errors:', errors);
-    }
-    if (warnings.length > 0) {
-      debugLog('validation', 'Warnings:', warnings);
-    }
+  debugLog({ file: 'lib/verification/validationEngine.ts', method: 'validateTransactions' }, 'Transaction validation completed', {
+    acceptedCount: validTxns.length,
+    errorCount: errors.length,
+    warningCount: warnings.length,
+  });
+  if (errors.length > 0) {
+    debugLog({ file: 'lib/verification/validationEngine.ts', method: 'validateTransactions', sensitive: true }, 'validation: errors', errors);
+  }
+  if (warnings.length > 0) {
+    debugLog({ file: 'lib/verification/validationEngine.ts', method: 'validateTransactions', sensitive: true }, 'validation: warnings', warnings);
   }
 
   return {
     valid: errors.length === 0,
     errors,
     warnings,
+    datedTransactions,
     data: {
       transactions: validTxns,
       openingBalance: coerceNullableNumber((normalized as Record<string, unknown>).openingBalance),

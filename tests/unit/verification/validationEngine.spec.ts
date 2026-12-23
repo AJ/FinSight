@@ -1,9 +1,19 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { validateCCSummary, validateBankSummary, validateTransactions } from '@/lib/verification/validationEngine';
 
 // ─── CC Summary Validation ─────────────────────────────────────────────────
 
 describe('validateCCSummary', () => {
+  it.each([42, '2025-02-30T00:00:00Z', '', 'invalid'])('rejects a supplied malformed financial date %s rather than accepting it as unknown', value => {
+    expect(validateCCSummary({ statementDate: value }).valid).toBe(false);
+    expect(validateCCSummary({ paymentDueDate: value }).valid).toBe(false);
+    expect(validateCCSummary({ statementPeriodEnd: value }).valid).toBe(false);
+    expect(validateBankSummary({ closingBalanceDate: value }).valid).toBe(false);
+  });
+  it('rejects inverted card periods but accepts a single explicitly known endpoint', () => {
+    expect(validateCCSummary({ statementPeriodStart: '2025-11-30', statementPeriodEnd: '2025-11-01' }).valid).toBe(false);
+    expect(validateCCSummary({ statementPeriodStart: null, statementPeriodEnd: '2025-11-30' }).valid).toBe(true);
+  });
   it('passes a complete valid CC summary', () => {
     const result = validateCCSummary({
       statementDate: '2024-01-31',
@@ -281,14 +291,15 @@ describe('validateCCSummary', () => {
     expect(result.valid).toBe(false);
   });
 
-  it('parses 2-digit-year date "25-01-32" as DMY (Jan 25, 2032)', () => {
+  it('supports 2-digit-year DMY "25-01-32" while applying the import cutoff', () => {
     // The primary parser uses heuristic: first value > 12 → it's a day → DMY format.
     // "25-01-32" → day=25, month=01, year=2032
     const result = validateCCSummary({
       statementDate: '25-01-32',
       creditLimit: 100000,
-    });
+    }, new Date(2033, 0, 1));
     expect(result.valid).toBe(true);
+    expect(validateCCSummary({ statementDate: '25-01-32' }, new Date(2026, 9, 22)).errors.join(' ')).toContain('cannot be after today');
   });
 
   it('rejects genuinely invalid date "32-01-15" (day > 31)', () => {
@@ -414,6 +425,28 @@ describe('validateBankSummary', () => {
 // ─── Transaction Validation ─────────────────────────────────────────────────
 
 describe('validateTransactions', () => {
+  it('logs one count summary and keeps errors and warnings in detailed output', () => {
+    vi.stubEnv('SENSITIVE_DEBUG_LOGGING', 'true');
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+
+    try {
+      const result = validateTransactions({ transactions: [
+        { date: '2024-01-15', description: 'Example purchase', amount: 1299, type: 'debit', originalCurrency: 'USD' },
+        { date: '2024-01-15', description: 'Invalid purchase', amount: 'invalid', type: 'debit' },
+      ] });
+
+      const origin = '[lib/verification/validationEngine.ts:validateTransactions]';
+      expect(log.mock.calls).toEqual([
+        [origin, 'Transaction validation completed', { acceptedCount: 1, errorCount: 1, warningCount: 1 }],
+        [origin, 'validation: errors', result.errors],
+        [origin, 'validation: warnings', result.warnings],
+      ]);
+    } finally {
+      log.mockRestore();
+      vi.unstubAllEnvs();
+    }
+  });
+
   it('passes a valid transaction array', () => {
     const result = validateTransactions([
       { date: '2024-01-15', description: 'AMAZON', amount: 1299, type: 'debit' },
@@ -467,15 +500,42 @@ describe('validateTransactions', () => {
     expect(result.errors.some(e => e.includes('date must be a string'))).toBe(true);
   });
 
-  it('warns on unparseable date but does not reject', () => {
+  it('rejects an unparseable date so extraction can retry instead of creating an invalid transaction', () => {
     const result = validateTransactions([
       { date: 'not-a-date', description: 'AMAZON', amount: 1299, type: 'debit' },
     ]);
-    // Date warning should NOT make the transaction invalid
-    expect(result.valid).toBe(true);
-    expect(result.warnings.some(w => w.includes('date'))).toBe(true);
-    expect(result.data!.transactions).toHaveLength(1);
+    expect(result.valid).toBe(false);
+    expect(result.errors.some(error => error.includes('date "not-a-date" is invalid'))).toBe(true);
+    expect(result.data!.transactions).toHaveLength(0);
+    expect(result.datedTransactions).toEqual([]);
   });
+
+  it.each(['2025-15-07', '2025-02-29', '2024-02-30', '2025-00-15', '2025-07-00'])(
+    'rejects %s without repairing it and gives the retry source-reading guidance', date => {
+      const row = { date, description: 'Example merchant', amount: 117.3, type: 'debit' };
+      const result = validateTransactions({ transactions: [row] });
+      expect(result.valid).toBe(false);
+      expect(result.data?.transactions).toEqual([]);
+      expect(result.datedTransactions).toEqual([]);
+      expect(result.errors).toHaveLength(1);
+      expect(result.errors[0]).toContain(`date "${date}" is invalid`);
+      expect(result.errors[0]).toContain('Required extraction output is YYYY-MM-DD');
+      expect(result.errors[0]).toContain('all transaction dates in the supplied input/chunk');
+      expect(result.errors[0]).toContain('Do not guess or blindly swap date components');
+      expect(row.date).toBe(date);
+    },
+  );
+
+  it.each(['2025-07-15', '2024-02-29', '15/07/2025', '07/15/2025', '15 July 2025'])(
+    'preserves acceptance of the supported date %s', date => {
+      const row = { date, description: 'Example merchant', amount: 117.3, type: 'credit' };
+      const result = validateTransactions({ transactions: [row] });
+      expect(result.valid).toBe(true);
+      expect(result.errors).toEqual([]);
+      expect(result.data?.transactions).toEqual([row]);
+      expect(result.datedTransactions).toHaveLength(1);
+    },
+  );
 
   it('rejects transaction with string amount (common LLM bug)', () => {
     const result = validateTransactions([
@@ -618,13 +678,13 @@ describe('validateTransactions', () => {
     expect(result.data!.transactions).toHaveLength(2); // AMAZON + NETFLIX
   });
 
-  it('handles transaction with missing description', () => {
+  it('rejects transaction with missing description', () => {
     const result = validateTransactions([
       { date: '2024-01-15', amount: 1299, type: 'debit' },
     ]);
-    // Missing description is not rejected — only date and amount are required
-    expect(result.valid).toBe(true);
-    expect(result.data!.transactions).toHaveLength(1);
+    expect(result.valid).toBe(false);
+    expect(result.errors).toContain('Transaction[0]: description must be a nonblank string');
+    expect(result.data!.transactions).toHaveLength(0);
   });
 
   it('rejects transaction with missing amount', () => {
@@ -634,11 +694,13 @@ describe('validateTransactions', () => {
     expect(result.valid).toBe(false);
   });
 
-  it('handles date with pipe artifact "2025-10-04|00:00"', () => {
+  it('rejects a date with the unsupported pipe artifact "2025-10-04|00:00"', () => {
     const result = validateTransactions([
       { date: '2025-10-04|00:00', description: 'AMAZON', amount: 1299, type: 'debit' },
     ]);
-    expect(result.valid).toBe(true);
+    expect(result.valid).toBe(false);
+    expect(result.data!.transactions).toEqual([]);
+    expect(result.errors[0]).toContain('date "2025-10-04|00:00" is invalid');
   });
 
   it('warns when originalCurrency set but originalAmount missing', () => {
@@ -696,13 +758,14 @@ describe('validateTransactions', () => {
     expect(result.data?.closingBalance).toBe(49154.62);
   });
 
-  it('coerces non-numeric balance values to null', () => {
+  it('reports non-numeric balance values as validation errors', () => {
     const result = validateTransactions({
       transactions: [],
       openingBalance: 'n/a',
       closingBalance: null,
     });
-    expect(result.valid).toBe(true);
+    expect(result.valid).toBe(false);
+    expect(result.errors).toContain('openingBalance must be a finite number');
     expect(result.data?.openingBalance).toBeNull();
     expect(result.data?.closingBalance).toBeNull();
   });

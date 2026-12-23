@@ -98,6 +98,22 @@ describe('useTransactionStore', () => {
     expect(useTransactionStore.getState().transactions[0].toJSON()).toEqual(restored.toJSON());
   });
 
+  it('restores an unknown bank debit as cash paid out without treating it as a purchase', async () => {
+    const row = { ...makeTransaction('unknown-bank', 5000, 'Loan EMI').toJSON(),
+      sourceType: 'bank', type: 'debit', category: 'loans', transactionSubType: 'emi', reviewReasons: [] };
+    localStorage.setItem('transaction-storage', JSON.stringify({ version: 4, state: { transactions: [row] } }));
+    for (let pass = 0; pass < 2; pass++) {
+      await useTransactionStore.persist.rehydrate();
+      const [saved] = useTransactionStore.getState().transactions;
+      expect(saved.transactionSubType).toBeUndefined();
+      expect(saved.legacyClassification).toEqual({ subtype: 'emi', category: 'loans', unresolved: true });
+      expect(saved.reviewReasons).toContain('classification_unresolved');
+      expect(saved.amount).toBe(5000);
+      expect(rolesOf(saved)).toEqual(['outflow']);
+      useTransactionStore.getState().setSelectedIds([]);
+    }
+  });
+
   it('keeps bank movement but excludes conflicting purposes and unknown card spending through reload', async () => {
     const base = makeTransaction().toJSON();
     const rows = [

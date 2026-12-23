@@ -2,11 +2,16 @@
  * Transaction as returned by LLM extraction.
  * 
  * This DTO represents the raw LLM output shape - external data only.
- * Do NOT include internal fields like llmConfidence or verificationConfidence.
+ * Do NOT include internal fields like llmConfidence (the saved extraction score)
+ * or verificationConfidence (the app's source-check score).
  */
 export interface ExtractedTransaction {
   date: string;
+  /** Date-cell text copied by extraction, separate from its normalized interpretation. */
+  sourceDateText?: string | null;
   description: string;
+  /** Best-effort merchant identity, separate from the unchanged statement description. */
+  merchant?: string | null;
   amount: number;
   reasoning?: string;
   type: 'debit' | 'credit';
