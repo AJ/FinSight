@@ -1,10 +1,161 @@
+import { identifyStatementDateOrder } from '@/lib/parsers/dateParser';
 import { describe, it, expect } from 'vitest';
-import { verifyStatement, dateMatchesInText } from '@/lib/verification/verificationEngine';
+import { readFileSync } from 'node:fs';
+import { verifyStatement, dateMatchesInText, recheckStatementTotals } from '@/lib/verification/verificationEngine';
+import { applyVerificationReviewReasons, refreshReviewDuplicateFlags } from '@/lib/review/reviewReasons';
 import { validateCCCrossSection, validateBankCrossSection } from '@/lib/verification/mergeEngine';
 import type { ExtractedTransaction } from '@/types/extractedTransaction';
 import type { CCSummary, BankSummary } from '@/lib/parsers/extractSummary';
 import { makeTransaction } from '@tests/unit/factories';
 import { SourceType } from '@/models/SourceType';
+import { TransactionType } from '@/models/TransactionType';
+
+describe('source verification policy', () => {
+  function compare(text: string, overrides: Parameters<typeof makeTransaction>[0] = {}) {
+    const tx = makeTransaction({ date: '2025-07-15', description: 'Example merchant', amount: 1250,
+      type: 'debit', sourceType: SourceType.CreditCard, ...overrides });
+    const report = verifyStatement(text, [tx], { kind: 'credit_card' });
+    const result = [...report.verified, ...report.rejected][0];
+    return { result, flags: applyVerificationReviewReasons([tx], report)[0].reviewReasons };
+  }
+
+  it('does not flag a correct purchase merely because direction evidence is absent', () => {
+    const { result, flags } = compare('15/07/2025 Example merchant 1,250.00');
+    expect(result.verification).toMatchObject({ dateMatched: true, typeMatched: false });
+    expect(flags).not.toContain('low_confidence');
+    expect(flags).not.toContain('possible_direction_mismatch');
+  });
+
+  it('flags an invented date even when description, amount and source reference match', () => {
+    const { result, flags } = compare('1 Example merchant 1,250.00', { sourceLine: 1 });
+    expect(result.verification.dateMatched).toBe(false);
+    expect(flags).toContain('date_unchecked');
+  });
+
+  it('detects an explicit credit contradiction after a formatted decimal', () => {
+    const { result, flags } = compare('15/07/2025 Example merchant 1,250.00 Cr');
+    expect(flags).toContain('possible_direction_mismatch');
+    expect(result.verification.typeContradicted).toBe(true);
+  });
+
+  it('preserves the credit contradiction when the structured matcher supplies it', () => {
+    const { flags } = compare('Date||Description||Amount\n15/07/2025||Example merchant||1250.00 Cr');
+    expect(flags).toContain('possible_direction_mismatch');
+  });
+
+  it('keeps the date unconfirmed when only the date is on the cited line', () => {
+    const { result, flags } = compare('15/07/2025\nExample merchant\n1250.00', { sourceLine: 1 });
+    expect(result.verification.dateCheck).toBe('unconfirmed');
+    expect(flags).toContain('date_unchecked');
+  });
+
+  it('flags a wrong date despite an otherwise matching source row', () => {
+    expect(compare('16/07/2025 Example merchant 1250.00').flags).toContain('date_unchecked');
+  });
+
+  it.each(['ccStatement', 'bankStatement'])('compares correct transactions in %s with and without references', fixture => {
+    const text = readFileSync(`tests/fixtures/golden/${fixture}.txt`, 'utf8');
+    const rows = text.split(/\r?\n/).flatMap((line, index) => {
+      const match = line.match(/^(\d{2})\/(\d{2})\/(\d{4})\s+(.+)$/);
+      if (!match) return [];
+      const [description, amount] = match[4].split(/\s{2,}/);
+      // These are the known credit entries in the bank fixture, not a production classifier.
+      const credit = fixture === 'bankStatement' && /SALARY|FREELANCE|DEPOSIT|INTEREST CREDIT/.test(description);
+      return [makeTransaction({ description, amount: Number(amount.replace(/,/g, '')),
+        date: `${match[3]}-${match[2]}-${match[1]}`, type: credit ? 'credit' : 'debit',
+        sourceLine: index + 1, sourceType: fixture === 'bankStatement' ? SourceType.Bank : SourceType.CreditCard })];
+    });
+    expect(rows).toHaveLength(fixture === 'bankStatement' ? 17 : 16);
+    for (const references of [false, true]) {
+      const input = references ? rows : rows.map(row => row.cloneWith({ sourceLine: undefined }));
+      const report = verifyStatement(text, input, { kind: fixture === 'bankStatement' ? 'bank' : 'credit_card' });
+      const results = [...report.verified, ...report.rejected];
+      expect(results).toHaveLength(rows.length);
+      expect(report.verified).toHaveLength(rows.length);
+    }
+  });
+
+  it('does not mistake a description contradiction for a direction contradiction', () => {
+    const { result, flags } = compare('Date||Description||Amount\n15/07/2025||Another business||1250.00 Cr', { type: 'credit' });
+    expect(result.verification.descriptionMatched).toBe(false);
+    expect(flags).not.toContain('possible_direction_mismatch');
+  });
+
+  it('reports both missing amount and description evidence', () => {
+    const { result, flags } = compare('15/07/2025 Another business 50.00');
+    expect(result.verification).toMatchObject({ amountMatched: false, descriptionMatched: false });
+    expect(flags).toContain('low_confidence');
+  });
+
+  it('keeps an ambiguous date unresolved after its advisory is dismissed', () => {
+    const tx = makeTransaction({ date: '2025-07-04', description: 'Example merchant', amount: 1250 })
+      .cloneWith({ reviewReasons: [], dismissedReviewReasons: ['date_interpretation_uncertain'] });
+    const report = verifyStatement('04/07/2025 Example merchant 1250.00', [tx], { kind: 'bank' });
+    expect(report.rejected[0].verification.dateCheck).toBe('inconclusive');
+    expect(applyVerificationReviewReasons([tx], report)[0].reviewReasons)
+      .not.toContain('date_interpretation_uncertain');
+  });
+});
+
+describe('duplicate flags after Review edits', () => {
+  const debit = makeTransaction({ id: 'debit', date: '2025-11-03', amount: 500, description: 'Shop refund', type: 'debit' });
+  const flagged = debit.cloneWith({ id: 'flagged', reviewReasons: ['fingerprint_collision', 'source_line_missing'] });
+  const refund = flagged.cloneWith({ type: TransactionType.Credit, transactionSubType: 'refund' });
+
+  it('clears the stale flag after a direction correction and preserves other review reasons', () => {
+    const updated = refreshReviewDuplicateFlags([debit, refund], flagged, refund);
+    expect(updated[1].reviewReasons).toEqual(['source_line_missing']);
+    expect(updated[1].dismissedReviewReasons).toEqual([]);
+    expect(flagged.reviewReasons).toContain('fingerprint_collision');
+  });
+
+  it('retains the flag when a credit peer still exists or only classification changes', () => {
+    const creditPeer = refund.cloneWith({ id: 'credit-peer', reviewReasons: [] });
+    const stillPossible = [debit, refund, creditPeer];
+    expect(refreshReviewDuplicateFlags(stillPossible, flagged, refund)).toBe(stillPossible);
+    const recategorized = flagged.cloneWith({ category: 'groceries' });
+    const classificationOnly = [debit, recategorized];
+    expect(refreshReviewDuplicateFlags(classificationOnly, flagged, recategorized)).toBe(classificationOnly);
+  });
+
+  it('clears the flag on the other row when its matching debit is corrected', () => {
+    const correctedPeer = debit.cloneWith({ type: TransactionType.Credit, transactionSubType: 'refund' });
+    expect(refreshReviewDuplicateFlags([correctedPeer, flagged], debit, correctedPeer)[1].reviewReasons)
+      .toEqual(['source_line_missing']);
+  });
+});
+
+describe('complete source-date evidence', () => {
+  it.each([false, true])('does not claim a date match when its uncertainty flag is dismissed=%s', dismissed => {
+    const row = makeTransaction({ date: '2025-07-04', amount: 100, description: 'Example merchant', sourceLine: 2 })
+      .cloneWith({ reviewReasons: dismissed ? [] : ['date_interpretation_uncertain'],
+        dismissedReviewReasons: dismissed ? ['date_interpretation_uncertain'] : [] });
+    const report = verifyStatement('Date||Description||Amount\n04/07/2025||Example merchant||100.00', [row], { kind: 'bank' });
+    const result = [...report.verified, ...report.rejected][0];
+    expect(result.verification.dateMatched).toBe(false);
+    expect(result.verification.dateCheck).toBe('inconclusive');
+    expect(result.confidence).toBeLessThan(100);
+    const edited = row.cloneWith({ date: '2025-07-05', reviewReasons: [], dismissedReviewReasons: [] });
+    const refreshed = recheckStatementTotals([edited], { kind: 'bank' }, report);
+    expect([...refreshed.verified, ...refreshed.rejected][0].verification.dateCheck).toBe('not_rechecked');
+    expect(row.date.getDate()).toBe(4);
+  });
+  it('does not manufacture a second date from a year-first named-month token', () => {
+    const wrong = makeTransaction({ date: '2015-01-23' });
+    const actual = makeTransaction({ date: '2024-01-15' });
+    expect(dateMatchesInText('2024-Jan-15', wrong)).toBe(false);
+    expect(dateMatchesInText('2024-Jan-15', actual)).toBe(true);
+  });
+  it('does not prove a transaction date with a numeric summary item', () => {
+    expect(dateMatchesInText('33', makeTransaction({ date: '2033-01-01' }))).toBe(false);
+    expect(dateMatchesInText('0', makeTransaction({ date: '2000-01-01' }))).toBe(false);
+  });
+  it('still recognizes both spaced posting and value dates in the supplied order', () => {
+    const source = 'posted 05 06 2024; value 06 06 2024';
+    expect(dateMatchesInText(source, makeTransaction({ date: '2024-05-06' }), 'MDY')).toBe(true);
+    expect(dateMatchesInText(source, makeTransaction({ date: '2024-06-06' }), 'MDY')).toBe(true);
+  });
+});
 
 describe('verification of an annotation beside a merchant cell', () => {
   const lines = Array<string>(69).fill('');
@@ -22,7 +173,7 @@ describe('verification of an annotation beside a merchant cell', () => {
     expect(result.rejected).toHaveLength(1);
     expect(result.rejected[0].confidence).toBeLessThan(75);
     expect(result.rejected[0].verification).toMatchObject({ amountMatched: true,
-      dateMatched: true, descriptionMatched: false, sourceFieldsContradicted: true });
+      dateMatched: true, descriptionUnconfirmed: true, descriptionMatched: false, sourceFieldsContradicted: true });
     expect(result.rejected[0].description).toBe('EMI'); // Flag, never silently replace.
   });
 
@@ -123,8 +274,8 @@ describe('CC aggregate checks via verifyStatement', () => {
       makeTransaction({ amount: 10000, type: 'debit', description: 'AMAZON' }),
       makeTransaction({ amount: 5000, type: 'credit', description: 'PAYMENT' }),
     ];
-    // Raw text must contain amount evidence so transactions verify (guard requires verified.length > 0)
-    const rawText = 'AMAZON 10000 dr PAYMENT 5000 cr';
+    // The fixture supplies no usable dates. Reconciliation still uses both rows.
+    const rawText = 'AMAZON 10000 dr\nPAYMENT 5000 cr';
     // PreviousBalance(30000) + Debits(10000) - Credits(5000) = 35000
     const result = verifyStatement(rawText, txns, {
       kind: 'credit_card',
@@ -133,7 +284,7 @@ describe('CC aggregate checks via verifyStatement', () => {
       purchasesAndCharges: 10000,
       paymentsReceived: 5000,
     });
-    expect(result.verified.length).toBeGreaterThan(0);
+    expect(result.rejected).toHaveLength(2);
     expect(result.ccAggregate!.statementTotals.passed).toBe(true);
     expect(result.reconciliation.difference).toBeLessThanOrEqual(1.0);
     expect(result.ccAggregate!.statementTotals.passed && result.ccAggregate!.transactionSums.passed).toBe(true);
@@ -155,7 +306,7 @@ describe('CC aggregate checks via verifyStatement', () => {
   it('verifies transaction sums by type', () => {
     const txns = [
       makeTransaction({ amount: 5000, type: 'debit', transactionSubType: 'purchase' }),
-      makeTransaction({ amount: 3000, type: 'credit', transactionSubType: 'debt_payment' }),
+      makeTransaction({ amount: 3000, type: 'credit', transactionSubType: 'debt' }),
     ];
     const result = verifyStatement('text', txns, {
       kind: 'credit_card',
@@ -165,13 +316,13 @@ describe('CC aggregate checks via verifyStatement', () => {
     expect(result.ccAggregate!.transactionSums.passed).toBe(true);
   });
 
-  it('passes when statement meta fields are undefined', () => {
+  it('does not claim a match when statement meta fields are undefined', () => {
     const txns = [
       makeTransaction({ amount: 1000, type: 'debit' }),
     ];
     const result = verifyStatement('text', txns, { kind: 'credit_card' });
-    // Without statement data to compare against, should pass by default
-    expect(result.ccAggregate!.transactionSums.passed).toBe(true);
+    expect(result.ccAggregate!.transactionSums.passed).toBe(false);
+    expect(result.ccAggregate!.transactionSums.comparisonIssue).toBeTruthy();
   });
 
   it('calculates correct subtype breakdown', () => {
@@ -294,7 +445,7 @@ describe('validateBankCrossSection', () => {
 });
 
 describe('CC aggregate — partial transaction sums', () => {
-  it('marks transaction sums as failed when fees mismatch', () => {
+  it('does not invent a combined debit total from an isolated interest figure', () => {
     const txns = [
       makeTransaction({ amount: 1000, type: 'debit', transactionSubType: 'bank_charge' }),
     ];
@@ -302,13 +453,14 @@ describe('CC aggregate — partial transaction sums', () => {
       kind: 'credit_card',
       interestCharged: 9999, // Very different from actual fees (1000)
     });
-    expect(result.ccAggregate!.transactionSums.passed).toBe(false);
+    expect(result.ccAggregate!.transactionSums.statementDebits).toBeUndefined();
+    expect(result.ccAggregate!.transactionSums.statementFees).toBeUndefined();
   });
 
   it('marks transaction sums as failed when purchases and payments mismatch but fees match', () => {
     const txns = [
       makeTransaction({ amount: 500, type: 'debit', transactionSubType: 'purchase' }),
-      makeTransaction({ amount: 200, type: 'credit', transactionSubType: 'debt_payment' }),
+      makeTransaction({ amount: 200, type: 'credit', transactionSubType: 'debt' }),
       makeTransaction({ amount: 100, type: 'debit', transactionSubType: 'bank_charge' }),
     ];
     const result = verifyStatement('text', txns, {
@@ -318,28 +470,24 @@ describe('CC aggregate — partial transaction sums', () => {
       interestCharged: 100,
     });
     expect(result.ccAggregate!.transactionSums.passed).toBe(false);
-    // fees match individually even though overall sums fail
-    expect(result.ccAggregate!.transactionSums.statementFees).toBe(100);
+    // The summary does not establish an independent fee comparison.
+    expect(result.ccAggregate!.transactionSums.statementFees).toBeUndefined();
     expect(result.ccAggregate!.transactionSums.totalFees).toBe(100);
   });
 });
 
 describe('CC aggregate — subtype decomposition', () => {
-  it('compares purchase subtype total against purchasesAndCharges (not all debits)', () => {
-    // 1000 purchase + 500 fee = 1500 total debits, but purchasesAndCharges should only match purchase portion
+  it('detects debit amounts exceeding the combined purchases/charges summary', () => {
     const txns = [
       makeTransaction({ amount: 1000, type: 'debit', transactionSubType: 'purchase' }),
       makeTransaction({ amount: 500, type: 'debit', transactionSubType: 'bank_charge' }),
-      makeTransaction({ amount: 300, type: 'credit', transactionSubType: 'debt_payment' }),
+      makeTransaction({ amount: 300, type: 'credit', transactionSubType: 'debt' }),
     ];
     const result = verifyStatement('text', txns, {
       kind: 'credit_card',
       purchasesAndCharges: 1000,
       paymentsReceived: 300,
     });
-    // purchasesMatch: totalPurchases(1000) ≈ purchasesAndCharges(1000) ✓
-    // debitTotalsMatch: totalDebits(1500) ≈ statementDebits(1000 + 0 + 0 + 0) ✗
-    // → overall transactionSums fails because total debits don't match statement debits
     expect(result.ccAggregate!.transactionSums.passed).toBe(false);
     expect(result.ccAggregate!.transactionSums.totalFees).toBe(500);
   });
@@ -348,27 +496,24 @@ describe('CC aggregate — subtype decomposition', () => {
     const txns = [
       makeTransaction({ amount: 1000, type: 'debit', transactionSubType: 'purchase' }),
       makeTransaction({ amount: 500, type: 'debit', transactionSubType: 'bank_charge' }),
-      makeTransaction({ amount: 300, type: 'credit', transactionSubType: 'debt_payment' }),
+      makeTransaction({ amount: 300, type: 'credit', transactionSubType: 'debt' }),
     ];
     const result = verifyStatement('text', txns, {
       kind: 'credit_card',
       purchasesAndCharges: 1000,
       interestCharged: 500,
       paymentsReceived: 300,
+      previousBalance: 0,
+      totalDue: 1200, // Summary equation establishes the 500 is additional.
     });
-    // debitTotalsMatch: totalDebits(1500) ≈ statementDebits(1000 + 500) ✓
-    // creditTotalsMatch: totalCredits(300) ≈ statementCredits(300) ✓
-    // purchasesMatch: totalPurchases(1000) ≈ purchasesAndCharges(1000) ✓
-    // feesMatch: totalFees(500) ≈ interestCharged(500) ✓
-    // paymentsMatch: totalPayments(300) ≈ paymentsReceived(300) ✓
+    expect(result.ccAggregate!.transactionSums.statementDebits).toBe(1500);
     expect(result.ccAggregate!.transactionSums.passed).toBe(true);
   });
 
-  it('compares only debt_payment credits against paymentsReceived (not all credits)', () => {
-    // 300 payment + 200 cashback = 500 total credits, but paymentsReceived should only match payment portion
+  it('fails when the combined credit summary omits a recorded cashback credit', () => {
     const txns = [
       makeTransaction({ amount: 1000, type: 'debit', transactionSubType: 'purchase' }),
-      makeTransaction({ amount: 300, type: 'credit', transactionSubType: 'debt_payment' }),
+      makeTransaction({ amount: 300, type: 'credit', transactionSubType: 'debt' }),
       makeTransaction({ amount: 200, type: 'credit', transactionSubType: 'rewards' }),
     ];
     const result = verifyStatement('text', txns, {
@@ -377,44 +522,38 @@ describe('CC aggregate — subtype decomposition', () => {
       paymentsReceived: 300,
       cashbackEarned: 200,
     });
-    // paymentsMatch: totalPayments(300) ≈ paymentsReceived(300) ✓
-    // creditTotalsMatch: totalCredits(500) ≈ statementCredits(300 + 200) ✓
-    expect(result.ccAggregate!.transactionSums.passed).toBe(true);
+    expect(result.ccAggregate!.transactionSums.passed).toBe(false);
   });
 
-  it('fails when paymentsReceived does not account for cashback', () => {
+  it('passes when combined payments/credits includes cashback once', () => {
     const txns = [
       makeTransaction({ amount: 1000, type: 'debit', transactionSubType: 'purchase' }),
-      makeTransaction({ amount: 300, type: 'credit', transactionSubType: 'debt_payment' }),
+      makeTransaction({ amount: 300, type: 'credit', transactionSubType: 'debt' }),
       makeTransaction({ amount: 200, type: 'credit', transactionSubType: 'rewards' }),
     ];
     const result = verifyStatement('text', txns, {
       kind: 'credit_card',
       purchasesAndCharges: 1000,
-      paymentsReceived: 500, // Wrong: includes cashback as if it were payment
+      paymentsReceived: 500,
       cashbackEarned: 200,
     });
-    // paymentsMatch: totalPayments(300) ≈ paymentsReceived(500) ✗
-    expect(result.ccAggregate!.transactionSums.passed).toBe(false);
+    expect(result.ccAggregate!.transactionSums.passed).toBe(true);
   });
 
   it('uses the credited cashback, not the earned figure, when they differ', () => {
-    // When the summary's cashbackEarned differs from the actual rewards transaction credited
-    // this cycle, creditTotalsMatch must reconcile against the realized rewards transaction
-    // (it is in totalCredits), not the summary figure — otherwise a correct extraction falsely
-    // fails by the difference.
+    // Earned cashback is not a credit-total operand.
     const txns = [
       makeTransaction({ amount: 1000, type: 'debit', transactionSubType: 'purchase' }),
-      makeTransaction({ amount: 300, type: 'credit', transactionSubType: 'debt_payment' }),
+      makeTransaction({ amount: 300, type: 'credit', transactionSubType: 'debt' }),
       makeTransaction({ amount: 513, type: 'credit', transactionSubType: 'rewards' }),
     ];
     const result = verifyStatement('text', txns, {
       kind: 'credit_card',
       purchasesAndCharges: 1000,
-      paymentsReceived: 300,
+      paymentsReceived: 813,
       cashbackEarned: 657, // differs from the credited rewards transaction (513)
     });
-    // totalCredits = 300 + 513 = 813; statementCredits must use the credited 513, not the 657.
+    // The independently extracted combined credit total is 813, not 813 + 513 or + 657.
     expect(result.ccAggregate!.transactionSums.passed).toBe(true);
   });
 });
@@ -425,8 +564,7 @@ describe('verifyStatement — type matching with contradictory evidence', () => 
     // A correctly extracted debit whose amount merely sits NEAR such ambient text — not
     // adjacent to the amount — must not be branded a type contradiction. Only a hard
     // marker (Cr/Dr suffix, +/- sign) may contradict; keyword-only opposition resolves
-    // to 'none'. Otherwise the row scores 72 (type=0) instead of 86 (type=14) and is
-    // falsely rejected.
+    // to 'none'. A missing indicator alone does not contradict the row.
     const rawText = 'credit card statement 2024-01-15 AVENUE E COMMERCE 130.00 balance 5000';
     const txn = makeTransaction({ description: 'AVENUE E COMMERCE', amount: 130, type: 'debit', date: '2024-01-15' });
     const result = verifyStatement(rawText, [txn], { kind: 'bank' });
@@ -435,11 +573,9 @@ describe('verifyStatement — type matching with contradictory evidence', () => 
 
   it('rejects credit transaction with contradictory debit evidence', () => {
     // A credit transaction found in raw text with "debit" keyword but no "credit" keyword.
-    // With redistributed weights: amount(34) + date(23) + desc(15) = 72 < 75 threshold
     const rawText = '2024-01-15 refund -1500 debit inr';
     const txn = makeTransaction({ description: 'refund', amount: 1500, type: 'credit', date: '2024-01-15' });
     const result = verifyStatement(rawText, [txn], { kind: 'bank' });
-    // Type mismatch prevents verification: 72 < 75
     expect(result.verified.length).toBe(0);
     expect(result.rejected.length).toBe(1);
   });
@@ -449,7 +585,6 @@ describe('verifyStatement — type matching with contradictory evidence', () => 
     const rawText = '2024-01-15 transfer -1500dr inr';
     const txn = makeTransaction({ description: 'transfer', amount: 1500, type: 'credit', date: '2024-01-15' });
     const result = verifyStatement(rawText, [txn], { kind: 'bank' });
-    // Type mismatch (DR suffix contradicts credit): 72 < 75
     expect(result.verified.length).toBe(0);
     expect(result.rejected.length).toBe(1);
   });
@@ -475,7 +610,11 @@ describe('verifyStatement — reconciliation with verified transactions', () => 
     const rawText = 'some text without dates and amount 1500 inr debit more padding text here';
     const txn = makeTransaction({ description: 'text', amount: 1500, type: 'debit', date: new Date('2020-01-01') });
     const result = verifyStatement(rawText, [txn], { kind: 'bank' });
-    expect(result).toBeTruthy();
+    expect(result.verified).toHaveLength(0);
+    expect(result.rejected[0].verification).toMatchObject({
+      amountMatched: true, descriptionMatched: true, dateCheck: 'unconfirmed',
+    });
+    expect(applyVerificationReviewReasons([txn], result)[0].reviewReasons).toContain('date_unchecked');
   });
 });
 
@@ -485,7 +624,6 @@ describe('verifyStatement — debit type matching branches', () => {
     const rawText = '2024-01-15 refund +1500 credit inr';
     const txn = makeTransaction({ description: 'refund', amount: 1500, type: 'debit', date: '2024-01-15' });
     const result = verifyStatement(rawText, [txn], { kind: 'bank' });
-    // Type mismatch (credit keyword contradicts debit tx): 72 < 75
     expect(result.verified.length).toBe(0);
     expect(result.rejected.length).toBe(1);
   });
@@ -495,7 +633,6 @@ describe('verifyStatement — debit type matching branches', () => {
     const rawText = '2024-01-15 transfer +1500cr inr';
     const txn = makeTransaction({ description: 'transfer', amount: 1500, type: 'debit', date: '2024-01-15' });
     const result = verifyStatement(rawText, [txn], { kind: 'bank' });
-    // Type mismatch (CR suffix contradicts debit tx): 72 < 75
     expect(result.verified.length).toBe(0);
     expect(result.rejected.length).toBe(1);
   });
@@ -575,9 +712,7 @@ describe('verifyStatement — structured row matching', () => {
     expect(result.rejected[0].verification.sourceFieldsContradicted).toBe(true);
   });
 
-  it('falls back to progressive when type is ambiguous (both debit and credit columns)', () => {
-    // Ambiguous type: same amount in debit AND credit columns
-    // Need 2+ data rows so structured parser succeeds (parser requires >= 2 data rows)
+  it('leaves two populated monetary columns unconfirmed', () => {
     const rawText = [
       'Date||Description||Debit||Credit||Balance',
       '01/01/2024||TRANSFER||500.00||500.00||50000.00',
@@ -587,10 +722,8 @@ describe('verifyStatement — structured row matching', () => {
       makeTransaction({ description: 'TRANSFER', amount: 500, type: 'debit', date: '2024-01-01' }),
     ];
     const result = verifyStatement(rawText, txns, { kind: 'bank' });
-    // Structured: null type → 72 < 75 → falls back
-    // Progressive: amount(34) + none(14) + date(23) + desc(15) = 86 → verified
-    expect(result.verified.length).toBe(1);
-    expect(result.verified[0].verification.typeMatched).toBe(false);
+    expect(result.verified).toHaveLength(0);
+    expect(result.rejected[0].verification).toMatchObject({ typeMatched: false, amountUnconfirmed: true });
   });
 });
 
@@ -660,13 +793,12 @@ describe('verifyStatement — progressive raw text matching (fallback)', () => {
     expect(result.rejected.length).toBe(1);
   });
 
-  it('verifies with structural type + date but no description match (85 >= 75)', () => {
+  it('leaves a row unconfirmed when date and amount match but the description does not', () => {
     const rawText = '01/15/2024 something 1299.00dr balance 48701.00';
     const txn = makeTransaction({ description: 'totally different merchant name', amount: 1299, type: 'debit', date: '2024-01-15' });
     const result = verifyStatement(rawText, [txn], { kind: 'bank' });
-    // amount(34) + structural_type(28) + date(23) = 85 ≥ 75 → verified without description
-    expect(result.verified.length).toBe(1);
-    expect(result.verified[0].verification.descriptionMatched).toBe(false);
+    expect(result.verified).toHaveLength(0);
+    expect(result.rejected[0].verification.descriptionMatched).toBe(false);
   });
 
   it('skips consumed positions when matching multiple transactions with same amount', () => {
@@ -773,7 +905,7 @@ describe('dateMatchesInText — parse-based date match', () => {
 });
 
 describe('verifyStatement — date-order detection is threaded to matching', () => {
-  // detectDateOrder runs once on the statement's numeric dates in verifyStatement, then the
+  // The full statement is checked once for date order in verifyStatement, then the
   // preferredOrder is threaded through every per-transaction matcher. This guards that wiring.
 
   it('detects MDY from a >12 anchor and resolves an ambiguous row date as MM/DD', () => {
@@ -790,7 +922,7 @@ describe('verifyStatement — date-order detection is threaded to matching', () 
   });
 
   it('defaults to DMY when no >12 anchor is present (same row date then fails to match Mar 11)', () => {
-    // No token has a value > 12, so detectDateOrder returns DMY. "03/11/2025" reads as Nov 3,
+    // Without PDF evidence the tabular default is DMY. "03/11/2025" reads as Nov 3,
     // which must NOT date-match a March-11 transaction.
     const mar11 = makeTransaction({ description: 'store', amount: 100, type: 'debit', date: '2025-03-11' });
     const dmyDefault = verifyStatement(
@@ -805,7 +937,7 @@ describe('verifyStatement — date-order detection is threaded to matching', () 
 
 // ─── Row identity: sourceLine soft check ─────────────────────────────────────
 
-describe('verifyStatement — sourceLine soft check', () => {
+describe('verifyStatement — cited source line', () => {
   const rawText = [
     'Statement of Account',          // line 1
     '',                              // line 2
@@ -816,7 +948,7 @@ describe('verifyStatement — sourceLine soft check', () => {
 
   const meta = { kind: 'bank' as const };
 
-  it('adds +12 confidence and sets lineMatched when the source line holds the amount', () => {
+  it('uses a corroborated citation without adding points for the same amount', () => {
     const withLine = makeTransaction({ description: 'Amazon', amount: 100, type: 'debit', date: '2024-01-01', sourceLine: 3 });
     const withoutLine = makeTransaction({ description: 'Amazon', amount: 100, type: 'debit', date: '2024-01-01' });
 
@@ -825,12 +957,13 @@ describe('verifyStatement — sourceLine soft check', () => {
 
     const va = a.verified[0] ?? a.rejected[0];
     const vb = b.verified[0] ?? b.rejected[0];
-    expect(va.confidence).toBe(vb.confidence + 12);
+    expect(va.confidence).toBe(vb.confidence);
+    expect(va.verification.typeMatched).toBe(false);
     expect(va.verification.lineMatched).toBe(true);
     expect(vb.verification.lineMatched).toBeUndefined();
   });
 
-  it('adds nothing when the source line does not hold the amount (soft — no penalty)', () => {
+  it('does not borrow a date when the citation lacks the amount', () => {
     const wrongLine = makeTransaction({ description: 'Amazon', amount: 100, type: 'debit', date: '2024-01-01', sourceLine: 5 });
     const noLine = makeTransaction({ description: 'Amazon', amount: 100, type: 'debit', date: '2024-01-01' });
 
@@ -839,13 +972,12 @@ describe('verifyStatement — sourceLine soft check', () => {
 
     const va = a.verified[0] ?? a.rejected[0];
     const vb = b.verified[0] ?? b.rejected[0];
-    expect(va.confidence).toBe(vb.confidence);
+    expect(va.verification.dateCheck).toBe('unconfirmed');
+    expect(vb.verification.dateMatched).toBe(true);
     expect(va.verification.lineMatched).toBeUndefined();
   });
 
-  it('rescues a below-threshold row whose source line confirms the amount', () => {
-    // Description matches nothing in the text → baseline confidence 71 (34+14+23)
-    // < 75 → rejected. With the source line holding the amount: 71+12=83 → verified.
+  it('does not corroborate a citation with a matching amount but the wrong merchant', () => {
     const weak = makeTransaction({ description: 'Xyzzy Unmatched', amount: 100, type: 'debit', date: '2024-01-01' });
     const weakWithLine = makeTransaction({ description: 'Xyzzy Unmatched', amount: 100, type: 'debit', date: '2024-01-01', sourceLine: 3 });
 
@@ -853,14 +985,58 @@ describe('verifyStatement — sourceLine soft check', () => {
     const withLine = verifyStatement(rawText, [weakWithLine], meta);
 
     expect(withoutLine.rejected).toHaveLength(1);
-    expect(withLine.verified).toHaveLength(1);
-    expect(withLine.verified[0].confidence).toBe(83);
+    expect(withLine.rejected[0].verification).toMatchObject({ dateMatched: false, descriptionUnconfirmed: true });
+    expect(applyVerificationReviewReasons([weakWithLine], withLine)[0].reviewReasons).toContain('description_unconfirmed');
   });
 
-  it('ignores an out-of-range sourceLine', () => {
+  it('treats an out-of-range sourceLine as unconfirmed', () => {
     const tx = makeTransaction({ description: 'Amazon', amount: 100, type: 'debit', date: '2024-01-01', sourceLine: 999 });
     const report = verifyStatement(rawText, [tx], meta);
     const v = report.verified[0] ?? report.rejected[0];
     expect(v.verification.lineMatched).toBeUndefined();
+    expect(v.verification.dateCheck).toBe('unconfirmed');
+  });
+
+  it.each([
+    'Statement\n\n15/07/2025 Example merchant 1250.00\n--- PAGE BREAK ---\n16/07/2025 Example merchant 1250.00',
+    'Date||Description||Amount\n\n15/07/2025||Example merchant||1250.00\n--- PAGE BREAK ---\n16/07/2025||Example merchant||1250.00',
+  ])('does not confirm a date from another occurrence of the same purchase (%s)', source => {
+    const tx = makeTransaction({ date: '2025-07-16', description: 'Example merchant', amount: 1250, sourceLine: 3 });
+    const correct = tx.cloneWith({ id: 'other-purchase', sourceLine: 5 });
+    const report = verifyStatement(source, [tx, correct], meta);
+    expect(report.verified.map(row => row.id)).toEqual([correct.id]);
+    expect(report.rejected[0].verification).toMatchObject({
+      lineMatched: true, amountMatched: true, descriptionMatched: true, dateMatched: false, dateCheck: 'unconfirmed',
+    });
+    expect(report.rejected.map(row => row.id)).toEqual([tx.id]);
+  });
+});
+
+describe('verification uses the PDF extraction date convention', () => {
+  it.each(['07 15 2025', '07/15/2025\n31/02/2025', '07/15/2025\n2025-01-02'])(
+    'accepts 7 April and rejects 4 July with anchor %s', anchor => {
+      const source = '04 07 2025 Grocery shop 123.45\n' + anchor + ' Bakery 50.00';
+      const evidence = identifyStatementDateOrder(source);
+      expect(evidence).toMatchObject({ kind: 'determined', order: 'MDY' });
+      const check = (date: string) => verifyStatement(source, [
+        makeTransaction({ description: 'Grocery shop', date, amount: 123.45 }).cloneWith({ sourceDateText: '04 07 2025' }),
+      ], { kind: 'bank' }, evidence);
+      expect(check('2025-04-07').verified[0]?.verification.dateMatched).toBe(true);
+      expect(check('2025-07-04').rejected[0]?.verification.dateMatched).toBe(false);
+    });
+  it.each([['04/07/2025', ''], ['04/07/2025', '07/15/2025\n15/07/2025'], ['04.07.2025', '07/15/2025']])(
+    'does not certify either reading of %s given %s', (sourceDateText, anchor) => {
+      const source = sourceDateText + ' Grocery shop 123.45\n' + anchor;
+      for (const date of ['2025-04-07', '2025-07-04']) {
+        const tx = makeTransaction({ description: 'Grocery shop', date, amount: 123.45 }).cloneWith({ sourceDateText });
+        const report = verifyStatement(source, [tx], { kind: 'bank' }, identifyStatementDateOrder(source));
+        expect(report.rejected[0]?.verification.dateCheck).toBe('inconclusive');
+      }
+    });
+  it('retains ISO timestamps through lowercasing', () => {
+    const sourceDateText = '2025-04-07T12:00:00';
+    const tx = makeTransaction({ description: 'Grocery shop', date: '2025-04-07', amount: 123.45 }).cloneWith({ sourceDateText });
+    expect(verifyStatement(sourceDateText + ' Grocery shop 123.45', [tx], { kind: 'bank' },
+      identifyStatementDateOrder(sourceDateText)).verified).toHaveLength(1);
   });
 });

@@ -26,6 +26,7 @@ function escapeForRegex(s: string): string {
  */
 export function matchConcept(text: string): string | null {
   const lower = text.toLowerCase().trim();
+  if (/^(?:type|(?:dr|debit)\s*[/_-]\s*(?:cr|credit)|(?:cr|credit)\s*[/_-]\s*(?:dr|debit))$/.test(lower)) return 'type';
   for (const concept of HEADER_CONCEPTS) {
     if (concept.synonyms.some(s => new RegExp(`\\b${escapeForRegex(s)}s?\\b`).test(lower))) {
       return concept.name;

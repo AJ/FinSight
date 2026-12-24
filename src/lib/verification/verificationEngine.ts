@@ -1,9 +1,12 @@
-import { extractAllDatesFromText, detectDateOrder } from '@/lib/parsers/dateParser';
+import { extractAllDatesFromText, identifyStatementDateOrder, isDateInterpretationUncertain, type StatementDateOrderEvidence } from '@/lib/parsers/dateParser';
 import { Transaction } from '@/models/Transaction';
 import { SourceType } from '@/models/SourceType';
 import { debugLog } from '@/lib/utils/debug';
-import { parseStructuredRows, parseCellAmount, determineTypeFromColumns } from './structuredRowParser';
+import { totalsAgree } from './verificationStatus';
+import { currencyScale, minorUnits } from '@/lib/currencyPrecision';
+import { exactAmount, parseStructuredRows, parseCellAmount, determineTypeFromColumns } from './structuredRowParser';
 import type { StructuredRow } from './structuredRowParser';
+import { normalizeSourceDescription, transactionDuplicateFieldsKey } from '@/lib/review/reviewReasons';
 
 //
 // TYPES
@@ -32,23 +35,25 @@ export interface VerifiedTransaction extends Transaction {
   confidence: number
   evidenceAnchor?: number
   verification: {
+    amountUnconfirmed?: boolean
+    descriptionUnconfirmed?: boolean
     amountMatched: boolean
     dateMatched: boolean
+    dateCheck?: 'inconclusive' | 'unconfirmed' | 'not_rechecked'
     descriptionMatched: boolean
     contextMatched: boolean
     typeMatched: boolean
+    typeContradicted?: boolean
     /** A recognized source cell disagrees; whole-row fallback cannot override it. */
     sourceFieldsContradicted?: boolean
-    /** Soft line check (row-identity spec §8): the row's sourceLine holds its amount. */
+    /** The cited line corroborated the transaction. */
     lineMatched?: boolean
   }
 }
 
 export interface VerificationReport {
   verified: VerifiedTransaction[]
-  // Rejected rows were scored (< MIN_CONFIDENCE_ACCEPT) — they carry their confidence so
-  // downstream stampers can surface the low verification score on the row, not just the
-  // fact of rejection.
+  // Rows with a source check still unresolved or with conflicting evidence.
   rejected: VerifiedTransaction[]
   duplicates: Transaction[]
   reconciliation: {
@@ -60,8 +65,8 @@ export interface VerificationReport {
   ccAggregate?: {
     statementTotals: {
       passed: boolean
-      computedTotalDue: number
-      statementTotalDue: number
+      computedTotalDue?: number
+      statementTotalDue?: number
     }
     transactionSums: {
       passed: boolean
@@ -71,7 +76,11 @@ export interface VerificationReport {
       totalPayments?: number
       statementPurchases?: number
       statementPayments?: number
+      currency?: string
       statementFees?: number
+      /** Full debit total, after resolving whether summary charges overlap. */
+      statementDebits?: number
+      comparisonIssue?: string
     }
   }
   overallConfidence: number
@@ -81,39 +90,41 @@ export interface VerificationReport {
 // CONFIGURATION
 //
 
-const AMOUNT_TOLERANCE = 1.0         // ₹1 for balance verification (handles statement rounding)
-const MIN_CONFIDENCE_ACCEPT = 75     // 75% confidence threshold
-const CATEGORIZATION_TOLERANCE = 10  // ₹10 for categorization matches
+const AMOUNT_TOLERANCE = 1 // One major unit of the statement currency.
+const MAX_CONTRADICTION_SCORE = 74    // Compatibility with older diagnostic scores
 
-// Soft line-check bonus (row-identity spec §8): when a transaction carries its
-// source line number and that line holds the amount, add this much confidence
-// (capped at 100). Sized so weak-evidence rows with SOME corroboration cross 75
-// (71+12=83, 63+12=75) while bare amount-only (34→46) and
-// amount+structural-type (62→74) stay rejected.
-const SOURCE_LINE_BONUS = 12
+
+interface SourceLineRange { start: number; end: number }
 
 //
 // PUBLIC ENTRY
 //
 
+type DateMatchingOrder = "DMY" | "MDY" | StatementDateOrderEvidence;
+
 export function verifyStatement(
   rawText: string,
   transactions: Transaction[],
-  meta: StatementMeta
+  meta: StatementMeta,
+  dateOrderEvidence?: StatementDateOrderEvidence,
 ): VerificationReport {
 
-  const normalizedText = normalize(rawText)
-  // Detect dd/MM vs MM/dd order once from the statement's numeric dates, so ambiguous numeric
-  // dates verify correctly under the right convention. Month-name dates (e.g. HDFC "03 nov, 2025")
-  // are unambiguous and unaffected. Defaults to DMY when nothing scores either way.
-  const preferredOrder = detectDateOrder(rawText.match(/\d{1,2}[-/]\d{1,2}[-/]\d{2,4}/g) ?? []);
+  // Keep punctuation in source amounts. Removing it first could turn malformed
+  // "12@34" into evidence for 1234 before the shared monetary parser sees it.
+  const normalizedText = rawText.toLowerCase().replace(/[ \t]+/g, ' ')
+  // Use the full statement evidence supplied to extraction, including conflicts.
+  const order = dateOrderEvidence ?? identifyStatementDateOrder(rawText);
+  // PDF source matching requires evidence. Keep the tabular importer's
+  // day-first default when its file contains no decisive example.
+  const preferredOrder = dateOrderEvidence ?? (order.kind === 'unknown' ? 'DMY' : order);
   const structured = parseStructuredRows(rawText)
 
-  debugLog('verification', `parseStructuredRows result: ${structured ? `rows=${structured.rows.length} headers=${structured.headers.join(',')} delimiter=${structured.delimiter}` : 'null'}`);
+  debugLog({ file: 'lib/verification/verificationEngine.ts', method: 'verifyStatement', sensitive: true }, 'verification', `parseStructuredRows result: ${structured ? `rows=${structured.rows.length} headers=${structured.headers.join(',')} delimiter=${structured.delimiter}` : 'null'}`);
   if (!structured) {
     const lines = rawText.split('\n').filter(l => l.trim());
     const hasPipes = lines.filter(l => l.includes('||')).length;
-    debugLog('verification', `parseStructuredRows null reason: totalLines=${lines.length} linesWith||=${hasPipes} first3=${lines.slice(0, 3).join(' | ')}`);
+    debugLog({ file: 'lib/verification/verificationEngine.ts', method: 'verifyStatement' }, 'verification', `parseStructuredRows null reason: totalLines=${lines.length} linesWith||=${hasPipes}`);
+    debugLog({ file: 'lib/verification/verificationEngine.ts', method: 'verifyStatement', sensitive: true }, 'verification: first lines when structured parsing failed', lines.slice(0, 3));
   }
 
   const verified: VerifiedTransaction[] = []
@@ -123,53 +134,82 @@ export function verifyStatement(
   const signatureSet = new Set<string>()
   const usedRowIndices = structured ? new Set<number>() : null;
   const usedPositions = new Set<number>();
+  const ranges: SourceLineRange[] = [];
+  let offset = 0;
+  for (const line of normalizedText.split('\n')) {
+    ranges.push({ start: offset, end: offset + line.length });
+    offset += line.length + 1;
+  }
+  const structuredByLine = new Map(structured?.rows.map(row => [row.sourceLine, row]));
 
   for (const tx of transactions) {
     let result: VerifiedTransaction;
 
-    if (structured && usedRowIndices) {
-      result = verifyTransactionStructured(tx, structured.rows, usedRowIndices, normalizedText, usedPositions, preferredOrder);
+    if (tx.sourceLine !== undefined) {
+      const range = ranges[tx.sourceLine - 1];
+      const row = structuredByLine.get(tx.sourceLine);
+      if (!range || (row && usedRowIndices?.has(row.rowIndex))) {
+        result = noSourceMatch(tx);
+      } else if (row && usedRowIndices) {
+        result = verifyTransactionStructured(tx, [row], usedRowIndices, preferredOrder, range);
+      } else {
+        result = verifyTransactionProgressive(tx, normalizedText, usedPositions, preferredOrder, range);
+      }
+      if (result.verification.amountMatched && result.verification.descriptionMatched &&
+          !result.verification.sourceFieldsContradicted) {
+        result.verification.lineMatched = true;
+      }
+    } else if (structured && usedRowIndices) {
+      result = verifyTransactionStructured(tx, structured.rows, usedRowIndices, preferredOrder);
     } else {
       result = verifyTransactionProgressive(tx, normalizedText, usedPositions, preferredOrder);
     }
 
-    // Soft line check (row-identity spec §8): additive bonus only, applied after
-    // the matching regime's verdict. The engine's internal normalize() preserves
-    // line structure and verifyStatement receives the same normalized text the
-    // line numbers were computed against, so sourceLine-1 is the exact line.
-    result = applySourceLineBonus(result, tx, normalizedText);
+    const dateUncertain = dateOrderEvidence || tx.sourceDateText
+      ? isDateInterpretationUncertain(tx.sourceDateText, order)
+      : [...tx.reviewReasons, ...tx.dismissedReviewReasons].includes('date_interpretation_uncertain');
+    if (dateUncertain) {
+      result = makeVerifiedTransaction(tx, Math.max(0, result.confidence - (result.verification.dateMatched ? 23 : 0)), result.evidenceAnchor,
+        { ...result.verification, dateMatched: false, dateCheck: 'inconclusive' });
+    } else if (!result.verification.dateMatched &&
+        (result.verification.contextMatched || !result.verification.descriptionUnconfirmed)) {
+      result.verification.dateCheck = 'unconfirmed';
+    }
+    const { amountMatched, dateMatched, descriptionMatched, sourceFieldsContradicted } = result.verification;
+    const sourceMatched = amountMatched && dateMatched && descriptionMatched && !sourceFieldsContradicted;
 
-    debugLog('verification', `Transaction "${tx.description?.substring(0, 40)}" | amount=${tx.amount} type=${tx.type}`, {
+    debugLog({ file: 'lib/verification/verificationEngine.ts', method: 'verifyStatement', sensitive: true }, 'verification: transaction result', {
+      description: tx.description?.substring(0, 40),
+      amount: tx.amount,
+      type: tx.type,
       amountMatched: result.verification.amountMatched,
       dateMatched: result.verification.dateMatched,
+      dateCheck: result.verification.dateCheck,
       descriptionMatched: result.verification.descriptionMatched,
       typeMatched: result.verification.typeMatched,
       contextMatched: result.verification.contextMatched,
       confidence: result.confidence,
-      verdict: result.confidence >= MIN_CONFIDENCE_ACCEPT ? 'VERIFIED' : 'REJECTED',
+      verdict: result.verification.sourceFieldsContradicted ? 'POSSIBLE_MISMATCH'
+        : sourceMatched ? 'SOURCE_MATCHED' : 'INCONCLUSIVE',
     });
 
-    const signature = createSignature(tx, result.evidenceAnchor)
+    // Similar purchases remain independently verifiable, regardless of row position.
+    const signature = transactionDuplicateFieldsKey(tx);
+    if (signatureSet.has(signature)) duplicates.push(tx);
+    signatureSet.add(signature);
 
-    if (signatureSet.has(signature)) {
-      duplicates.push(tx)
-      continue
-    }
-
-    if (result.confidence >= MIN_CONFIDENCE_ACCEPT) {
-      signatureSet.add(signature)
+    if (sourceMatched) {
       verified.push(result)
     } else {
-      // Push the scored result, not the bare txn — the confidence is needed downstream to
-      // stamp verificationConfidence on the row so the low score is displayable.
       rejected.push(result)
     }
   }
 
-  const reconciliation = reconcile(transactions, meta)
+  const totals = postingTotals(transactions, meta);
+  const reconciliation = reconcile(totals, meta)
 
   const ccAggregate = meta.kind === 'credit_card'
-    ? buildCCAggregate(transactions, meta, reconciliation)
+    ? buildCCAggregate(transactions, meta, reconciliation, totals)
     : undefined
 
   const overallConfidence = ccAggregate
@@ -190,57 +230,108 @@ export function verifyStatement(
 // PROGRESSIVE RAW TEXT MATCHING
 //
 
+/** Local O(n) totals refresh. Source-text evidence is deliberately not reverified. */
+export function recheckStatementTotals(
+  transactions: Transaction[],
+  meta: StatementMeta,
+  original: VerificationReport,
+): VerificationReport {
+  const ids = new Set(transactions.map(t => t.id));
+  const currentRows = new Map(transactions.map(row => [row.id, row]));
+  const refreshDate = (old: VerifiedTransaction) => {
+    const current = currentRows.get(old.id);
+    if (!current || current.date.getTime() === old.date.getTime()) return old;
+    return makeVerifiedTransaction(current, Math.max(0, old.confidence - (old.verification.dateMatched ? 23 : 0)), old.evidenceAnchor,
+      { ...old.verification, dateMatched: false, dateCheck: 'not_rechecked' });
+  };
+  const verified = original.verified.filter(t => ids.has(t.id)).map(refreshDate);
+  const rejected = original.rejected.filter(t => ids.has(t.id)).map(refreshDate);
+  const duplicates = original.duplicates.filter(t => ids.has(t.id));
+  const totals = postingTotals(transactions, meta);
+  const reconciliation = reconcile(totals, meta);
+  const ccAggregate = meta.kind === 'credit_card'
+    ? buildCCAggregate(transactions, meta, reconciliation, totals) : undefined;
+  return {
+    verified, rejected, duplicates, reconciliation,
+    ...(ccAggregate ? { ccAggregate } : {}),
+    overallConfidence: ccAggregate
+      ? computeCCOverallConfidence(verified, reconciliation, ccAggregate)
+      : computeOverallConfidence(verified, reconciliation),
+  };
+}
+
+interface AmountCandidate {
+  position: number;
+  context: string;
+  amountOffset: number;
+  cashMarker?: 'credit' | 'debit' | 'ambiguous';
+}
+
 function verifyTransactionProgressive(
   tx: Transaction,
   rawText: string,
   usedPositions: Set<number>,
-  preferredOrder: "DMY" | "MDY" = "DMY",
+  preferredOrder: DateMatchingOrder = "DMY",
+  range?: SourceLineRange,
 ): VerifiedTransaction {
-  const amountVariants = generateAmountVariants(tx.amount);
-  const candidates: Array<{ position: number; context: string }> = [];
+  // Prefer the complete printed decimal before a shorter variant at the same offset.
+  const amountVariants = generateAmountVariants(tx.amount).sort((a, b) => b.length - a.length);
+  const candidates: AmountCandidate[] = [];
+  const candidatePositions = new Set<number>();
+  const searchText = range ? rawText.slice(range.start, range.end) : rawText;
+  const sourceOffset = range?.start ?? 0;
 
   for (const variant of amountVariants) {
     let searchStart = 0;
-    while (searchStart < rawText.length) {
-      const idx = rawText.indexOf(variant, searchStart);
-      if (idx === -1) break;
-      searchStart = idx + Math.max(1, variant.length);
-      if (usedPositions.has(idx)) continue;
+    while (searchStart < searchText.length) {
+      const match = searchText.indexOf(variant, searchStart);
+      if (match === -1) break;
+      searchStart = match + variant.length;
+      const idx = sourceOffset + match;
+      if (usedPositions.has(idx) || candidatePositions.has(idx)) continue;
       // Reject substring matches inside larger numbers: "500" must not match inside "49500"
       const before = idx > 0 ? rawText[idx - 1] : ' ';
       const afterIdx = idx + variant.length;
       const after = afterIdx < rawText.length ? rawText[afterIdx] : ' ';
       if (/\d/.test(before) || /\d/.test(after)) continue;
+      if (!matchesCompleteAmountToken(rawText, idx, variant.length, tx.amount, tx.localCurrency.code)) continue;
       const lineStart = rawText.lastIndexOf('\n', idx);
       const lineEnd = rawText.indexOf('\n', idx);
-      const contextStart = lineStart === -1 ? Math.max(0, idx - 80) : lineStart;
-      const contextEnd = lineEnd === -1 ? Math.min(rawText.length, idx + 40) : lineEnd;
+      const contextStart = lineStart + 1;
+      const contextEnd = lineEnd === -1 ? rawText.length : lineEnd;
+      const context = rawText.slice(contextStart, contextEnd);
+      const suffix = /^(?:\s*)(cr|credit|dr|debit)\b/i.exec(rawText.slice(idx + variant.length, contextEnd));
+      candidatePositions.add(idx);
       candidates.push({
         position: idx,
-        context: rawText.slice(contextStart, contextEnd),
+        context,
+        amountOffset: idx - contextStart,
+        cashMarker: suffix ? (/^(cr|credit)$/i.test(suffix[1]) ? 'credit' : 'debit') : undefined,
       });
     }
   }
 
   if (candidates.length === 0) {
-    return makeVerifiedTransaction(tx, 0, undefined, {
-      amountMatched: false, dateMatched: false, descriptionMatched: false,
-      contextMatched: false, typeMatched: false,
-    });
+    return noSourceMatch(tx);
+  }
+  if (range && scoreDescriptionMatch(candidates[0].context, tx) < 0.6) {
+    const result = noSourceMatch(tx);
+    result.verification.descriptionUnconfirmed = true;
+    return result;
   }
 
-  // Progressive filtering
-  let filtered = candidates;
-
-  // Type filter — keep candidates where type isn't contradicted
-  const typeFiltered = filtered.filter(c => {
-    const typeEvidence = checkTypeEvidence(c.context, tx, amountVariants);
-    return typeEvidence.kind !== 'contradicted';
-  });
-  if (typeFiltered.length > 0) filtered = typeFiltered;
-
-  if (filtered.length === 1) {
-    return scoreCandidate(tx, filtered[0], usedPositions, amountVariants, preferredOrder);
+  // A suffix attached to a complete amount outranks a sign/keyword elsewhere
+  // on that same line, not an unmarked amount on a different transaction line.
+  const markedContexts = new Map<string, NonNullable<AmountCandidate['cashMarker']>>();
+  for (const candidate of candidates) {
+    if (!candidate.cashMarker) continue;
+    const existing = markedContexts.get(candidate.context);
+    markedContexts.set(candidate.context, existing && existing !== candidate.cashMarker
+      ? 'ambiguous' : candidate.cashMarker);
+  }
+  let filtered = candidates.filter(c => c.cashMarker || !markedContexts.has(c.context));
+  for (const candidate of filtered) {
+    if (markedContexts.get(candidate.context) === 'ambiguous') candidate.cashMarker = 'ambiguous';
   }
 
   // Date filter — match by parsing (order-aware), fixing the HDFC comma form here too
@@ -252,21 +343,23 @@ function verifyTransactionProgressive(
   }
 
   if (filtered.length === 1) {
-    return scoreCandidate(tx, filtered[0], usedPositions, amountVariants, preferredOrder);
+    return scoreCandidate(tx, filtered[0], usedPositions, preferredOrder);
   }
 
   // Score remaining by description
-  let bestCandidate = filtered[0];
   let bestScore = -1;
   for (const candidate of filtered) {
     const score = scoreDescriptionMatch(candidate.context, tx);
-    if (score > bestScore) {
-      bestScore = score;
-      bestCandidate = candidate;
-    }
+    bestScore = Math.max(bestScore, score);
   }
+  filtered = filtered.filter(c => scoreDescriptionMatch(c.context, tx) === bestScore);
 
-  return scoreCandidate(tx, bestCandidate, usedPositions, amountVariants, preferredOrder);
+  // Establish row identity before direction: a different merchant/date with
+  // the same amount must not rescue an explicitly contradicted source row.
+  const typeFiltered = filtered.filter(c => checkTypeEvidence(c, tx).kind !== 'contradicted');
+  if (typeFiltered.length > 0) filtered = typeFiltered;
+
+  return scoreCandidate(tx, filtered[0], usedPositions, preferredOrder);
 }
 
 type TypeEvidence =
@@ -276,7 +369,14 @@ type TypeEvidence =
   | { kind: 'none' }         // No evidence either way
   | { kind: 'contradicted' }; // Evidence opposes the transaction type
 
-function checkTypeEvidence(context: string, tx: Transaction, amountVariants: string[]): TypeEvidence {
+function checkTypeEvidence(candidate: AmountCandidate, tx: Transaction): TypeEvidence {
+  const { context, amountOffset, cashMarker } = candidate;
+  // Equal amounts with opposing markers on one raw line are ambiguous;
+  // descriptive words cannot decide which cash cell belongs to the row.
+  if (cashMarker === 'ambiguous') return { kind: 'none' };
+  if (cashMarker) {
+    return { kind: cashMarker === tx.type ? 'structural' : 'contradicted' };
+  }
   const hasCreditKeyword = /\b(credit|cr|deposit|in|received|refund)\b/.test(context);
   const hasDebitKeyword = /\b(debit|dr|withdrawal|out|paid|sent|payment\s+to)\b/.test(context);
   const hasCCPaymentContext =
@@ -284,68 +384,42 @@ function checkTypeEvidence(context: string, tx: Transaction, amountVariants: str
     /\b(payment|paid|billpay|autopay|neft|imps|upi|rtgs)\b/.test(context) &&
     /\b(cc|card|credit\s+card|bill|payment)\b/.test(context);
 
-  const escaped = amountVariants.map(v => v.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
-
-  const hasCRSuffix = escaped.some(v =>
-    new RegExp(`${v}\\s*(cr|credit)`, 'i').test(context)
-  );
-  const hasDRSuffix = escaped.some(v =>
-    new RegExp(`${v}\\s*(dr|debit)`, 'i').test(context)
-  );
-
-  const hasMinusSign = escaped.some(v =>
-    new RegExp(`[-(]${v}`).test(context)
-  );
-  const hasPlusSign = escaped.some(v =>
-    new RegExp(`\\+${v}`).test(context)
-  );
+  // Preserve existing sign conventions, but only for this complete amount.
+  const beforeAmount = context.slice(0, amountOffset);
+  const hasMinusSign = /[-(]$/.test(beforeAmount);
+  const hasPlusSign = /\+$/.test(beforeAmount);
 
   if (tx.type === 'credit') {
     if (hasCCPaymentContext) return { kind: 'cc_payment' };
-    if (hasCRSuffix) return { kind: 'structural' };
     if (hasPlusSign) return { kind: 'structural' };
     if (hasCreditKeyword && !hasDebitKeyword) return { kind: 'keyword' };
-    if (hasDRSuffix) return { kind: 'contradicted' };
-    // DISABLED: a debit-flavored keyword that isn't glued to the amount (no DR suffix) is
-    // too weak to contradict. On credit-card statements "credit"/"in" are ambient and
-    // falsely killed correctly-extracted debits (scored type=0 → 72 → rejected). Only the
-    // structural markers above (DR suffix) may contradict; keyword-only opposition falls
-    // through to 'none'.
-    // if (hasDebitKeyword && !hasCreditKeyword) return { kind: 'contradicted' };
   } else {
-    if (hasDRSuffix) return { kind: 'structural' };
     if (hasMinusSign) return { kind: 'structural' };
     if (hasDebitKeyword && !hasCreditKeyword) return { kind: 'keyword' };
-    if (hasCRSuffix) return { kind: 'contradicted' };
-    // DISABLED: symmetric to the credit branch above. A credit-flavored keyword not glued
-    // to the amount (no CR suffix) is too weak to contradict — see the comment above.
-    // if (hasCreditKeyword && !hasDebitKeyword) return { kind: 'contradicted' };
   }
+  // Ambient opposite-direction words alone are inconclusive, not contradictions.
   return { kind: 'none' };
 }
 
 function scoreDescriptionMatch(context: string, tx: Transaction): number {
-  const normalizedDesc = normalize(tx.description ?? '').replace(/\n/g, ' ');
-  const words = normalizedDesc.split(' ').filter(w => w.length >= 3);
-  if (words.length === 0) return 0;
-  let matched = 0;
-  for (const word of words) {
-    if (context.includes(word)) matched++;
-  }
-  return matched / words.length;
+  const normalizedDesc = normalizeSourceDescription(tx.description);
+  const source = normalizeSourceDescription(context);
+  if (!normalizedDesc) return 0;
+  if (source === normalizedDesc || (' ' + source + ' ').includes(' ' + normalizedDesc + ' ')) return 1;
+  const words = normalizedDesc.split(' ').filter(word => word.length >= 3);
+  return words.length ? words.filter(word => source.includes(word)).length / words.length : 0;
 }
 
 function scoreCandidate(
   tx: Transaction,
-  candidate: { position: number; context: string },
+  candidate: AmountCandidate,
   usedPositions: Set<number>,
-  amountVariants: string[],
-  preferredOrder: "DMY" | "MDY" = "DMY",
+  preferredOrder: DateMatchingOrder = "DMY",
 ): VerifiedTransaction {
   usedPositions.add(candidate.position);
 
   const amountMatched = true;
-  const typeResult = checkTypeEvidence(candidate.context, tx, amountVariants);
+  const typeResult = checkTypeEvidence(candidate, tx);
   const typeMatched = typeResult.kind !== 'none' && typeResult.kind !== 'contradicted';
 
   const dateMatched = dateMatchesInText(candidate.context, tx, preferredOrder);
@@ -354,75 +428,49 @@ function scoreCandidate(
 
   let confidence = 0;
   if (amountMatched) confidence += 34;
-  // Tiered type scoring — keyword matching is inherently noisy (e.g. "payment" appears in
-  // both debit and credit contexts), so keyword/cc_payment/none evidence gets half the weight
-  // of structural (column-position) evidence. This prevents weak type signals from inflating
-  // confidence past the 75 threshold on their own.
-  // structural: 28 (column position proves type), keyword/cc_payment/none: 14, contradicted: 0
+  // A missing marker contributes no points. Keywords remain a weaker diagnostic signal.
   if (typeResult.kind === 'structural') {
     confidence += 28;
-  } else if (typeResult.kind === 'keyword' || typeResult.kind === 'cc_payment' || typeResult.kind === 'none') {
+  } else if (typeResult.kind === 'keyword' || typeResult.kind === 'cc_payment') {
     confidence += 14;
   }
   if (dateMatched) confidence += 23;
   if (descriptionMatched) confidence += 15;
 
-  return makeVerifiedTransaction(tx, confidence, candidate.position, {
+  const sourceFieldsContradicted = typeResult.kind === 'contradicted';
+  return makeVerifiedTransaction(tx, sourceFieldsContradicted
+    ? Math.min(confidence, MAX_CONTRADICTION_SCORE) : confidence, candidate.position, {
     amountMatched,
     dateMatched,
     descriptionMatched,
     contextMatched: true,
     typeMatched,
+    ...(sourceFieldsContradicted ? { sourceFieldsContradicted: true, typeContradicted: true } : {}),
   });
 }
 
 //
-// SOFT SOURCE-LINE CHECK (row-identity spec §8)
+// AMOUNT TOKEN CHECK
 //
 
-function lineHoldsStandaloneAmount(line: string, amountVariants: string[]): boolean {
-  for (const variant of amountVariants) {
-    let searchStart = 0;
-    while (searchStart < line.length) {
-      const idx = line.indexOf(variant, searchStart);
-      if (idx === -1) break;
-      searchStart = idx + Math.max(1, variant.length);
-      const before = idx > 0 ? line[idx - 1] : ' ';
-      const afterIdx = idx + variant.length;
-      const after = afterIdx < line.length ? line[afterIdx] : ' ';
-      // Same standalone-number rule as the progressive scan: "500" must not
-      // match inside "49500".
-      if (!/\d/.test(before) && !/\d/.test(after)) return true;
-    }
-  }
-  return false;
+/** A textual search hit is evidence only if its complete monetary token parses. */
+function matchesCompleteAmountToken(text: string, start: number, length: number, amount: number, code: string): boolean {
+  let left = start;
+  let right = start + length;
+  const boundary = /[\s|:;\[\]]/;
+  while (left > 0 && !boundary.test(text[left - 1])) left--;
+  while (right < text.length && !boundary.test(text[right])) right++;
+  // Progressive verification already recognizes these direction suffixes;
+  // strip only those decorations here, without changing the shared grammar.
+  const parsed = parseCellAmount(text.slice(left, right).replace(/(?:credit|debit|dr)$/i, ''));
+  return exactAmount(parsed, amount, code);
 }
 
-// Soft line check: when a transaction carries its source line number, look that
-// line up in the raw text; if the amount sits on it, add a confidence bonus.
-// Never subtracts — a miss is inconclusive (wrong echo, or a wrapped row whose
-// amount sits on a continuation line).
-function applySourceLineBonus(
-  result: VerifiedTransaction,
-  tx: Transaction,
-  normalizedText: string,
-): VerifiedTransaction {
-  if (result.verification.sourceFieldsContradicted) return result;
-  if (typeof tx.sourceLine !== 'number' || !Number.isFinite(tx.sourceLine)) return result;
-  const line = normalizedText.split('\n')[tx.sourceLine - 1];
-  if (line === undefined) return result;
-  if (!lineHoldsStandaloneAmount(line, generateAmountVariants(tx.amount))) {
-    debugLog('verification', `sourceLine ${tx.sourceLine} does not hold the amount — no line bonus (soft check)`);
-    return result;
-  }
-  const confidence = Math.min(100, result.confidence + SOURCE_LINE_BONUS);
-  // Rebuild on the Transaction prototype (same as makeVerifiedTransaction) — a
-  // plain spread would drop the class getters/methods.
-  return Object.assign(Object.create(Transaction.prototype), {
-    ...result,
-    confidence,
-    verification: { ...result.verification, lineMatched: true },
-  }) as VerifiedTransaction;
+function noSourceMatch(tx: Transaction): VerifiedTransaction {
+  return makeVerifiedTransaction(tx, 0, undefined, {
+    amountMatched: false, dateMatched: false, descriptionMatched: false,
+    contextMatched: false, typeMatched: false,
+  });
 }
 
 //
@@ -433,84 +481,50 @@ function verifyTransactionStructured(
   tx: Transaction,
   rows: StructuredRow[],
   usedRowIndices: Set<number>,
-  normalizedText: string,
-  usedPositions: Set<number>,
-  preferredOrder: "DMY" | "MDY" = "DMY",
+  preferredOrder: DateMatchingOrder = "DMY",
+  range?: SourceLineRange,
 ): VerifiedTransaction {
-  const match = findBestMatchingRow(rows, tx.amount, tx, usedRowIndices, preferredOrder);
+  // A citation identifies the row independently of the extracted amount.
+  // Searching the whole line here would also accept a running balance or reference.
+  const row = range ? rows[0] : findBestMatchingRow(rows, tx, usedRowIndices, preferredOrder)?.row;
+  if (!row) return noSourceMatch(tx);
 
-  if (!match) {
-    return verifyTransactionProgressive(tx, normalizedText, usedPositions, preferredOrder);
-  }
-
-  const { row } = match;
-
-  const amountMatched = true;
-  const dateMatched = matchDateField(row, tx, preferredOrder);
+  const amountMatched = rowHasAmount(row, tx);
   const descriptionMatched = matchDescriptionField(row, tx);
-  const typeResult = matchTypeField(row, tx);
-  const typeMatched = typeResult === true;
-
-  let confidence = 0;
-  if (amountMatched) confidence += 34;
-  if (typeMatched) confidence += 28;
-  if (dateMatched) confidence += 23;
-  if (descriptionMatched) confidence += 15;
-
-  const explicitDirection = ['debit', 'credit'].some(column =>
-    Math.abs(parseCellAmount(row.cells[column] ?? '') - tx.amount) < 0.01,
-  ) || /^\+|cr\s*$/i.test((row.cells['amount'] ?? '').trim());
-  const sourceFieldsContradicted =
-    (Boolean(row.cells['description']?.trim()) && !descriptionMatched)
-    || (explicitDirection && typeResult === false);
-  if (sourceFieldsContradicted) {
-    // Finding the amount elsewhere on the row cannot validate a value taken
-    // from the wrong cell, nor reverse explicit debit/credit column evidence.
-    usedRowIndices.add(row.rowIndex);
-    return makeVerifiedTransaction(tx, Math.min(confidence, MIN_CONFIDENCE_ACCEPT - 1), row.rowIndex, {
-      amountMatched, dateMatched, descriptionMatched, contextMatched: true, typeMatched,
-      sourceFieldsContradicted: true,
-    });
-  }
-
-  if (confidence < MIN_CONFIDENCE_ACCEPT) {
-    // Structured match found but confidence too low (e.g., ambiguous type).
-    // Release the row and try progressive matching — it may find better evidence.
-    return verifyTransactionProgressive(tx, normalizedText, usedPositions, preferredOrder);
-  }
-
+  const dateMatched = matchDateField(row, tx, preferredOrder);
+  const direction = determineTypeFromColumns(row.cells, tx.amount, tx.localCurrency.code);
+  const typeMatched = amountMatched && direction === tx.type;
+  const typeContradicted = amountMatched && direction !== null && direction !== tx.type;
+  const contradicted = !amountMatched || !descriptionMatched || typeContradicted;
+  const confidence = (amountMatched ? 34 : 0) + (typeMatched ? 28 : 0) +
+    (dateMatched ? 23 : 0) + (descriptionMatched ? 15 : 0);
   usedRowIndices.add(row.rowIndex);
-  return makeVerifiedTransaction(tx, confidence, row.rowIndex, {
-    amountMatched, dateMatched, descriptionMatched,
-    contextMatched: true, typeMatched,
-  });
+  return makeVerifiedTransaction(tx, contradicted ? Math.min(confidence, MAX_CONTRADICTION_SCORE) : confidence,
+    row.rowIndex, {
+      amountMatched, dateMatched, descriptionMatched, contextMatched: true, typeMatched,
+      ...(!amountMatched && { amountUnconfirmed: true }),
+      ...(!descriptionMatched && { descriptionUnconfirmed: true }),
+      ...(contradicted && { sourceFieldsContradicted: true }),
+      ...(typeContradicted && { typeContradicted: true }),
+    });
 }
 
 function findBestMatchingRow(
   rows: StructuredRow[],
-  amount: number,
   tx: Transaction,
   usedRowIndices: Set<number>,
-  preferredOrder: "DMY" | "MDY" = "DMY",
+  preferredOrder: DateMatchingOrder = "DMY",
 ): { row: StructuredRow; score: number } | null {
   const candidates = rows.filter(row => !usedRowIndices.has(row.rowIndex));
 
   let best: { row: StructuredRow; score: number } | null = null;
 
   for (const row of candidates) {
-    const debitVal = parseCellAmount(row.cells['debit'] ?? '');
-    const creditVal = parseCellAmount(row.cells['credit'] ?? '');
-    const amountVal = parseCellAmount(row.cells['amount'] ?? '');
-
-    const debitMatches = !isNaN(debitVal) && Math.abs(debitVal - amount) < 0.01;
-    const creditMatches = !isNaN(creditVal) && Math.abs(creditVal - amount) < 0.01;
-    const amountMatches = !isNaN(amountVal) && Math.abs(amountVal - amount) < 0.01;
-
-    if (!debitMatches && !creditMatches && !amountMatches) continue;
-
-    let score = 0;
-    if (matchDateField(row, tx, preferredOrder)) score += 2;
-    if (matchDescriptionField(row, tx)) score += 1;
+    const date = matchDateField(row, tx, preferredOrder);
+    const description = matchDescriptionField(row, tx);
+    const amount = rowHasAmount(row, tx);
+    if (!amount && !(date && description)) continue;
+    const score = (amount ? 4 : 0) + (date ? 2 : 0) + (description ? 1 : 0);
 
     if (!best || score > best.score) {
       best = { row, score };
@@ -520,7 +534,20 @@ function findBestMatchingRow(
   return best;
 }
 
-function matchDateField(row: StructuredRow, tx: Transaction, preferredOrder: "DMY" | "MDY" = "DMY"): boolean {
+function rowHasAmount(row: StructuredRow, tx: Transaction): boolean {
+  const { amount, debit, credit } = row.cells;
+  // Duplicate or misaligned monetary headings cannot identify a unique source.
+  const headings = row.positionalCells.filter(cell => cell.header && /^(?:billed amount|amount billed|amount(?:s| \([a-z]{3}\))?|amt)$/i.test(cell.header.trim()));
+  if (headings.length > 1) return false;
+  const code = headings[0]?.header?.match(/\(([a-z]{3})\)/i)?.[1];
+  if (code && code.toUpperCase() !== tx.localCurrency.code) return false;
+  // Blank and zero placeholders in the opposite column are common.
+  const values = [amount, debit, credit].filter(cell => cell && !/^(?:-|--)$/.test(cell))
+    .map(parseCellAmount).filter(value => value !== 0);
+  return values.length === 1 && exactAmount(values[0], tx.amount, tx.localCurrency.code);
+}
+
+function matchDateField(row: StructuredRow, tx: Transaction, preferredOrder: DateMatchingOrder = "DMY"): boolean {
   const dateCell = row.cells['date'] ?? '';
   if (!dateCell) return false;
   return dateMatchesInText(dateCell, tx, preferredOrder);
@@ -530,23 +557,7 @@ function matchDescriptionField(row: StructuredRow, tx: Transaction): boolean {
   const descCell = row.cells['description'] ?? '';
   if (!descCell) return false;
 
-  const normalizedDesc = normalize(tx.description ?? '').replace(/\n/g, ' ');
-  const normalizedCell = normalize(descCell).replace(/\n/g, ' ');
-  const words = normalizedDesc.split(' ').filter(w => w.length >= 3);
-
-  if (words.length === 0) return false;
-
-  let matched = 0;
-  for (const word of words) {
-    if (normalizedCell.includes(word)) matched++;
-  }
-  return matched / words.length >= 0.6;
-}
-
-function matchTypeField(row: StructuredRow, tx: Transaction): boolean | null {
-  const inferredType = determineTypeFromColumns(row.cells, tx.amount);
-  if (inferredType === null) return null;
-  return inferredType === tx.type;
+  return scoreDescriptionMatch(descCell, tx) >= 0.6;
 }
 
 function makeVerifiedTransaction(
@@ -567,128 +578,129 @@ function makeVerifiedTransaction(
 // RECONCILIATION
 //
 
-function reconcile(
-  transactions: Transaction[],
-  meta: StatementMeta
-): VerificationReport['reconciliation'] {
-
-  if (meta.kind === 'credit_card') {
-    if (meta.previousBalance === undefined || meta.totalDue === undefined) {
-      return { passed: false };
-    }
-    const totalDebits = transactions.filter(t => t.type === "debit").reduce((s, t) => s + t.amount, 0);
-    const totalCredits = transactions.filter(t => t.type === "credit").reduce((s, t) => s + t.amount, 0);
-    const computedClosing = meta.previousBalance + totalDebits - totalCredits;
-    const difference = Math.abs(computedClosing - meta.totalDue);
-    return {
-      passed: difference <= AMOUNT_TOLERANCE,
-      computed: computedClosing,
-      fromStatement: meta.totalDue,
-      difference,
-    };
+function postingTotals(rows: Transaction[], meta: StatementMeta) {
+  const currency = meta.currency ?? rows[0]?.localCurrency.code ?? 'INR';
+  const scale = currencyScale(currency);
+  let debits = 0, credits = 0, valid = true;
+  for (const row of rows) {
+    const units = minorUnits(row.amount, scale);
+    if (row.localCurrency.code !== currency || units / scale !== row.amount) valid = false;
+    if (row.type === 'debit') debits += units;
+    else credits += units;
   }
-
-  // Bank reconciliation
-  if (meta.openingBalance === undefined || meta.closingBalance === undefined) {
-    return { passed: false };
-  }
-
-  const totalDebits = transactions.filter(t => t.type === "debit").reduce((s, t) => s + t.amount, 0);
-  const totalCredits = transactions.filter(t => t.type === "credit").reduce((s, t) => s + t.amount, 0);
-  debugLog('verification', `Reconcile bank: opening=${meta.openingBalance} credits=${totalCredits} debits=${totalDebits} closing=${meta.closingBalance}`);
-  const computedClosing = meta.openingBalance + totalCredits - totalDebits;
-  const difference = Math.abs(computedClosing - meta.closingBalance);
-
-  return {
-    passed: difference <= AMOUNT_TOLERANCE,
-    computed: computedClosing,
-    fromStatement: meta.closingBalance,
-    difference,
-  };
+  return { currency, scale, debits, credits, valid };
 }
 
-//
+function reconcile(
+  totals: ReturnType<typeof postingTotals>, meta: StatementMeta,
+): VerificationReport['reconciliation'] {
+  const { scale, credits, debits } = totals;
+  const opening = meta.kind === 'bank' ? meta.openingBalance : meta.previousBalance;
+  const closing = meta.kind === 'bank' ? meta.closingBalance : meta.totalDue;
+  if (!totals.valid || opening == null || closing == null ||
+      minorUnits(opening, scale) / scale !== opening || minorUnits(closing, scale) / scale !== closing) {
+    return { passed: false };
+  }
+  const computed = minorUnits(opening, scale) + (meta.kind === 'bank' ? credits - debits : debits - credits);
+  const difference = Math.abs(computed - minorUnits(closing, scale));
+  debugLog({ file: 'lib/verification/verificationEngine.ts', method: 'reconcile', sensitive: true },
+    'verification: statement reconciliation', { opening, closing, debits: debits / scale, credits: credits / scale });
+  return { passed: difference <= AMOUNT_TOLERANCE * scale, computed: computed / scale,
+    fromStatement: closing, difference: difference / scale };
+}
+
 // CC AGGREGATE VERIFICATION
 //
+
+// Resolve summary scope using ONLY the summary equation, never whichever
+// candidate happens to match the transaction extraction being verified.
+function statementDebitTotal(meta: Extract<StatementMeta, { kind: 'credit_card' }>, scale: number): {
+  amount?: number; issue?: string;
+} {
+  if (meta.purchasesAndCharges == null) return {};
+  const units = (value: number) => minorUnits(value, scale);
+  const purchases = units(meta.purchasesAndCharges);
+  const charges = units(meta.interestCharged ?? 0) + units(meta.lateFee ?? 0) + units(meta.otherCharges ?? 0);
+  if (charges === 0) return { amount: meta.purchasesAndCharges };
+  if (meta.previousBalance != null && meta.paymentsReceived != null && meta.totalDue != null) {
+    const delta = units(meta.previousBalance) + purchases - units(meta.paymentsReceived) - units(meta.totalDue);
+    const included = Math.abs(delta) <= AMOUNT_TOLERANCE * scale;
+    const additional = Math.abs(delta + charges) <= AMOUNT_TOLERANCE * scale;
+    if (included !== additional) return { amount: (included ? purchases : purchases + charges) / scale };
+  }
+  return { issue: 'Cannot determine whether the summary charges are included in Purchases & Charges. The debit-total comparison is unconfirmed.' };
+}
 
 function buildCCAggregate(
   transactions: Transaction[],
   meta: Extract<StatementMeta, { kind: 'credit_card' }>,
   reconciliation: VerificationReport['reconciliation'],
+  totals: ReturnType<typeof postingTotals>,
 ): NonNullable<VerificationReport['ccAggregate']> {
-  // Decompose by subtype for like-for-like comparison
-  const totalDebits = transactions.filter(t => t.type === 'debit').reduce((s, t) => s + t.amount, 0);
-  const totalCredits = transactions.filter(t => t.type === 'credit').reduce((s, t) => s + t.amount, 0);
+  const { scale, currency } = totals;
+  const totalDebits = totals.debits / scale;
+  const totalCredits = totals.credits / scale;
 
   // Debit breakdown
   const totalPurchases = sumBySubType(transactions, 'debit', ['purchase']);
-  const totalFees = sumBySubType(transactions, 'debit', ['bank_charge', 'interest']);
+  const totalFees = sumBySubType(transactions, 'debit', ['bank_charge', 'charge', 'interest']);
 
   // Credit breakdown
-  const totalPayments = sumBySubType(transactions, 'credit', ['debt_payment']);
+  const totalPayments = sumBySubType(transactions, 'credit', ['debt']);
 
   // Statement-side sums (full debit/credit stacks)
-  const statementDebits = (meta.purchasesAndCharges ?? 0)
-    + (meta.interestCharged ?? 0)
-    + (meta.lateFee ?? 0)
-    + (meta.otherCharges ?? 0);
-  // The realized cashback is the rewards transaction itself (already summed into totalCredits);
-  // the summary figure doesn't reliably represent the amount credited this cycle. Use the
-  // extracted rewards sum on both sides so creditTotalsMatch stays like-for-like.
-  const extractedCashback = sumBySubType(transactions, 'credit', ['rewards']);
-  const statementCredits = (meta.paymentsReceived ?? 0) + extractedCashback;
+  const comparable = totals.valid && [meta.purchasesAndCharges, meta.interestCharged, meta.lateFee,
+    meta.otherCharges, meta.paymentsReceived, meta.previousBalance, meta.totalDue]
+    .every(value => value == null || minorUnits(value, scale) / scale === value);
+  const debitSummary = comparable ? statementDebitTotal(meta, scale)
+    : { issue: 'Check billed currencies and decimal places before comparing statement totals.' };
+  const statementDebits = debitSummary.amount;
+  // paymentsReceived is the summary's combined Payments/Credits figure.
+  // Cashback and refunds already belong to that total; never add them again.
+  const statementCredits = comparable ? meta.paymentsReceived : undefined;
+  const comparisonIssue = debitSummary.issue ??
+    (statementDebits === undefined || statementCredits == null
+      ? 'The statement summary does not provide both debit and credit totals. Transaction totals cannot be fully confirmed.'
+      : undefined);
 
   // Like-for-like comparisons
   // Primary: full debit/credit totals against full statement sums
-  const debitTotalsMatch = meta.purchasesAndCharges !== undefined
-    ? Math.abs(totalDebits - statementDebits) < CATEGORIZATION_TOLERANCE
-    : true;
-  const creditTotalsMatch = meta.paymentsReceived !== undefined
-    ? Math.abs(totalCredits - statementCredits) < CATEGORIZATION_TOLERANCE
-    : true;
-
-  // Secondary: subtype-level breakdown (only meaningful when subtypes are assigned)
-  const purchasesMatch = meta.purchasesAndCharges !== undefined && totalPurchases > 0
-    ? Math.abs(totalPurchases - meta.purchasesAndCharges) < CATEGORIZATION_TOLERANCE
-    : true;
-  const feesMatch = (meta.interestCharged !== undefined || meta.lateFee !== undefined) && totalFees > 0
-    ? Math.abs(totalFees - ((meta.interestCharged ?? 0) + (meta.lateFee ?? 0))) < CATEGORIZATION_TOLERANCE
-    : true;
-  const paymentsMatch = meta.paymentsReceived !== undefined && totalPayments > 0
-    ? Math.abs(totalPayments - meta.paymentsReceived) < CATEGORIZATION_TOLERANCE
+  const debitTotalsMatch = statementDebits !== undefined
+    ? totalsAgree(totalDebits, statementDebits, currency)
+    : !debitSummary.issue;
+  const creditTotalsMatch = statementCredits != null
+    ? totalsAgree(totalCredits, statementCredits, currency)
     : true;
 
   const ccAggregate = {
     statementTotals: {
       passed: reconciliation.passed,
-      computedTotalDue: reconciliation.computed ?? 0,
-      statementTotalDue: reconciliation.fromStatement ?? 0,
+      computedTotalDue: reconciliation.computed,
+      statementTotalDue: reconciliation.fromStatement,
     },
     transactionSums: {
-      passed: debitTotalsMatch && creditTotalsMatch && purchasesMatch && feesMatch && paymentsMatch,
+      passed: !comparisonIssue && debitTotalsMatch && creditTotalsMatch,
       totalDebits,
       totalCredits,
       totalFees,
-      // totalPayments = sum of credit debt_payment transactions (bill payments). Exposed so the
-      // report's "Payments" row compares payments vs payments — NOT totalCredits, which folds in
-      // cashback/refunds and falsely flags a mismatch.
+      // Subtype breakdown is diagnostic only, not a comparison to combined summary totals.
       totalPayments,
       statementPurchases: meta.purchasesAndCharges,
-      statementPayments: meta.paymentsReceived,
-      statementFees: (meta.interestCharged ?? 0) + (meta.lateFee ?? 0),
+      statementPayments: statementCredits,
+      currency,
+      statementDebits,
+      comparisonIssue,
     },
   };
 
-  debugLog('[CC Verification] Final verdict:', {
+  debugLog({ file: 'lib/verification/verificationEngine.ts', method: 'buildCCAggregate' }, '[CC Verification] final verdict', {
     statementTotalsPassed: ccAggregate.statementTotals.passed,
     transactionSumsPassed: ccAggregate.transactionSums.passed,
-    purchasesMatch,
-    feesMatch,
-    paymentsMatch,
     debitTotalsMatch,
     creditTotalsMatch,
-    breakdown: { totalPurchases, totalFees, totalPayments, statementDebits, statementCredits },
   });
+  debugLog({ file: 'lib/verification/verificationEngine.ts', method: 'buildCCAggregate', sensitive: true },
+    'credit card reconciliation amounts', { totalPurchases, totalFees, totalPayments, statementDebits, statementCredits });
 
   return ccAggregate;
 }
@@ -724,19 +736,8 @@ function computeCCOverallConfidence(
   if (sums.passed) {
     transactionSumsConfidence = 100;
   } else {
-    // Partial credit per comparison axis
-    if (sums.statementPurchases === undefined ||
-        Math.abs(sums.totalDebits - (sums.statementPurchases ?? 0)) < CATEGORIZATION_TOLERANCE) {
-      transactionSumsConfidence += 34;
-    }
-    if (sums.statementPayments === undefined || sums.totalPayments === undefined ||
-        Math.abs((sums.totalPayments ?? 0) - (sums.statementPayments ?? 0)) < CATEGORIZATION_TOLERANCE) {
-      transactionSumsConfidence += 33;
-    }
-    if (sums.statementFees === undefined ||
-        Math.abs(sums.totalFees - (sums.statementFees ?? 0)) < CATEGORIZATION_TOLERANCE) {
-      transactionSumsConfidence += 33;
-    }
+    if (sums.statementDebits !== undefined && totalsAgree(sums.totalDebits, sums.statementDebits, sums.currency)) transactionSumsConfidence += 50;
+    if (sums.statementPayments !== undefined && totalsAgree(sums.totalCredits, sums.statementPayments, sums.currency)) transactionSumsConfidence += 50;
   }
 
   return Math.round(
@@ -750,15 +751,9 @@ function computeCCOverallConfidence(
 // HELPERS
 //
 
-function normalize(text: string): string {
-  return text
-    .toLowerCase()
-    .replace(/[^\w\s.,/|\-\n]/g, "")
-    .replace(/[ \t]+/g, " ")
-}
-
 function generateAmountVariants(amount: number): string[] {
   return [
+    String(amount),
     amount.toFixed(2),
     amount.toLocaleString("en-IN"),
     amount.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 }),
@@ -777,7 +772,7 @@ function generateAmountVariants(amount: number): string[] {
 export function dateMatchesInText(
   haystack: string,
   tx: Transaction,
-  preferredOrder: "DMY" | "MDY" = "DMY",
+  preferredOrder: DateMatchingOrder = "DMY",
 ): boolean {
   const isValidDate = tx.date instanceof Date && !isNaN(tx.date.getTime());
   if (!isValidDate) return false;
@@ -789,19 +784,6 @@ export function dateMatchesInText(
       d.getMonth() === tx.date.getMonth() &&
       d.getDate() === tx.date.getDate(),
   );
-}
-
-function createSignature(
-  tx: Transaction,
-  evidenceAnchor?: number
-): string {
-  const normalizedDesc = normalize(tx.description).replace(/\n/g, " ").slice(0, 40)
-  const amountKey = Number(tx.amount).toFixed(2)
-  const anchorKey = Number.isFinite(evidenceAnchor)
-    ? Math.floor((evidenceAnchor as number) / 8).toString()
-    : "na"
-
-  return `${tx.date}|${amountKey}|${tx.type}|${normalizedDesc}|${anchorKey}`
 }
 
 function computeOverallConfidence(

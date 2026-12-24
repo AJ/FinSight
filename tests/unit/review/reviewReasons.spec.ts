@@ -1,18 +1,46 @@
 import { describe, it, expect } from 'vitest';
 import {
+  countReviewReasons,
   REVIEW_REASONS, HARD_REASONS, isBlocking,
-  hasReason, hasHardReason, addReason, removeReason,
+  hasHardReason, reviewFlagsAfterClassification, updateReviewFlags,
   sortedForDisplay, DISPLAY_ORDER, topReason,
   type ReviewReason,
 } from '@/lib/review/reviewReasons';
 
+describe('active review-reason counts', () => {
+  it('counts rows once per reason, excludes dismissed reasons, and sorts frequency before severity', () => {
+    const rows = [
+      { reviewReasons: ['low_confidence', 'low_confidence', 'subtype_inferred'] as ReviewReason[] },
+      { reviewReasons: ['low_confidence', 'date_interpretation_uncertain'] as ReviewReason[] },
+      { reviewReasons: [] as ReviewReason[], dismissedReviewReasons: ['fingerprint_collision'] },
+    ];
+    expect(countReviewReasons(rows)).toEqual([
+      { reason: 'low_confidence', count: 2 }, { reason: 'subtype_inferred', count: 1 },
+      { reason: 'date_interpretation_uncertain', count: 1 },
+    ]);
+    expect(rows[0].reviewReasons).toHaveLength(3);
+  });
+  it('uses display order for ties regardless of row/reason order, without zero-count entries', () => {
+    const rows = [{ reviewReasons: ['fingerprint_collision', 'source_line_missing', 'date_interpretation_uncertain'] as ReviewReason[] }];
+    expect(countReviewReasons(rows).map(item => item.reason)).toEqual(['date_interpretation_uncertain', 'source_line_missing', 'fingerprint_collision']);
+    expect(countReviewReasons([])).toEqual([]);
+    expect(countReviewReasons([{ reviewReasons: [] }])).toEqual([]);
+  });
+});
+
 describe('review-reason severity table (spec §6)', () => {
-  it('has exactly the 8 spec reasons', () => {
+  it('registers the verification advisories alongside the other review reasons', () => {
     expect(Object.keys(REVIEW_REASONS).sort()).toEqual([
+      'amount_unconfirmed',
+      'classification_unresolved',
+      'date_interpretation_uncertain',
+      'date_unchecked',
+      'description_unconfirmed',
       'fingerprint_collision',
       'invalid_subtype_category',
       'low_confidence',
       'missing_or_invalid_field',
+      'possible_direction_mismatch',
       'self_transfer_unresolved',
       'source_line_missing',
       'subtype_direction_mismatch',
@@ -22,9 +50,10 @@ describe('review-reason severity table (spec §6)', () => {
 
   // Amended 2026-07-10 (spec §6.1/§6.2): subtype_inferred moved advisory→hard (A1);
   // fingerprint_collision moved hard→advisory, provisional (A2). The hard set is the
-  // 5 user-actionable reasons; advisories are the 3 that flag but do not block.
+  // 6 user-actionable reasons; advisories are the 3 that flag but do not block.
   it('hard set is the 5 user-actionable reasons (amended 2026-07-10)', () => {
     expect(HARD_REASONS).toEqual(new Set([
+      'classification_unresolved',
       'missing_or_invalid_field',
       'self_transfer_unresolved',
       'invalid_subtype_category',
@@ -69,12 +98,6 @@ describe('review-reason severity table (spec §6)', () => {
 // List model (spec §6.4): a row carries ALL its reasons at once. The helpers
 // treat the array as a set; order is display-only.
 describe('review-reason list helpers (spec §6.4)', () => {
-  it('hasReason is membership', () => {
-    const list: ReviewReason[] = ['subtype_inferred', 'low_confidence'];
-    expect(hasReason(list, 'subtype_inferred')).toBe(true);
-    expect(hasReason(list, 'fingerprint_collision')).toBe(false);
-  });
-
   it('hasHardReason is true for a row carrying both a hard and an advisory', () => {
     // The case the single-field model could not express (spec §6.4):
     // a row can be subtype_inferred (hard) AND low_confidence (advisory) at once.
@@ -83,24 +106,23 @@ describe('review-reason list helpers (spec §6.4)', () => {
     expect(hasHardReason([])).toBe(false);
   });
 
-  it('addReason dedupes and does not mutate the input', () => {
-    const list: ReviewReason[] = ['subtype_inferred'];
-    const next = addReason(list, 'subtype_inferred');
-    expect(next).toBe(list); // same reference — nothing to add
-
-    const grown = addReason(list, 'low_confidence');
-    expect(grown).toEqual(['subtype_inferred', 'low_confidence']);
-    expect(list).toEqual(['subtype_inferred']); // input untouched
-    expect(grown).not.toBe(list);
+  it('preserves dismissed findings on recheck and drops their acknowledgements when cleared', () => {
+    const state = { reviewReasons: ['low_confidence'] as ReviewReason[],
+      dismissedReviewReasons: ['fingerprint_collision'] as ReviewReason[] };
+    expect(updateReviewFlags(state, { add: ['low_confidence', 'fingerprint_collision'] })).toEqual(state);
+    expect(updateReviewFlags(state, { clear: ['fingerprint_collision'] })).toEqual({
+      reviewReasons: ['low_confidence'], dismissedReviewReasons: [],
+    });
+    expect(state.dismissedReviewReasons).toEqual(['fingerprint_collision']);
   });
 
-  it('removeReason is a no-op when absent, and does not mutate', () => {
-    const list: ReviewReason[] = ['subtype_inferred', 'low_confidence'];
-    expect(removeReason(list, 'fingerprint_collision')).toBe(list); // absent → same ref
-
-    const shrunk = removeReason(list, 'subtype_inferred');
-    expect(shrunk).toEqual(['low_confidence']);
-    expect(list).toEqual(['subtype_inferred', 'low_confidence']); // input untouched
+  it('reopens a classification finding only when the classification changes', () => {
+    const state = { reviewReasons: [], dismissedReviewReasons: ['self_transfer_unresolved', 'fingerprint_collision'] as ReviewReason[] };
+    const finding = { inferred: false, selfTransfer: true, invalidCombination: false };
+    expect(reviewFlagsAfterClassification(state, { ...finding, changed: false })).toEqual(state);
+    expect(reviewFlagsAfterClassification(state, { ...finding, changed: true })).toEqual({
+      reviewReasons: ['self_transfer_unresolved'], dismissedReviewReasons: ['fingerprint_collision'],
+    });
   });
 
   it('sortedForDisplay follows the §6.3 order regardless of input order', () => {
@@ -119,8 +141,11 @@ describe('review-reason list helpers (spec §6.4)', () => {
     ]);
   });
 
-  it('DISPLAY_ORDER lists all 8 reasons with hard before advisory', () => {
-    expect(DISPLAY_ORDER).toHaveLength(8);
+  it('DISPLAY_ORDER lists all reasons with hard before advisory', () => {
+    expect([...DISPLAY_ORDER].sort()).toEqual(Object.keys(REVIEW_REASONS).sort());
+    expect(isBlocking('date_interpretation_uncertain')).toBe(false);
+    expect(isBlocking('date_unchecked')).toBe(false);
+    expect(isBlocking('possible_direction_mismatch')).toBe(false);
     const firstAdvisory = DISPLAY_ORDER.findIndex((r) => !HARD_REASONS.has(r));
     // Every hard reason precedes the first advisory in the spec's order.
     for (let i = 0; i < firstAdvisory; i++) {

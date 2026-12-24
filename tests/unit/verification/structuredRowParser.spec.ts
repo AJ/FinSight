@@ -5,6 +5,55 @@ import {
   determineTypeFromColumns,
 } from '@/lib/verification/structuredRowParser';
 
+describe('PDF completeness design evidence — not a transaction inventory', () => {
+  it('retains both distinct tax rows despite equal dates and amounts', () => {
+    // Captured identifiers from lines 51 and 62; shortened table layout is controlled.
+    const result = parseStructuredRows([
+      'Date||Description||Amount',
+      '04/10/2025||IGST-VPS2627827578833 (Ref# VT252780075038820000102)||3.26',
+      'Date||Description||Amount',
+      '04/10/2025||IGST-VPS2627827578836 (Ref# VT252780075038820000103)||3.26',
+    ].join('\n'));
+    expect(result?.rows).toHaveLength(2);
+    expect(result?.rows.map(row => row.cells.description)).toEqual([
+      'IGST-VPS2627827578833 (Ref# VT252780075038820000102)',
+      'IGST-VPS2627827578836 (Ref# VT252780075038820000103)',
+    ]);
+    // rowIndex is an internal position, not the printed source reference.
+    expect(result?.rows.map(row => row.rowIndex)).toEqual([0, 2]);
+  });
+
+  it('includes a dated balance alongside purchases, so date and money do not prove a transaction', () => {
+    const result = parseStructuredRows([
+      'Date||Description||Amount',
+      '01/10/2025||Balance brought forward||500.00',
+      '02/10/2025||Merchant||100.00',
+    ].join('\n'));
+    expect(result?.rows).toHaveLength(2);
+    expect(result?.rows[0].cells).toEqual({ date: '01/10/2025', description: 'Balance brought forward', amount: '500.00' });
+  });
+
+  it('keeps a wrapped description as another row rather than another proved purchase', () => {
+    const result = parseStructuredRows([
+      'Date||Description||Amount',
+      '02/10/2025||Merchant||100.00',
+      '||Reference continuation||',
+    ].join('\n'));
+    expect(result?.rows).toHaveLength(2);
+    expect(result?.rows[1].cells).toEqual({ date: '', description: 'Reference continuation', amount: '' });
+  });
+
+  it('retains the captured omission candidates without deciding their coverage', () => {
+    const result = parseStructuredRows([
+      'Date||Description||Amount',
+      '04/07/2025||Global Value_Cash Back (Ref# ST251860084000011436093)||117.30 Cr',
+      '19/10/2025 20:58||STAR BAZAARBANGALORE||518.00',
+    ].join('\n'));
+    // Source values are captured; combining the dates into one simplified table is synthetic.
+    expect(result?.rows.map(row => parseCellAmount(row.cells.amount))).toEqual([117.3, 518]);
+  });
+});
+
 describe('parseStructuredRows — delimiter detection', () => {
   it('detects double-pipe delimiter', () => {
     const text = [
@@ -86,6 +135,39 @@ describe('parseStructuredRows — delimiter detection', () => {
 });
 
 describe('parseStructuredRows — column normalization', () => {
+  it('preserves compound amount labels, empty cells, and cells without headers', () => {
+    const result = parseStructuredRows([
+      'Date||Description||Foreign Amount||Billed Amount||',
+      '09/07/2025||Purchase||$40.72||3,504.27||||12345',
+    ].join('\n'));
+    const row = result?.rows[0];
+    expect(row?.cells.amount).toBe('3,504.27');
+    expect(row?.cells['foreign amount']).toBe('$40.72');
+    expect(row?.positionalCells).toEqual([
+      { header: 'Date', value: '09/07/2025' },
+      { header: 'Description', value: 'Purchase' },
+      { header: 'Foreign Amount', value: '$40.72' },
+      { header: 'Billed Amount', value: '3,504.27' },
+      { header: '', value: '' },
+      { header: undefined, value: '12345' },
+    ]);
+  });
+
+  it('keeps duplicate amount cells without choosing a winner and uses the next table header', () => {
+    const result = parseStructuredRows([
+      'Date||Description||Amount||Amount',
+      '09/07/2025||Purchase||40.72||3504.27',
+      'Date||Description||Debit||Credit',
+      '10/07/2025||Refund||||3504.27',
+    ].join('\n'));
+    expect(result?.rows[0].cells.amount).toBeUndefined();
+    expect(result?.rows[0].positionalCells.slice(2)).toEqual([
+      { header: 'Amount', value: '40.72' },
+      { header: 'Amount', value: '3504.27' },
+    ]);
+    expect(result?.rows[1].cells.credit).toBe('3504.27');
+    expect(result?.rows[1].positionalCells[2]).toEqual({ header: 'Debit', value: '' });
+  });
   it('normalizes "Txn Date" to "date"', () => {
     const text = 'Txn Date||Description||Debit||Credit||Balance\n01/01/2024||AMAZON||100||||900\n02/01/2024||FLIPKART||200||||700';
     const result = parseStructuredRows(text);
@@ -220,14 +302,14 @@ describe('determineTypeFromColumns', () => {
     expect(determineTypeFromColumns(cells, 220.00)).toBe('credit');
   });
 
-  it('returns debit when plain number in single amount column', () => {
+  it('does not infer a debit from a plain number in single amount column', () => {
     const cells = { debit: '', credit: '', amount: '1299.00', balance: '48701.00' };
-    expect(determineTypeFromColumns(cells, 1299.00)).toBe('debit');
+    expect(determineTypeFromColumns(cells, 1299.00)).toBeNull();
   });
 
-  it('returns null when both debit and credit have values', () => {
+  it('reports conflicting monetary columns', () => {
     const cells = { debit: '100.00', credit: '100.00', amount: '', balance: '1000.00' };
-    expect(determineTypeFromColumns(cells, 100.00)).toBeNull();
+    expect(determineTypeFromColumns(cells, 100.00)).toBe('conflict');
   });
 
   it('returns null when no columns match the amount', () => {

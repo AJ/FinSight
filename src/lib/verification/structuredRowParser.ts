@@ -1,4 +1,6 @@
+import { currencyScale, minorUnits } from '@/lib/currencyPrecision';
 import Papa from 'papaparse';
+import { parseMonetaryCell } from '@/lib/parsers/monetaryCell';
 import { matchConcept } from '@/lib/parsers/extraction/headerSynonyms';
 
 //
@@ -7,7 +9,9 @@ import { matchConcept } from '@/lib/parsers/extraction/headerSynonyms';
 
 export interface StructuredRow {
   readonly rowIndex: number;
+  readonly sourceLine?: number;
   readonly cells: Record<string, string>;
+  readonly positionalCells: readonly { header: string | undefined; value: string | undefined }[];
   readonly raw: string;
 }
 
@@ -35,12 +39,23 @@ const HEADER_KEYWORDS = new Set(['date', 'description', 'debit', 'credit', 'amou
 
 function normalizeColumnName(raw: string): string | null {
   const trimmed = raw.trim().toLowerCase();
+  const concept = matchConcept(trimmed);
+  if (concept === 'type') return 'type';
   for (const { canonical, pattern } of HEADER_PATTERNS) {
     if (pattern.test(trimmed)) return canonical;
   }
   // Use the same vocabulary as PDF column detection for compound headings.
-  const concept = matchConcept(trimmed);
   return concept === 'reference' ? 'ref' : concept;
+}
+
+function columnKey(header: string): string {
+  const normalized = normalizeColumnName(header);
+  const label = header.trim().toLowerCase();
+  // Header detection can recognize a phrase containing "amount", but the
+  // phrase alone does not establish that it is the transaction amount.
+  if (/^(?:billed amount|amount billed|amount \([a-z]{3}\))$/.test(label)) return 'amount';
+  if (normalized === 'amount' && !/^(?:amounts?|amt)$/.test(label)) return label;
+  return normalized ?? label;
 }
 
 //
@@ -91,25 +106,11 @@ function detectDelimiter(lines: string[]): { delimiter: string; consistency: num
 }
 
 //
-// CSV PARSING (papaparse for comma, split for || and tab)
+// CSV PARSING
 //
 
-function parseCsvText(text: string, delimiter: string): string[][] {
-  if (delimiter === ',') {
-    const result = Papa.parse<string[]>(text, { header: false, skipEmptyLines: true });
-    return result.data;
-  }
-  if (delimiter === '||') {
-    return text
-      .split('\n')
-      .filter(l => l.trim() && !l.trim().startsWith('--- PAGE BREAK'))
-      .map(line => line.split('||'));
-  }
-  // Tab
-  return text
-    .split('\n')
-    .filter(l => l.trim() && !l.trim().startsWith('--- PAGE BREAK'))
-    .map(line => line.split('\t'));
+function parseCsvText(text: string): string[][] {
+  return Papa.parse<string[]>(text, { header: false, skipEmptyLines: true }).data;
 }
 
 //
@@ -138,43 +139,56 @@ export function parseStructuredRows(rawText: string): StructuredParseResult | nu
   const detected = detectDelimiter(lines);
   if (!detected || detected.consistency < 0.5) return null;
 
-  const parsedLines = parseCsvText(rawText, detected.delimiter)
-    .filter(cells => cells.some(c => c.trim()));
+  // Delimited PDF rows use physical lines. Comma CSV records can span lines.
+  const parsedLines = detected.delimiter === ','
+    ? parseCsvText(rawText).map(cells => ({ cells, sourceLine: undefined }))
+    : rawText.split('\n').flatMap((line, index) =>
+      line.trim().startsWith('--- PAGE BREAK')
+        ? []
+        : [{ cells: line.split(detected.delimiter), sourceLine: index + 1 }]);
+  const records = parsedLines.filter(({ cells }) => cells.some(c => c.trim()));
 
   let headerIdx = -1;
   let canonicalHeaders: string[] = [];
+  let sourceHeaders: string[] = [];
 
-  for (let i = 0; i < parsedLines.length; i++) {
-    if (isHeaderRow(parsedLines[i])) {
+  for (let i = 0; i < records.length; i++) {
+    if (isHeaderRow(records[i].cells)) {
       headerIdx = i;
-      canonicalHeaders = parsedLines[i].map(
-        c => normalizeColumnName(c) ?? c.trim().toLowerCase()
-      );
+      sourceHeaders = records[i].cells;
+      canonicalHeaders = sourceHeaders.map(columnKey);
       break;
     }
   }
 
   if (headerIdx === -1) return null;
 
-  const dataRows = parsedLines.slice(headerIdx + 1)
-    .filter(cells => cells.some(c => c.trim()));
+  const dataRows = records.slice(headerIdx + 1);
 
   if (dataRows.length < 1) return null;
 
   const rows: StructuredRow[] = [];
   let activeHeaders = canonicalHeaders;
-  dataRows.forEach((cells, idx) => {
+  let activeSourceHeaders = sourceHeaders;
+  dataRows.forEach(({ cells, sourceLine }, idx) => {
     if (isHeaderRow(cells)) {
-      activeHeaders = cells.map(c => normalizeColumnName(c) ?? c.trim().toLowerCase());
+      activeSourceHeaders = cells;
+      activeHeaders = cells.map(columnKey);
       return;
     }
     const cellMap: Record<string, string> = {};
     for (let ci = 0; ci < activeHeaders.length; ci++) {
-      cellMap[activeHeaders[ci]] = (cells[ci] ?? '').trim();
+      const key = activeHeaders[ci];
+      if (activeHeaders.indexOf(key) === activeHeaders.lastIndexOf(key)) {
+        cellMap[key] = (cells[ci] ?? '').trim();
+      }
     }
     rows.push({
       rowIndex: idx,
+      ...(sourceLine === undefined ? {} : { sourceLine }),
       cells: cellMap,
+      positionalCells: Array.from({ length: Math.max(cells.length, activeSourceHeaders.length) },
+        (_, index) => ({ header: activeSourceHeaders[index], value: cells[index] })),
       raw: cells.join(detected.delimiter === '||' ? '||' : detected.delimiter),
     });
   });
@@ -187,43 +201,29 @@ export function parseStructuredRows(rawText: string): StructuredParseResult | nu
 //
 
 export function parseCellAmount(value: string): number {
-  const cleaned = value.trim();
-  if (!cleaned) return NaN;
+  const parsed = parseMonetaryCell(value.trim().replace(/\s*(?:cr|dr|credit|debit)$/i, ''));
+  return parsed.kind === 'value' ? parsed.value : NaN;
+}
 
-  const stripped = cleaned.replace(/^\+\s*/, '');
-  const noSuffix = stripped.replace(/\s*[Cc][Rr]\s*$/, '');
-  const noCommas = noSuffix.replace(/,/g, '');
-
-  const num = Number(noCommas);
-  return Number.isFinite(num) ? num : NaN;
+export function exactAmount(value: number, expected: number, code: string): boolean {
+  if (!Number.isFinite(value) || Math.abs(value) !== expected) return false;
+  const scale = currencyScale(code);
+  return minorUnits(expected, scale) / scale === expected;
 }
 
 export function determineTypeFromColumns(
-  cells: Record<string, string>,
-  amount: number,
-): 'debit' | 'credit' | null {
-  const debitVal = parseCellAmount(cells['debit'] ?? '');
-  const creditVal = parseCellAmount(cells['credit'] ?? '');
-  const amountVal = parseCellAmount(cells['amount'] ?? '');
-
-  // Case A: separate debit/credit columns
-  const debitMatches = !isNaN(debitVal) && Math.abs(debitVal - amount) < 0.01;
-  const creditMatches = !isNaN(creditVal) && Math.abs(creditVal - amount) < 0.01;
-
-  if (debitMatches && !creditMatches) return 'debit';
-  if (creditMatches && !debitMatches) return 'credit';
-  if (debitMatches && creditMatches) return null;
-
-  // Case B: single amount column
-  if (!isNaN(amountVal) && Math.abs(amountVal - amount) < 0.01) {
-    const raw = cells['amount'] ?? '';
-    if (/^\+\s*/.test(raw.trim())) return 'credit';
-    if (/\s*[Cc][Rr]\s*$/.test(raw.trim())) return 'credit';
-    const typeCol = cells['type'] ?? cells['cr_dr'] ?? '';
-    if (/cr|credit/i.test(typeCol)) return 'credit';
-    if (/dr|debit/i.test(typeCol)) return 'debit';
-    return 'debit';
+  cells: Record<string, string>, amount: number, code = 'INR',
+): 'debit' | 'credit' | 'conflict' | null {
+  const directions = new Set<'debit' | 'credit'>();
+  for (const key of ['debit', 'credit', 'amount'] as const) {
+    const raw = cells[key]?.trim();
+    if (!raw || !exactAmount(parseCellAmount(raw), amount, code)) continue;
+    if (key !== 'amount') directions.add(key);
+    if (/^(?:-|\()|(?:dr|debit)$/i.test(raw)) directions.add('debit');
+    if (/^\+|(?:cr|credit)$/i.test(raw)) directions.add('credit');
   }
-
-  return null;
+  const marker = cells.type?.trim();
+  if (/^(cr|credit)$/i.test(marker)) directions.add('credit');
+  if (/^(dr|debit)$/i.test(marker)) directions.add('debit');
+  return directions.size > 1 ? 'conflict' : directions.values().next().value ?? null;
 }
