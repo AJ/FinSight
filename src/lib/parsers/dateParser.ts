@@ -3,6 +3,8 @@
  * Returns a Date object or null if the string cannot be parsed.
  */
 
+import { calendarDateKey } from '@/lib/dateFormatter';
+
 const MONTH_MAP: Record<string, number> = {
   jan: 0,
   january: 0,
@@ -30,300 +32,309 @@ const MONTH_MAP: Record<string, number> = {
   december: 11,
 };
 
+interface DateParts { day: number; month: number; year: number }
 interface DatePattern {
   regex: RegExp;
-  extract: (
-    m: RegExpMatchArray,
-  ) => { day: number; month: number; year: number } | null;
+  extract: (m: RegExpMatchArray, order: 'DMY' | 'MDY') => DateParts;
 }
 
-/**
- * All patterns we recognise. They are tried in order; the first match wins.
- * Month in result is 0-based (JS Date convention).
- */
+const NUMERIC_DAY_MONTH_PATTERN = /^(\d{1,2})(?:[-/]|[ \t]+)(\d{1,2})(?:[-/]|[ \t]+)(\d{4}|\d{2})$/;
+const YEAR_FIRST_NUMERIC_PATTERN = /^(\d{4})(?:[-/.]|[ \t]+)(\d{1,2})(?:[-/.]|[ \t]+)(\d{1,2})$/;
+const DOTTED_NUMERIC_PATTERN = /^(\d{1,2})\.(\d{1,2})\.(\d{4}|\d{2})$/;
+const COMPACT_YEAR_FIRST_PATTERN = /^(\d{4})(\d{2})(\d{2})$/;
+
+// These complete-date definitions also supply the source-token scanner.
 const DATE_PATTERNS: DatePattern[] = [
-  // ISO: 2024-01-15 or 2024/01/15
   {
-    regex: /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})$/,
-    extract: (m) => ({ year: +m[1], month: +m[2] - 1, day: +m[3] }),
+    regex: YEAR_FIRST_NUMERIC_PATTERN,
+    extract: m => ({ year: +m[1], month: +m[2] - 1, day: +m[3] }),
   },
-  // DD-Mon-YYYY or DD Mon YYYY  (e.g. "15-Jan-2024", "15 Jan 2024")
   {
-    regex: /^(\d{1,2})[-/\s]([A-Za-z]{3,9})[-/\s,]*(\d{2,4})$/,
-    extract: (m) => {
-      const mo = MONTH_MAP[m[2].toLowerCase()];
-      if (mo === undefined) return null;
-      return { day: +m[1], month: mo, year: expandYear(+m[3]) };
+    regex: /^(\d{4})[-/. \t]+([A-Za-z]{3,9})[-/. \t]+(\d{1,2})$/,
+    extract: m => ({ year: +m[1], month: MONTH_MAP[m[2].toLowerCase()], day: +m[3] }),
+  },
+  {
+    regex: /^(\d{1,2})(?:st|nd|rd|th)?[-/. \t]+([A-Za-z]{3,9})[-/. \t,]*(\d{4}|\d{2})$/i,
+    extract: m => ({ day: +m[1], month: MONTH_MAP[m[2].toLowerCase()], year: expandYear(m[3]) }),
+  },
+  {
+    regex: /^([A-Za-z]{3,9})[-/. \t]+(\d{1,2})(?:st|nd|rd|th)?[-/. \t,]+(\d{4}|\d{2})$/i,
+    extract: m => ({ month: MONTH_MAP[m[1].toLowerCase()], day: +m[2], year: expandYear(m[3]) }),
+  },
+  {
+    regex: NUMERIC_DAY_MONTH_PATTERN,
+    extract: (m, order) => {
+      const a = +m[1], b = +m[2];
+      const monthFirst = b > 12 && a <= 12 || a <= 12 && b <= 12 && order === 'MDY';
+      return { day: monthFirst ? b : a, month: (monthFirst ? a : b) - 1, year: expandYear(m[3]) };
     },
   },
-  // Mon DD, YYYY  (e.g. "Jan 15, 2024", "January 15 2024")
   {
-    regex: /^([A-Za-z]{3,9})\s+(\d{1,2}),?\s*(\d{2,4})$/,
-    extract: (m) => {
-      const mo = MONTH_MAP[m[1].toLowerCase()];
-      if (mo === undefined) return null;
-      return { day: +m[2], month: mo, year: expandYear(+m[3]) };
-    },
+    // Dot-separated numeric dates retain their existing day-first interpretation.
+    regex: DOTTED_NUMERIC_PATTERN,
+    extract: m => ({ day: +m[1], month: +m[2] - 1, year: expandYear(m[3]) }),
   },
-  // DD/MM/YYYY or DD-MM-YYYY (most of the world)
   {
-    regex: /^(\d{1,2})[-/](\d{1,2})[-/](\d{4})$/,
-    extract: (m) => ({ day: +m[1], month: +m[2] - 1, year: +m[3] }),
-  },
-  // DD/MM/YY or DD-MM-YY
-  {
-    regex: /^(\d{1,2})[-/](\d{1,2})[-/](\d{2})$/,
-    extract: (m) => ({ day: +m[1], month: +m[2] - 1, year: expandYear(+m[3]) }),
-  },
-  // MM/DD/YYYY (US) — handled as ambiguous, see disambiguation below
-  // YYYY.MM.DD (some European)
-  {
-    regex: /^(\d{4})\.(\d{1,2})\.(\d{1,2})$/,
-    extract: (m) => ({ year: +m[1], month: +m[2] - 1, day: +m[3] }),
-  },
-  // DD.MM.YYYY (German/Swiss/Russian etc.)
-  {
-    regex: /^(\d{1,2})\.(\d{1,2})\.(\d{4})$/,
-    extract: (m) => ({ day: +m[1], month: +m[2] - 1, year: +m[3] }),
-  },
-  // DD.MM.YY
-  {
-    regex: /^(\d{1,2})\.(\d{1,2})\.(\d{2})$/,
-    extract: (m) => ({ day: +m[1], month: +m[2] - 1, year: expandYear(+m[3]) }),
-  },
-  // YYYYMMDD (compact)
-  {
-    regex: /^(\d{4})(\d{2})(\d{2})$/,
-    extract: (m) => ({ year: +m[1], month: +m[2] - 1, day: +m[3] }),
+    regex: COMPACT_YEAR_FIRST_PATTERN,
+    extract: m => ({ year: +m[1], month: +m[2] - 1, day: +m[3] }),
   },
 ];
 
-function expandYear(y: number): number {
-  if (y >= 100) return y;
-  return y < 50 ? 2000 + y : 1900 + y;
+function expandYear(text: string): number {
+  const year = Number(text);
+  return text.length === 4 ? year : year < 50 ? 2000 + year : 1900 + year;
 }
 
-/**
- * Parse a single date string into a Date object.
- * Tries all known patterns. Returns null on failure.
- */
-export function parseDate(raw: string, preferredOrder: "DMY" | "MDY" = "DMY"): Date | null {
+function calendarDate({ day, month, year }: DateParts): Date | null {
+  if (![day, month, year].every(Number.isInteger) || month < 0 || month > 11 ||
+      day < 1 || day > 31 || year < 1990 || year > 2100) return null;
+  const date = new Date(year, month, day);
+  return date.getFullYear() === year && date.getMonth() === month && date.getDate() === day ? date : null;
+}
+
+const ISO_TIMESTAMP = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?(?:Z|[+-](\d{2}):?(\d{2}))?$/i;
+
+function parseTimestamp(match: RegExpMatchArray): Date | null {
+  if (!calendarDate({ year: +match[1], month: +match[2] - 1, day: +match[3] })) return null;
+  const hour = +match[4], minute = +match[5], second = +(match[6] ?? 0);
+  if (hour > 24 || minute > 59 || second > 59 ||
+      hour === 24 && (minute !== 0 || second !== 0 || Number(match[7] ?? 0) !== 0) ||
+      +(match[8] ?? 0) > 23 || +(match[9] ?? 0) > 59) return null;
+  // Never use string conversion to discover formats: only validated standard ISO reaches here.
+  const date = new Date(match[0].toUpperCase());
+  return Number.isFinite(date.getTime()) ? date : null;
+}
+
+/** Parse an explicit complete date. Unrecognized input is not guessed. */
+export function parseDate(raw: string, preferredOrder: 'DMY' | 'MDY' = 'DMY'): Date | null {
   if (!raw) return null;
-
-  // Clean up common noise
   let cleaned = raw.trim();
-  // Remove day-of-week prefixes: "Mon, ", "Monday "
-  cleaned = cleaned.replace(
-    /^(Mon|Tue|Wed|Thu|Fri|Sat|Sun)[a-z]*[,.]?\s*/i,
-    "",
-  );
-  // Remove trailing time components that sometimes appear
-  cleaned = cleaned.replace(
-    /\s+\d{1,2}:\d{2}(:\d{2})?\s*(AM|PM|am|pm)?.*$/,
-    "",
-  );
-  // Remove ordinal suffixes (1st, 2nd, 3rd, 4th...)
-  cleaned = cleaned.replace(/(\d)(st|nd|rd|th)\b/gi, "$1");
-
-  // Disambiguate numeric dates like 01/02/2024 using preferred order.
-  const ambiguousNumeric = cleaned.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{2,4})$/);
-  if (ambiguousNumeric) {
-    const a = +ambiguousNumeric[1];
-    const b = +ambiguousNumeric[2];
-    const year = expandYear(+ambiguousNumeric[3]);
-
-    const makeDate = (day: number, monthOneBased: number): Date | null => {
-      const month = monthOneBased - 1;
-      if (month < 0 || month > 11) return null;
-      if (day < 1 || day > 31) return null;
-      if (year < 1990 || year > 2100) return null;
-
-      const d = new Date(year, month, day);
-      if (d.getFullYear() === year && d.getMonth() === month && d.getDate() === day) {
-        return d;
-      }
-      return null;
-    };
-
-    // Unambiguous first (e.g., 13/02/2024 or 02/13/2024)
-    if (a > 12 && b <= 12) {
-      const dmy = makeDate(a, b);
-      if (dmy) return dmy;
-    }
-    if (b > 12 && a <= 12) {
-      const mdy = makeDate(b, a);
-      if (mdy) return mdy;
-    }
-
-    // Ambiguous (both <= 12): apply detected date order.
-    // When both values <= 12, the day is always valid for any month (min 28 days),
-    // so the detected interpretation always succeeds — no alternate needed.
-    if (a <= 12 && b <= 12) {
-      return preferredOrder === "MDY" ? makeDate(b, a) : makeDate(a, b);
-    }
+  const timestamp = cleaned.match(ISO_TIMESTAMP);
+  if (timestamp) return parseTimestamp(timestamp);
+  cleaned = cleaned.replace(/^(?:Mon(?:day)?|Tue(?:s(?:day)?)?|Wed(?:nesday)?|Thu(?:rs(?:day)?)?|Fri(?:day)?|Sat(?:urday)?|Sun(?:day)?)\b[,.]?\s*/i, '');
+  // Printed non-ISO rows keep calendar-day semantics, without accepting arbitrary trailing prose.
+  const clock = cleaned.match(/\s+(\d{1,2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?\s*(AM|PM)?(?:\s*(?:IST|(?:GMT|UTC)(?:[+-](\d{2}):?(\d{2}))?|[+-](\d{2}):?(\d{2})))?$/i);
+  if (clock) {
+    const zoneHour = Number(clock[5] ?? clock[7] ?? 0);
+    const zoneMinute = Number(clock[6] ?? clock[8] ?? 0);
+    if (+clock[1] > (clock[4] ? 12 : 23) || clock[4] && +clock[1] < 1 ||
+        +clock[2] > 59 || +(clock[3] ?? 0) > 59 || zoneHour > 23 || zoneMinute > 59) return null;
+    cleaned = cleaned.slice(0, clock.index).trimEnd();
   }
-
-  let anyPatternMatched = false;
-
   for (const pattern of DATE_PATTERNS) {
     const match = cleaned.match(pattern.regex);
-    if (!match) continue;
-
-    anyPatternMatched = true;
-    const parts = pattern.extract(match);
-    if (!parts) continue;
-
-    const { day, month, year } = parts;
-
-    // Validate ranges
-    if (month < 0 || month > 11) continue;
-    if (day < 1 || day > 31) continue;
-    if (year < 1990 || year > 2100) continue;
-
-    const d = new Date(year, month, day);
-    // Verify the date didn't overflow (e.g. Feb 30)
-    if (
-      d.getFullYear() === year &&
-      d.getMonth() === month &&
-      d.getDate() === day
-    ) {
-      return d;
-    }
+    if (match) return calendarDate(pattern.extract(match, preferredOrder));
   }
-
-  // If any pattern matched but all rejected the date, don't let the native
-  // fallback re-accept it — the native constructor silently rolls over
-  // invalid dates (e.g. "30 Feb 2024" → Feb 29, "2024-02-30" → Mar 1).
-  if (anyPatternMatched) return null;
-
-  // Last-resort: try native Date constructor for formats no pattern covers
-  // (e.g. "2024-Jan-15"). Only reached if no pattern's regex matched at all.
-  const native = new Date(cleaned);
-  if (
-    !isNaN(native.getTime()) &&
-    native.getFullYear() >= 1990 &&
-    native.getFullYear() <= 2100
-  ) {
-    return native;
-  }
-
   return null;
 }
 
-/**
- * Extract a Date from a string that may contain other text.
- * E.g. "Transaction on 15/01/2024 at 14:30" → Date(2024, 0, 15)
- */
-export function extractDateFromText(text: string): Date | null {
-  if (!text) return null;
+// Use the field grammar for embedded dates. Try every start position, including
+// the date after a row number or a time. A rejected match cannot hide it.
+const monthNames = Object.keys(MONTH_MAP).sort((a, b) => b.length - a.length).join('|');
+const tokenSource = [ISO_TIMESTAMP, ...DATE_PATTERNS.map(p => p.regex)]
+  .map(pattern => pattern.source.slice(1, -1).replace(/\[A-Za-z\]\{3,9\}/g, '(?:' + monthNames + ')'))
+  .join('|');
+const tokenStart = new RegExp('(?=(' + tokenSource + '))', 'gi');
+const identifier = /[\p{L}\p{N}_]/u;
 
-  // Try the string itself first
-  const direct = parseDate(text);
-  if (direct) return direct;
+interface DateToken { start: number; end: number; text: string }
 
-  // Try to find a date substring using common patterns
-  const dateRegexes = [
-    /\d{4}[-/]\d{1,2}[-/]\d{1,2}/, // YYYY-MM-DD
-    /\d{1,2}[-/]\d{1,2}[-/]\d{4}/, // DD/MM/YYYY
-    /\d{1,2}[-/]\d{1,2}[-/]\d{2}(?!\d)/, // DD/MM/YY
-    /\d{1,2}[-/\s][A-Za-z]{3,9}[-/\s,]*\d{2,4}/, // DD-Mon-YYYY
-    /[A-Za-z]{3,9}\s+\d{1,2},?\s*\d{2,4}/, // Mon DD, YYYY
-    /\d{1,2}\.\d{1,2}\.\d{2,4}/, // DD.MM.YYYY
-  ];
-
-  for (const re of dateRegexes) {
-    const match = text.match(re);
-    if (match) {
-      const result = parseDate(match[0]);
-      if (result) return result;
-    }
-  }
-
-  return null;
+export interface AmbiguousNumericDateToken extends DateToken {
+  dmy: string;
+  mdy: string;
 }
 
-/**
- * Extract EVERY date token in `text` (not just the first), each parsed under `preferredOrder`.
- * Used by verification to answer "does this transaction's date appear in the text?" — matching
- * the original "appears anywhere" semantics, including lines that carry both a value date and a
- * posting date (where a first-token-only match would miss).
- */
-export function extractAllDatesFromText(
-  text: string,
-  preferredOrder: "DMY" | "MDY" = "DMY"
-): Date[] {
-  if (!text) return [];
-  const results: Date[] = [];
+function* scanDateTokens(text: string): Generator<DateToken> {
+  let through = 0;
+  for (const match of text.matchAll(tokenStart)) {
+    const start = match.index;
+    if (start < through || identifier.test(text[start - 1] ?? '')) continue;
+    const value = match[1];
+    const end = start + value.length;
+    if (identifier.test(text[end] ?? '')) continue;
+    // In "1 15 07 2025", the first three numbers also resemble a short
+    // date. Prefer the adjacent full year over making 07 the year 2007.
+    const spaced = value.match(/^\d+[ \t]+(\d{1,2}[ \t]+\d{1,2})$/);
+    if (spaced) {
+      const trailingYear = text.slice(end).match(/^[ \t]+(\d{4})\b/);
+      if (trailingYear && parseDate(spaced[1] + ' ' + trailingYear[1])) continue;
+    }
+    if (/[-/.]/.test(text[start - 1] ?? '') && identifier.test(text[start - 2] ?? '')) continue;
 
-  const direct = parseDate(text, preferredOrder);
-  if (direct) results.push(direct);
+    // An attached hyphen is a range only if both endpoints are complete.
+    // Read the neighbour directly instead of searching all dates in the file.
+    if (/[-/.]/.test(text[end] ?? '') && identifier.test(text[end + 1] ?? '')) {
+      if (text[end] !== '-' || !parseDate(value)) continue;
+      const next = rangeEnd(text, end + 1);
+      if (!next) continue;
+      yield { start, end, text: value };
+      yield next;
+      through = next.end;
+      continue;
+    }
+    through = end;
+    yield { start, end, text: value };
+  }
+}
 
-  const dateRegexes = [
-    /\d{4}[-/]\d{1,2}[-/]\d{1,2}/,             // YYYY-MM-DD
-    /\d{1,2}[-/]\d{1,2}[-/]\d{4}/,             // DD/MM/YYYY
-    /\d{1,2}[-/]\d{1,2}[-/]\d{2}(?!\d)/,       // DD/MM/YY
-    /\d{1,2}[-/\s][A-Za-z]{3,9}[-/\s,]*\d{2,4}/, // DD-Mon-YYYY
-    /[A-Za-z]{3,9}\s+\d{1,2},?\s*\d{2,4}/,     // Mon DD, YYYY
-    /\d{1,2}\.\d{1,2}\.\d{2,4}/,               // DD.MM.YYYY
-  ];
+const endpoint = new RegExp(tokenSource, 'iy');
+function rangeEnd(text: string, start: number): DateToken | undefined {
+  endpoint.lastIndex = start;
+  const value = endpoint.exec(text)?.[0];
+  if (!value || !parseDate(value)) return;
+  const end = start + value.length;
+  if (identifier.test(text[end] ?? '') ||
+      (/[-/.]/.test(text[end] ?? '') && identifier.test(text[end + 1] ?? ''))) return;
+  return { start, end, text: value };
+}
 
-  for (const re of dateRegexes) {
-    const global = new RegExp(re.source, re.flags.includes("g") ? re.flags : re.flags + "g");
-    let m: RegExpExecArray | null;
-    while ((m = global.exec(text)) !== null) {
-      const parsed = parseDate(m[0], preferredOrder);
-      if (parsed) results.push(parsed);
+/** Identify complete numeric dates with two valid readings while retaining their source positions. */
+export function findAmbiguousNumericDateTokens(text: string): AmbiguousNumericDateToken[] {
+  const results: AmbiguousNumericDateToken[] = [];
+  for (const token of scanDateTokens(text)) {
+    if (!NUMERIC_DAY_MONTH_PATTERN.test(token.text)) continue;
+    const dmy = parseDate(token.text, 'DMY');
+    const mdy = parseDate(token.text, 'MDY');
+    if (dmy && mdy && dmy.getTime() !== mdy.getTime()) {
+      results.push({ ...token, dmy: calendarDateKey(dmy), mdy: calendarDateKey(mdy) });
     }
   }
   return results;
 }
 
-/**
- * Given a batch of date strings, detect whether the format is DD/MM or MM/DD.
- * Useful for disambiguating numeric-only dates.
- * Returns 'DMY' or 'MDY'.
- */
-export function detectDateOrder(dateStrings: string[]): "DMY" | "MDY" {
-  let dmyScore = 0;
-  let mdyScore = 0;
-
-  for (const ds of dateStrings) {
-    const match = ds.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{2,4})$/);
-    if (!match) continue;
-
-    const a = parseInt(match[1], 10);
-    const b = parseInt(match[2], 10);
-
-    // If a > 12, it MUST be a day → DMY
-    if (a > 12 && a <= 31) dmyScore += 5;
-    // If b > 12, it MUST be a day → MDY
-    if (b > 12 && b <= 31) mdyScore += 5;
+export function extractDateFromText(text: string): Date | null {
+  if (!text) return null;
+  const direct = parseDate(text);
+  if (direct) return direct;
+  for (const token of scanDateTokens(text)) {
+    const date = parseDate(token.text);
+    if (date) return date;
   }
+  return null;
+}
 
-  // Default to DMY (used by most of the world)
-  return mdyScore > dmyScore ? "MDY" : "DMY";
+/** Pass statement evidence when a match must be independently supported.
+ * Plain order arguments remain available for callers comparing possible readings. */
+export function extractAllDatesFromText(
+  text: string, order: 'DMY' | 'MDY' | StatementDateOrderEvidence = 'DMY',
+): Date[] {
+  if (!text) return [];
+  const preferred = typeof order === 'string' ? order : order.kind === 'determined' ? order.order : 'DMY';
+  const results: Date[] = [];
+  for (const token of scanDateTokens(text)) {
+    if (typeof order !== 'string' && ambiguousDayMonth(token.text, order)) continue;
+    const date = parseDate(token.text, preferred);
+    if (date) results.push(date);
+  }
+  return results;
+}
+
+function ambiguousDayMonth(token: string, evidence: StatementDateOrderEvidence): boolean {
+  const dotted = token.match(DOTTED_NUMERIC_PATTERN);
+  const numeric = dotted ?? token.match(NUMERIC_DAY_MONTH_PATTERN);
+  if (!numeric || (dotted ? evidence.dottedDayFirst : evidence.kind === 'determined')) return false;
+  const first = +numeric[1], second = +numeric[2];
+  return first !== second && first <= 12 && second <= 12;
+}
+
+interface DateOrderExample {
+  readonly source: string;
+  readonly normalized: string;
+}
+
+export type StatementDateOrderEvidence = { readonly dottedDayFirst?: true } & (
+  | { readonly kind: 'determined'; readonly order: 'DMY' | 'MDY'; readonly example: DateOrderExample }
+  | { readonly kind: 'unknown'; readonly reason: 'no_usable_numeric_dates' | 'ambiguous_numeric_dates' }
+  | { readonly kind: 'conflicting'; readonly dmyExample: DateOrderExample; readonly mdyExample: DateOrderExample }
+);
+
+/** Optional extraction metadata; never substitute the interpreted date for missing source text. */
+export function readSourceDateText(value: unknown): string | undefined {
+  return typeof value === 'string' && value.trim() && value.length <= 160 ? value.trim() : undefined;
+}
+
+/** This assesses interpretation only, not whether the model copied the correct source cell. */
+export function isDateInterpretationUncertain(raw: unknown, evidence: StatementDateOrderEvidence): boolean {
+  const source = readSourceDateText(raw);
+  if (!source) return true;
+  // The copied cell can contain text around the date. Keep the raw evidence,
+  // but assess one complete date token. Multiple tokens leave the date's role unclear.
+  const [candidate, other] = scanDateTokens(source);
+  if (!candidate || other) return true;
+  const token = candidate.text;
+  const parsed = parseDate(token);
+  if (!parsed) return true;
+  // Year-first numeric source may still have two viable month/day positions.
+  const yearFirst = token.match(YEAR_FIRST_NUMERIC_PATTERN) ?? token.match(COMPACT_YEAR_FIRST_PATTERN);
+  if (yearFirst) {
+    const reversed = calendarDate({ year: +yearFirst[1], month: +yearFirst[3] - 1, day: +yearFirst[2] });
+    return reversed !== null && calendarDateKey(reversed) !== calendarDateKey(parsed);
+  }
+  return ambiguousDayMonth(token, evidence);
+}
+
+/** Infer numeric order from source values, without assuming a default or counting votes. */
+export function identifyStatementDateOrder(text: string): StatementDateOrderEvidence {
+  let dmyExample: DateOrderExample | undefined;
+  let mdyExample: DateOrderExample | undefined;
+  let ambiguous = false;
+  let dottedDayFirst = false;
+  let dottedMonthFirst = false;
+  for (const token of scanDateTokens(text)) {
+    // A clear dotted day can support another dotted date only. A competing
+    // month-first example removes that support regardless of source order.
+    const dotted = token.text.match(DOTTED_NUMERIC_PATTERN);
+    if (dotted) {
+      const year = expandYear(dotted[3]);
+      if (+dotted[1] > 12 && parseDate(token.text)) dottedDayFirst = true;
+      if (+dotted[2] > 12 && calendarDate({ day: +dotted[2], month: +dotted[1] - 1, year })) dottedMonthFirst = true;
+      continue;
+    }
+    const match = token.text.match(NUMERIC_DAY_MONTH_PATTERN);
+    if (!match) continue;
+    const date = parseDate(token.text);
+    if (!date) continue;
+    const first = Number(match[1]), second = Number(match[2]);
+    if (first > 12) dmyExample ??= { source: token.text.replace(/[ \t]+/g, ' '), normalized: calendarDateKey(date) };
+    else if (second > 12) mdyExample ??= { source: token.text.replace(/[ \t]+/g, ' '), normalized: calendarDateKey(date) };
+    else ambiguous = true;
+  }
+  const dotted = dottedDayFirst && !dottedMonthFirst ? { dottedDayFirst: true as const } : {};
+  if (dmyExample && mdyExample) return { ...dotted, kind: 'conflicting', dmyExample, mdyExample };
+  if (dmyExample) return { ...dotted, kind: 'determined', order: 'DMY', example: dmyExample };
+  if (mdyExample) return { ...dotted, kind: 'determined', order: 'MDY', example: mdyExample };
+  return { ...dotted, kind: 'unknown', reason: ambiguous ? 'ambiguous_numeric_dates' : 'no_usable_numeric_dates' };
 }
 
 /**
- * Handle Excel serial date numbers (days since 1900-01-01 with the Lotus 1-2-3 bug).
+ * Decode Excel's numeric calendar dates using the workbook's date system.
+ * Fractional time is omitted, as for printed non-ISO dates with a clock suffix.
  */
-export function excelSerialToDate(serial: number): Date | null {
-  if (serial < 1 || serial > 100000) return null;
-  // Excel epoch is Jan 1, 1900, but it thinks 1900 was a leap year (Lotus bug).
-  // Day 1 = Jan 1, 1900; Day 60 = Feb 29, 1900 (doesn't exist). Day 61 = Mar 1, 1900.
-  const epoch = new Date(1899, 11, 30); // Dec 30, 1899
-  const d = new Date(epoch.getTime() + serial * 86400000);
-  if (d.getFullYear() < 1990 || d.getFullYear() > 2100) return null;
-  return d;
+export function excelSerialToDate(serial: number, date1904 = false): Date | null {
+  if (!Number.isFinite(serial) || serial < 1 || serial > 100000) return null;
+  // Modern 1900-system serials include Excel's fictitious 29 February 1900.
+  // The 1904-system offset is 1,462 days; dates before 1990 remain unsupported.
+  const days = Math.floor(serial) + (date1904 ? 1462 : 0);
+  // Decode without a local historical offset, then reuse calendar validation.
+  // Adding elapsed milliseconds to a local 1899 epoch can shift the printed day
+  // when the current offset differs (DST or an international-date-line change).
+  const decoded = new Date(Date.UTC(1899, 11, 30 + days));
+  return calendarDate({ year: decoded.getUTCFullYear(), month: decoded.getUTCMonth(), day: decoded.getUTCDate() });
 }
 
-// "Does this text look like a date?" — single source of truth for the parser pipeline
-// (moved from datePatterns.ts, now deleted). Shared by rowBuilder and tableDetector.
-const DATE_DIGIT_SEP = /\d{1,2}[\/\-.]\d{1,2}/;
-export const DATE_MONTH_SEP = /\d{1,2}[\/\-\s.](?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)/i;
+// PDF statements may print a day and month without a year. Dotted pairs
+// are indistinguishable from amounts, so require a year for dotted numbers.
+export const DATE_MONTH_SEP = new RegExp('\\b\\d{1,2}[-/ .\\t](?:' + monthNames + ')\\b', 'i');
+
+const yearlessNamedDate = new RegExp('^' + DATE_MONTH_SEP.source + '$', 'i');
 
 export function isDateLike(text: string): boolean {
-  return DATE_DIGIT_SEP.test(text) || DATE_MONTH_SEP.test(text);
+  if (extractDateFromText(text)) return true;
+  const partial = text.trim();
+  if (!/^\d{1,2}[-/]\d{1,2}$/.test(partial) &&
+      !yearlessNamedDate.test(partial)) return false;
+  // A leap year allows 29 February without assuming the transaction's year.
+  return parseDate(partial + '/2000') !== null;
 }
 
 /**
