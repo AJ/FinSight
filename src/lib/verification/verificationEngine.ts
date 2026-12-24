@@ -61,6 +61,8 @@ export interface VerificationReport {
     computed?: number
     fromStatement?: number
     difference?: number
+    currency?: string
+    unavailableReason?: 'missing' | 'currency' | 'precision'
   }
   ccAggregate?: {
     statementTotals: {
@@ -90,7 +92,6 @@ export interface VerificationReport {
 // CONFIGURATION
 //
 
-const AMOUNT_TOLERANCE = 1 // One major unit of the statement currency.
 const MAX_CONTRADICTION_SCORE = 74    // Compatibility with older diagnostic scores
 
 
@@ -581,14 +582,16 @@ function makeVerifiedTransaction(
 function postingTotals(rows: Transaction[], meta: StatementMeta) {
   const currency = meta.currency ?? rows[0]?.localCurrency.code ?? 'INR';
   const scale = currencyScale(currency);
-  let debits = 0, credits = 0, valid = true;
+  let debits = 0, credits = 0;
+  let issue: 'currency' | 'precision' | undefined;
   for (const row of rows) {
     const units = minorUnits(row.amount, scale);
-    if (row.localCurrency.code !== currency || units / scale !== row.amount) valid = false;
+    if (row.localCurrency.code !== currency) issue = 'currency';
+    else if (!Number.isFinite(row.amount) || units / scale !== row.amount) issue ??= 'precision';
     if (row.type === 'debit') debits += units;
     else credits += units;
   }
-  return { currency, scale, debits, credits, valid };
+  return { currency, scale, debits, credits, issue };
 }
 
 function reconcile(
@@ -597,15 +600,17 @@ function reconcile(
   const { scale, credits, debits } = totals;
   const opening = meta.kind === 'bank' ? meta.openingBalance : meta.previousBalance;
   const closing = meta.kind === 'bank' ? meta.closingBalance : meta.totalDue;
-  if (!totals.valid || opening == null || closing == null ||
-      minorUnits(opening, scale) / scale !== opening || minorUnits(closing, scale) / scale !== closing) {
-    return { passed: false };
+  const { currency, issue } = totals;
+  if (issue) return { passed: false, currency, unavailableReason: issue };
+  if (opening == null || closing == null) return { passed: false, currency, unavailableReason: 'missing' };
+  if (![opening, closing].every(value => Number.isFinite(value) && minorUnits(value, scale) / scale === value)) {
+    return { passed: false, currency, unavailableReason: 'precision' };
   }
   const computed = minorUnits(opening, scale) + (meta.kind === 'bank' ? credits - debits : debits - credits);
   const difference = Math.abs(computed - minorUnits(closing, scale));
   debugLog({ file: 'lib/verification/verificationEngine.ts', method: 'reconcile', sensitive: true },
     'verification: statement reconciliation', { opening, closing, debits: debits / scale, credits: credits / scale });
-  return { passed: difference <= AMOUNT_TOLERANCE * scale, computed: computed / scale,
+  return { passed: difference === 0, currency, computed: computed / scale,
     fromStatement: closing, difference: difference / scale };
 }
 
@@ -624,8 +629,8 @@ function statementDebitTotal(meta: Extract<StatementMeta, { kind: 'credit_card' 
   if (charges === 0) return { amount: meta.purchasesAndCharges };
   if (meta.previousBalance != null && meta.paymentsReceived != null && meta.totalDue != null) {
     const delta = units(meta.previousBalance) + purchases - units(meta.paymentsReceived) - units(meta.totalDue);
-    const included = Math.abs(delta) <= AMOUNT_TOLERANCE * scale;
-    const additional = Math.abs(delta + charges) <= AMOUNT_TOLERANCE * scale;
+    const included = delta === 0;
+    const additional = delta + charges === 0;
     if (included !== additional) return { amount: (included ? purchases : purchases + charges) / scale };
   }
   return { issue: 'Cannot determine whether the summary charges are included in Purchases & Charges. The debit-total comparison is unconfirmed.' };
@@ -649,11 +654,13 @@ function buildCCAggregate(
   const totalPayments = sumBySubType(transactions, 'credit', ['debt']);
 
   // Statement-side sums (full debit/credit stacks)
-  const comparable = totals.valid && [meta.purchasesAndCharges, meta.interestCharged, meta.lateFee,
+  const comparable = !totals.issue && [meta.purchasesAndCharges, meta.interestCharged, meta.lateFee,
     meta.otherCharges, meta.paymentsReceived, meta.previousBalance, meta.totalDue]
     .every(value => value == null || minorUnits(value, scale) / scale === value);
   const debitSummary = comparable ? statementDebitTotal(meta, scale)
-    : { issue: 'Check billed currencies and decimal places before comparing statement totals.' };
+    : { issue: totals.issue === 'currency'
+      ? 'Transaction totals cannot combine different billed currencies.'
+      : 'Transaction or summary amounts exceed the precision of the billed currency.' };
   const statementDebits = debitSummary.amount;
   // paymentsReceived is the summary's combined Payments/Credits figure.
   // Cashback and refunds already belong to that total; never add them again.

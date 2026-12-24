@@ -259,7 +259,7 @@ describe('verifyStatement — reconciliation', () => {
     ];
     const result = verifyStatement('text', txns, { kind: 'bank', openingBalance: 50000, closingBalance: 100000 });
     expect(result.reconciliation.passed).toBe(false);
-    expect(result.reconciliation.difference).toBeGreaterThan(1.0);
+    expect(result.reconciliation.difference).toBe(49000);
   });
 
   it('returns not passed when balances are missing', () => {
@@ -286,7 +286,7 @@ describe('CC aggregate checks via verifyStatement', () => {
     });
     expect(result.rejected).toHaveLength(2);
     expect(result.ccAggregate!.statementTotals.passed).toBe(true);
-    expect(result.reconciliation.difference).toBeLessThanOrEqual(1.0);
+    expect(result.reconciliation.difference).toBe(0);
     expect(result.ccAggregate!.statementTotals.passed && result.ccAggregate!.transactionSums.passed).toBe(true);
   });
 
@@ -434,13 +434,13 @@ describe('validateBankCrossSection', () => {
     expect(warnings).toEqual([]);
   });
 
-  it('passes within 1.0 tolerance', () => {
+  it('warns even for half a currency unit', () => {
     // opening(50000) + credit(1000) = 51000, closing=50999.50 → diff=0.50
     const warnings = validateBankCrossSection(
       { openingBalance: 50000, closingBalance: 50999.50, statementDate: '2024-01-31', statementPeriodStart: null, statementPeriodEnd: null } as BankSummary,
       [{ amount: 1000, type: 'credit' }] as ExtractedTransaction[],
     );
-    expect(warnings).toEqual([]);
+    expect(warnings).toHaveLength(1);
   });
 });
 

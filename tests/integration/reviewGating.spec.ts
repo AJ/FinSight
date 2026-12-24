@@ -1,5 +1,7 @@
 import { test, expect, type BrowserContext } from '@playwright/test';
 import { setupTestContext } from '../e2e/helpers/e2eHelpers';
+import { expectImportDashboard } from '../e2e/helpers/importContracts';
+import { getReviewSessionTransactions, getTransactionsFromStorage } from '../utils/storageHelpers';
 
 /**
  * Comprehensive review-page gating suite.
@@ -54,6 +56,8 @@ function seedReviewSession(
   opts: { statementType?: string } = {},
 ) {
   return context.addInitScript(({ txns, statementType }) => {
+    if (sessionStorage.getItem('review-gating-seeded')) return;
+    sessionStorage.setItem('review-gating-seeded', 'true');
     window.sessionStorage.setItem('review-session-v1', JSON.stringify({
       transactions: txns,
       // Inline the currency literal — addInitScript serializes this function to the
@@ -71,12 +75,17 @@ function seedReviewSession(
 // Open the edit dialog for the row matching `descriptionText` and wait for it.
 async function openEditFor(page: import('@playwright/test').Page, descriptionText: string) {
   const row = page.locator('tr').filter({ hasText: descriptionText });
-  await row.locator('button').first().click();
+  await row.getByRole('cell').last().getByRole('button').nth(-2).click();
   await expect(page.getByRole('heading', { name: 'Edit Transaction' })).toBeVisible({ timeout: 5000 });
 }
 
 const confirmBtn = (page: import('@playwright/test').Page) =>
   page.getByRole('button', { name: /confirm.*import/i });
+
+async function expectStorageSaveError(page: import('@playwright/test').Page) {
+  await expect(page.getByText('The statement was not fully saved due to a browser error. Its storage limit may have been reached.', { exact: true })).toBeVisible();
+  await expect(page.getByText('Some transactions may already have been saved. Check Transactions before retrying to avoid duplicates.', { exact: true })).toBeVisible();
+}
 
 // The row's status indicator (Actions column). It is a non-button span whose aria-label
 // begins "Review issues — " and then lists every reason's label + hint. Asserting on a
@@ -88,6 +97,251 @@ const reasonIndicator = (page: import('@playwright/test').Page, label: string) =
 // ===========================================================================
 // Clean import — no reasons anywhere
 // ===========================================================================
+for (const sourceType of ['bank', 'credit_card'] as const) {
+  for (const revert of [false, true]) {
+    test(`review category learning survives refresh: ${sourceType}, reverted=${revert}`, async ({ context, page }) => {
+      await setupTestContext(context);
+      await page.goto('/');
+      await page.evaluate((source) => {
+        sessionStorage.setItem('review-session-v1', JSON.stringify({
+          transactions: [{
+            id: 'review-rule-correction', date: '2025-01-15', description: 'Corner Cafe',
+            merchant: 'Corner Cafe', amount: 250, type: 'debit', transactionSubType: 'purchase',
+            category: 'shopping', categorizedBy: 'ai', sourceType: source, sourceLine: 12,
+            llmConfidence: 0.95, categoryConfidence: 0.95, reviewReasons: [],
+            localCurrency: { code: 'INR', symbol: '₹', name: 'Indian Rupee' },
+          }],
+          currency: { code: 'INR', symbol: '₹', name: 'Indian Rupee' },
+          format: 'csv', statementType: source, fileName: 'review.csv',
+          parseDate: '2025-01-15', warnings: [],
+        }));
+      }, sourceType);
+      await page.goto('/review');
+
+      // Cancelled dialog changes must never enter the accepted review or teach a rule.
+      await openEditFor(page, 'Corner Cafe');
+      await page.locator('#edit-category').selectOption('dining');
+      await page.getByRole('button', { name: 'Cancel', exact: true }).click();
+      expect(await page.evaluate(() => JSON.parse(sessionStorage.getItem('review-session-v1')!).transactions[0].category)).toBe('shopping');
+
+      await openEditFor(page, 'Corner Cafe');
+      await page.locator('#edit-category').selectOption('dining');
+      await page.getByLabel('Description', { exact: true }).fill('Corrected cafe narration');
+      await page.getByRole('button', { name: 'Save', exact: true }).click();
+      await expect.poll(() => page.evaluate(() => JSON.parse(sessionStorage.getItem('review-session-v1')!).transactions[0].category)).toBe('dining');
+      await page.reload();
+      await expect(confirmBtn(page)).toBeEnabled();
+      await openEditFor(page, 'Corner Cafe');
+      await expect(page.getByLabel('Description', { exact: true })).toHaveValue('Corrected cafe narration');
+      await expect(page.locator('#edit-category')).toHaveValue('dining');
+      if (revert) {
+        await page.locator('#edit-category').selectOption('shopping');
+        await page.getByRole('button', { name: 'Save', exact: true }).click();
+        await expect.poll(() => page.evaluate(() => JSON.parse(sessionStorage.getItem('review-session-v1')!).transactions[0].category)).toBe('shopping');
+        await page.reload();
+        await expect(confirmBtn(page)).toBeEnabled();
+      } else {
+        await page.getByRole('button', { name: 'Cancel', exact: true }).click();
+      }
+      expect(await page.evaluate(() => JSON.parse(localStorage.getItem('merchant-rule-storage') ?? '{"state":{"rules":[]}}').state.rules)).toEqual([]);
+
+      await confirmBtn(page).click();
+      // /dashboard is an existing redirect to the home dashboard.
+      await expectImportDashboard(page);
+      const stored = await page.evaluate(() => ({
+        transactions: JSON.parse(localStorage.getItem('transaction-storage')!).state.transactions,
+        rules: JSON.parse(localStorage.getItem('merchant-rule-storage') ?? '{"state":{"rules":[]}}').state.rules,
+        review: sessionStorage.getItem('review-session-v1'),
+      }));
+      expect(stored.transactions).toHaveLength(1);
+      expect(stored.transactions[0]).toMatchObject({
+        id: 'review-rule-correction', description: 'Corrected cafe narration', merchant: 'Corner Cafe',
+        category: revert ? 'shopping' : 'dining', categorizedBy: 'manual', type: 'debit',
+        transactionSubType: 'purchase', amount: 250, sourceType, sourceLine: 12,
+        localCurrency: { code: 'INR', symbol: '₹', name: 'Indian Rupee' },
+      });
+      expect(stored.review).toBeNull();
+      if (revert) {
+        expect(stored.rules).toEqual([]);
+      } else {
+        expect(stored.rules).toHaveLength(1);
+        expect(stored.rules[0]).toMatchObject({
+          direction: 'debit', sourceType, activeCategoryId: 'dining',
+          categoryVotes: { dining: 1 }, totalConfirmations: 1,
+        });
+      }
+    });
+  }
+}
+
+for (const sourceType of ['bank', 'credit_card'] as const) {
+  test(`07B advisory-only rows remain importable: ${sourceType}`, async ({ context, page }) => {
+    await setupTestContext(context);
+    await page.goto('/');
+    await page.evaluate(source => sessionStorage.setItem('review-session-v1', JSON.stringify({
+      transactions: ['low_confidence', 'fingerprint_collision', 'source_line_missing'].map((reason, index) => ({
+        id: `advisory-${index}`, date: '2025-01-15', description: `Reviewed purchase ${index + 1}`,
+        amount: 100 + index, type: 'debit', transactionSubType: 'purchase', category: 'dining',
+        categorizedBy: 'manual', sourceType: source, reviewReasons: [reason],
+        localCurrency: { code: 'INR', symbol: '₹', name: 'Indian Rupee' },
+      })),
+      currency: { code: 'INR', symbol: '₹', name: 'Indian Rupee' }, format: 'csv', statementType: source,
+      fileName: 'review.csv', parseDate: '2025-01-15', warnings: [],
+    })), sourceType);
+    await page.goto('/review');
+    await expect(confirmBtn(page)).toBeEnabled();
+    await confirmBtn(page).click();
+    await expectImportDashboard(page);
+    const stored = await page.evaluate(() => ({
+      transactions: JSON.parse(localStorage.getItem('transaction-storage')!).state.transactions,
+      review: sessionStorage.getItem('review-session-v1'),
+    }));
+    expect(stored.transactions).toHaveLength(3);
+    expect(stored.transactions.map((row: { reviewReasons: string[] }) => row.reviewReasons))
+      .toEqual([['low_confidence'], [], ['source_line_missing']]);
+    expect(stored.transactions.every((row: { sourceType: string; transactionSubType: string; category: string }) =>
+      row.sourceType === sourceType && row.transactionSubType === 'purchase' && row.category === 'dining')).toBe(true);
+    expect(stored.review).toBeNull();
+  });
+}
+
+test('07B import storage failure shows an error, preserves review edits and allows retry', async ({ context, page }) => {
+  await setupTestContext(context);
+  await page.goto('/');
+  await page.evaluate(() => sessionStorage.setItem('review-session-v1', JSON.stringify({
+    transactions: [{
+      id: 'retry-correction', date: '2025-01-15', description: 'Corner Cafe', merchant: 'Corner Cafe',
+      amount: 250, type: 'debit', transactionSubType: 'purchase', category: 'shopping', categorizedBy: 'ai',
+      sourceType: 'bank', llmConfidence: 0.95, reviewReasons: [],
+      localCurrency: { code: 'INR', symbol: '₹', name: 'Indian Rupee' },
+    }],
+    currency: { code: 'INR', symbol: '₹', name: 'Indian Rupee' }, format: 'csv', statementType: 'bank',
+    fileName: 'review.csv', parseDate: '2025-01-15', warnings: [],
+  })));
+  await page.goto('/review');
+  await openEditFor(page, 'Corner Cafe');
+  await page.locator('#edit-category').selectOption('dining');
+  await page.getByLabel('Description', { exact: true }).fill('Corrected cafe narration');
+  await page.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect.poll(() => page.evaluate(() => JSON.parse(sessionStorage.getItem('review-session-v1')!).transactions[0].category)).toBe('dining');
+  const reviewBefore = await page.evaluate(() => sessionStorage.getItem('review-session-v1'));
+  const unhandledErrors: string[] = [];
+  page.on('pageerror', error => unhandledErrors.push(error.message));
+  await page.evaluate(() => {
+    const normalWrite = Storage.prototype.setItem;
+    let failTransactionWrite = true;
+    Storage.prototype.setItem = function(key: string, value: string) {
+      if (this === localStorage && key === 'transaction-storage' && failTransactionWrite) {
+        throw new DOMException('Storage quota exceeded', 'QuotaExceededError');
+      }
+      normalWrite.call(this, key, value);
+    };
+    window.addEventListener('release-07b-storage-failure', () => { failTransactionWrite = false; });
+  });
+
+  await confirmBtn(page).click();
+  await expectStorageSaveError(page);
+  await expect(page).toHaveURL(/\/review$/);
+  expect(await page.evaluate(() => sessionStorage.getItem('review-session-v1'))).toBe(reviewBefore);
+  expect(await page.evaluate(() => JSON.parse(localStorage.getItem('merchant-rule-storage') ?? '{"state":{"rules":[]}}').state.rules)).toEqual([]);
+  expect(unhandledErrors).toEqual([]);
+
+  await openEditFor(page, 'Corner Cafe');
+  await expect(page.getByLabel('Description', { exact: true })).toHaveValue('Corrected cafe narration');
+  await expect(page.locator('#edit-category')).toHaveValue('dining');
+  await page.getByRole('button', { name: 'Cancel', exact: true }).click();
+  await page.evaluate(() => window.dispatchEvent(new Event('release-07b-storage-failure')));
+  await confirmBtn(page).click();
+  await expectImportDashboard(page);
+  const imported = await page.evaluate(() => ({
+    transactions: JSON.parse(localStorage.getItem('transaction-storage')!).state.transactions,
+    rules: JSON.parse(localStorage.getItem('merchant-rule-storage')!).state.rules,
+    review: sessionStorage.getItem('review-session-v1'),
+  }));
+  expect(imported.transactions).toHaveLength(1);
+  expect(imported.transactions[0]).toMatchObject({ description: 'Corrected cafe narration', category: 'dining', categorizedBy: 'manual' });
+  expect(imported.rules).toHaveLength(1);
+  expect(imported.rules[0]).toMatchObject({ categoryVotes: { dining: 1 }, totalConfirmations: 1 });
+  expect(imported.review).toBeNull();
+  expect(unhandledErrors).toEqual([]);
+});
+
+test('unresolved purpose survives reload and cancel, then clears only after explicit valid classification', async ({ context, page }) => {
+  await setupTestContext(context);
+  await page.goto('/');
+  await page.evaluate(() => sessionStorage.setItem('review-session-v1', JSON.stringify({
+    transactions: [{
+      id: 'unresolved-receipt', date: '2025-01-15', description: 'Unspecified receipt', amount: 100,
+      type: 'credit', transactionSubType: 'income', category: 'income', sourceType: 'bank',
+      llmConfidence: 0, reviewReasons: ['classification_unresolved'],
+      localCurrency: { code: 'INR', symbol: '₹', name: 'Indian Rupee' },
+    }],
+    currency: { code: 'INR', symbol: '₹', name: 'Indian Rupee' }, format: 'csv', statementType: 'bank',
+    fileName: 'accounting-test.csv', parseDate: '2025-01-15', warnings: [],
+  })));
+  await page.goto('/review');
+  await expect(confirmBtn(page)).toBeDisabled();
+  await page.reload();
+  await expect(reasonIndicator(page, 'Classification unresolved')).toBeVisible();
+  await openEditFor(page, 'Unspecified receipt');
+  await expect(page.locator('#edit-subtype')).toHaveValue('');
+  await page.locator('#edit-subtype').selectOption('investment');
+  await expect(page.getByRole('button', { name: 'Save', exact: true })).toBeDisabled();
+  await page.getByRole('button', { name: 'Cancel', exact: true }).click();
+  await expect(confirmBtn(page)).toBeDisabled();
+  await openEditFor(page, 'Unspecified receipt');
+  await page.locator('#edit-subtype').selectOption('investment');
+  await page.locator('#edit-category').selectOption('loans');
+  await page.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(confirmBtn(page)).toBeEnabled();
+  await page.reload();
+  await expect(confirmBtn(page)).toBeEnabled();
+  const row = await page.evaluate(() => JSON.parse(sessionStorage.getItem('review-session-v1')!).transactions[0]);
+  expect(row).toMatchObject({ transactionSubType: 'investment', category: 'loans', categorizedBy: 'manual', llmConfidence: 0 });
+  expect(row.reviewReasons).not.toContain('classification_unresolved');
+  expect(row.reviewReasons).not.toContain('subtype_inferred');
+  await confirmBtn(page).click();
+  await expectImportDashboard(page);
+  const imported = await page.evaluate(() => JSON.parse(localStorage.getItem('transaction-storage')!).state.transactions);
+  expect(imported).toHaveLength(1);
+  expect(imported[0]).toMatchObject({ id: 'unresolved-receipt', transactionSubType: 'investment', category: 'loans', categorizedBy: 'manual' });
+});
+
+test('wrong card-debit bill payment stays blocked through cancel; explicit correction survives reload', async ({ context, page }) => {
+  await setupTestContext(context);
+  await page.goto('/');
+  await page.evaluate(() => sessionStorage.setItem('review-session-v1', JSON.stringify({
+    transactions: [{
+      id: 'wrong-card-payment', date: '2025-01-15', description: 'Merchant purchase', amount: 100,
+      type: 'debit', transactionSubType: 'debt', category: 'cc_bill_payment', sourceType: 'credit_card',
+      llmConfidence: 0.82, reviewReasons: ['invalid_subtype_category'],
+      localCurrency: { code: 'INR', symbol: '₹', name: 'Indian Rupee' },
+    }],
+    currency: { code: 'INR', symbol: '₹', name: 'Indian Rupee' }, format: 'csv', statementType: 'credit_card',
+    fileName: 'accounting-test.csv', parseDate: '2025-01-15', warnings: [],
+  })));
+  await page.goto('/review');
+  await expect(confirmBtn(page)).toBeDisabled();
+  await openEditFor(page, 'Merchant purchase');
+  await expect(page.locator('#edit-category option[value="cc_bill_payment"]')).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Save', exact: true })).toBeDisabled();
+  await page.getByRole('button', { name: 'Cancel', exact: true }).click();
+  await expect(confirmBtn(page)).toBeDisabled();
+  await page.reload();
+  await expect(confirmBtn(page)).toBeDisabled();
+  await openEditFor(page, 'Merchant purchase');
+  await page.locator('#edit-subtype').selectOption('purchase');
+  await page.locator('#edit-category').selectOption('shopping');
+  await page.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(confirmBtn(page)).toBeEnabled();
+  await page.reload();
+  await expect(confirmBtn(page)).toBeEnabled();
+  const row = await page.evaluate(() => JSON.parse(sessionStorage.getItem('review-session-v1')!).transactions[0]);
+  expect(row).toMatchObject({ type: 'debit', sourceType: 'credit_card', amount: 100, transactionSubType: 'purchase',
+    category: 'shopping', categorizedBy: 'manual', llmConfidence: 0.82 });
+  expect(row.reviewReasons).not.toContain('invalid_subtype_category');
+});
+
 test.describe('Review gating — clean import', () => {
   test.beforeEach(async ({ context }) => {
     await setupTestContext(context);
@@ -109,7 +363,7 @@ test.describe('Review gating — clean import', () => {
     await expect(page.getByText(/needs?\s+resolution/)).toHaveCount(0);
 
     await confirmBtn(page).click();
-    await page.waitForURL('**/dashboard', { timeout: 10000 });
+    await expectImportDashboard(page);
 
     // Rows committed to the store are visible on the transactions page.
     await page.goto('/transactions');
@@ -129,6 +383,7 @@ test.describe('Review gating — advisory reasons do not block', () => {
       { id: 'a1', date: '2026-02-01', description: 'SWIGGY FOOD', amount: 450, type: 'debit', category: 'dining', merchant: 'Swiggy', transactionSubType: 'purchase', llmConfidence: 0.9, categoryConfidence: 0.3, reviewReasons: ['low_confidence'], sourceType: 'bank' },
       // fingerprint_collision: possible duplicate.
       { id: 'a3', date: '2026-02-05', description: 'NETFLIX', amount: 649, type: 'debit', category: 'entertainment', merchant: 'Netflix', transactionSubType: 'purchase', llmConfidence: 0.9, categoryConfidence: 0.9, reviewReasons: ['fingerprint_collision'], sourceType: 'bank' },
+      { id: 'a4', date: '2026-02-05', description: 'NETFLIX', amount: 649, type: 'debit', category: 'entertainment', merchant: 'Netflix', transactionSubType: 'purchase', llmConfidence: 0.9, categoryConfidence: 0.9, reviewReasons: ['fingerprint_collision'], sourceType: 'bank' },
     ]);
   });
 
@@ -138,26 +393,65 @@ test.describe('Review gating — advisory reasons do not block', () => {
 
     // Advisory indicators present (amber, not red).
     await expect(reasonIndicator(page, 'Low confidence')).toBeVisible();   // low_confidence
-    await expect(reasonIndicator(page, 'Possible duplicate')).toBeVisible(); // fingerprint
+    const duplicates = reasonIndicator(page, 'Possible duplicate');
+    await expect(duplicates).toHaveCount(2);
+    await expect(duplicates.first()).toBeVisible();
+    await expect(duplicates.last()).toBeVisible();
 
     // No "needs resolution" — advisories do not count toward the gate.
     await expect(page.getByText(/needs?\s+resolution/)).toHaveCount(0);
     await expect(confirmBtn(page)).toBeEnabled();
   });
 
-  test('advisory-only import commits without any resolution', async ({ page }) => {
+  test('dismissing and restoring a staged flag changes only its Review status across reload', async ({ page }) => {
     await page.goto('/review');
+    const prior = await getReviewSessionTransactions(page);
+    const ledger = await getTransactionsFromStorage(page, { allowMissing: true });
+    const flag = page.getByRole('button', { name: 'Review flags for SWIGGY FOOD', exact: true });
+    const details = page.getByRole('dialog', { name: 'Review details', exact: true });
+    await flag.click();
+    await details.getByRole('button', { name: 'Dismiss', exact: true }).click();
+    await expect(details.getByRole('button', { name: 'Restore', exact: true })).toBeVisible();
+    await page.reload();
+    const dismissed = await getReviewSessionTransactions(page);
+    expect(dismissed.find(row => row.id === 'a1')).toMatchObject({
+      amount: 450, category: 'dining', reviewReasons: [], dismissedReviewReasons: ['low_confidence'],
+    });
+    expect(dismissed.find(row => row.id === 'a3')?.reviewReasons).toEqual(['fingerprint_collision']);
+    await flag.click();
+    await details.getByRole('button', { name: 'Restore', exact: true }).click();
+    await expect(details.getByRole('button', { name: 'Dismiss', exact: true })).toBeVisible();
+    await page.reload();
+    const restoreFields = ({ id, date, amount, type, category, reviewReasons }: Record<string, unknown>) =>
+      ({ id, day: typeof date === 'string' ? date.slice(0, 10) : date, amount, type, category, reviewReasons });
+    expect((await getReviewSessionTransactions(page)).map(restoreFields)).toEqual(prior.map(restoreFields));
+    expect(await getTransactionsFromStorage(page, { allowMissing: true })).toEqual(ledger);
+    await expect(confirmBtn(page)).toBeEnabled();
+  });
+
+  test('import keeps both purchases and low confidence but clears the Review-only duplicate warnings', async ({ page }) => {
+    await page.goto('/review');
+    const staged = await getReviewSessionTransactions(page);
     await expect(confirmBtn(page)).toBeEnabled();
     await confirmBtn(page).click();
-    await page.waitForURL('**/dashboard', { timeout: 10000 });
+    await expectImportDashboard(page);
+    await page.reload();
+    expect(staged.map(row => row.reviewReasons)).toEqual([
+      ['low_confidence'], ['fingerprint_collision'], ['fingerprint_collision'],
+    ]);
+    const saved = await getTransactionsFromStorage(page);
+    expect(saved.map(({ id, amount, type, reviewReasons }) => ({ id, amount, type, reviewReasons })))
+      .toEqual([
+        { id: 'a1', amount: 450, type: 'debit', reviewReasons: ['low_confidence'] },
+        { id: 'a3', amount: 649, type: 'debit', reviewReasons: [] },
+        { id: 'a4', amount: 649, type: 'debit', reviewReasons: [] },
+      ]);
   });
 });
 
 test.describe('Review gating — advisory persistence vs clearing on save', () => {
-  // low_confidence concerns the row's own data, which a full-row edit resolves, so it
-  // is cleared on save. fingerprint_collision is not row-fixable and rides through save
-  // unchanged (spec §6.4). (Reconciliation failure is statement-level, never stamped on
-  // a row, and surfaced only in the VerificationSummary banner.)
+  // A real edit can clear low confidence. Duplicate flags depend on whether the
+  // edited transaction still matches its peer.
   test('low_confidence is cleared by an edit-save; the indicator disappears', async ({ context, page }) => {
     await setupTestContext(context);
     await seedReviewSession(context, [
@@ -178,21 +472,29 @@ test.describe('Review gating — advisory persistence vs clearing on save', () =
     await expect(confirmBtn(page)).toBeEnabled();
   });
 
-  test('fingerprint_collision persists through an edit-save', async ({ context, page }) => {
+  test('a category edit preserves both duplicate flags and an amount correction clears them', async ({ context, page }) => {
     await setupTestContext(context);
     await seedReviewSession(context, [
-      { id: 'd1', date: '2026-03-03', description: 'NETFLIX', amount: 649, type: 'debit', category: 'entertainment', merchant: 'Netflix', transactionSubType: 'purchase', llmConfidence: 0.9, categoryConfidence: 0.9, reviewReasons: ['fingerprint_collision'], sourceType: 'bank' },
+      { id: 'd1', date: '2026-03-03', description: 'NETFLIX', amount: 649, type: 'debit', category: 'entertainment', merchant: 'Netflix subscription', transactionSubType: 'purchase', llmConfidence: 0.9, categoryConfidence: 0.9, reviewReasons: ['fingerprint_collision'], sourceType: 'bank' },
+      { id: 'd2', date: '2026-03-03', description: 'NETFLIX', amount: 649, type: 'debit', category: 'entertainment', merchant: 'Netflix', transactionSubType: 'purchase', llmConfidence: 0.9, categoryConfidence: 0.9, reviewReasons: ['fingerprint_collision'], sourceType: 'bank' },
     ]);
 
     await page.goto('/review');
-    await expect(reasonIndicator(page, 'Possible duplicate')).toBeVisible();
+    await expect(reasonIndicator(page, 'Possible duplicate')).toHaveCount(2);
 
-    await openEditFor(page, 'NETFLIX');
-    await page.locator('#edit-desc').fill('Netflix Subscription');
-    await page.getByRole('button', { name: 'Save' }).click();
-    await expect(page.getByRole('heading', { name: 'Edit Transaction' })).not.toBeVisible({ timeout: 5000 });
+    await openEditFor(page, 'Netflix subscription');
+    await page.locator('#edit-category').selectOption('shopping');
+    await page.getByRole('button', { name: 'Save', exact: true }).click();
+    await expect(reasonIndicator(page, 'Possible duplicate')).toHaveCount(2);
 
-    await expect(reasonIndicator(page, 'Possible duplicate')).toBeVisible({ timeout: 5000 });
+    await openEditFor(page, 'Netflix subscription');
+    await page.locator('#edit-amount').fill('648.50');
+    await page.getByRole('button', { name: 'Save', exact: true }).click();
+    await expect(reasonIndicator(page, 'Possible duplicate')).toHaveCount(0);
+    await page.reload();
+    expect((await getReviewSessionTransactions(page)).map(({ id, amount, reviewReasons }) => ({ id, amount, reviewReasons }))).toEqual([
+      { id: 'd1', amount: 648.5, reviewReasons: [] }, { id: 'd2', amount: 649, reviewReasons: [] },
+    ]);
     await expect(confirmBtn(page)).toBeEnabled();
   });
 });
@@ -214,7 +516,7 @@ test.describe('Review gating — hard reasons block and resolve', () => {
 
     await page.goto('/review');
     await expect(reasonIndicator(page, 'Missing or invalid field')).toBeVisible();
-    await expect(page.getByText(/1\s+need\s+resolution/)).toBeVisible();
+    await expect(page.getByText(/1\s+needs\s+resolution/)).toBeVisible();
     await expect(confirmBtn(page)).toBeDisabled();
   });
 
@@ -231,7 +533,7 @@ test.describe('Review gating — hard reasons block and resolve', () => {
     await openEditFor(page, 'AMAZON IN');
     await page.locator('#edit-category').selectOption('');
     await expect(page.getByRole('button', { name: 'Save' })).toBeDisabled();
-    await expect(page.getByText('Missing or invalid field')).toBeVisible();
+    await expect(page.locator('#edit-category')).toHaveAttribute('aria-invalid', 'true');
 
     // Re-pick a valid category (different from the original so the net-diff dirty
     // gate also sees a real change) -> reason clears, Save enables.
@@ -355,7 +657,7 @@ test.describe('Review gating — mixed hard + advisory', () => {
     await page.goto('/review');
     // The indicator carries both reasons (hard dominates the display order).
     await expect(reasonIndicator(page, 'Subtype not confirmed')).toBeVisible();
-    await expect(page.getByText(/1\s+need\s+resolution/)).toBeVisible();
+    await expect(page.getByText(/1\s+needs\s+resolution/)).toBeVisible();
     await expect(confirmBtn(page)).toBeDisabled();
 
     await openEditFor(page, 'CARD POS COFFEE');
@@ -367,8 +669,7 @@ test.describe('Review gating — mixed hard + advisory', () => {
     await page.getByRole('button', { name: 'Save' }).click();
     await expect(page.getByRole('heading', { name: 'Edit Transaction' })).not.toBeVisible({ timeout: 5000 });
 
-    // Hard reason resolved on save (low_confidence clearing is verified in the
-    // dedicated advisory-persistence test, where it is the top reason).
+    await expect(reasonIndicator(page, 'Low confidence')).toHaveCount(0);
     await expect(reasonIndicator(page, 'Subtype not confirmed')).not.toBeVisible({ timeout: 5000 });
     await expect(confirmBtn(page)).toBeEnabled();
   });
@@ -396,7 +697,7 @@ test.describe('Review gating — resolution count and multi-row commit', () => {
     await page.getByRole('button', { name: 'Save' }).click();
     await expect(page.getByRole('heading', { name: 'Edit Transaction' })).not.toBeVisible({ timeout: 5000 });
     // One down, one to go.
-    await expect(page.getByText(/1\s+need\s+resolution/)).toBeVisible({ timeout: 5000 });
+    await expect(page.getByText(/1\s+needs\s+resolution/)).toBeVisible({ timeout: 5000 });
     await expect(confirmBtn(page)).toBeDisabled();
 
     // Resolve row 2.
@@ -410,7 +711,7 @@ test.describe('Review gating — resolution count and multi-row commit', () => {
     await expect(confirmBtn(page)).toBeEnabled();
 
     await confirmBtn(page).click();
-    await page.waitForURL('**/dashboard', { timeout: 10000 });
+    await expectImportDashboard(page);
   });
 });
 

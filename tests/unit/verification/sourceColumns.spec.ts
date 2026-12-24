@@ -58,22 +58,40 @@ describe('PDF source checks', () => {
     expect(reviewFlagsAfterEdit(tx, { ...fields, description: 'Metro' }, context).flags.reviewReasons)
       .toEqual(['amount_unconfirmed', 'date_unchecked']);
   });
-  it.each([['JPY', 1], ['INR', 0.01], ['KWD', 0.001]] as const)(
-    'distinguishes one minor unit across each %s tolerance boundary', (currency, step) => {
+  it.each([['JPY', 1], ['INR', 0.01], ['USD', 0.01], ['KWD', 0.001]] as const)(
+    'rejects one minor unit in %s at import and recheck', (currency, step) => {
       const rows = [makeTransaction({ amount: 100, localCurrency: currency, type: 'debit' })];
-      const meta = { kind: 'credit_card' as const, currency, previousBalance: 0, paymentsReceived: 0 };
-      const report = verifyStatement('', rows, { ...meta, totalDue: 99, purchasesAndCharges: 90 + step });
-      expect(verificationChecks(report).passed).toBe(true);
-      const changed = recheckStatementTotals(rows, { ...meta, totalDue: 99 - step, purchasesAndCharges: 90 }, report);
-      expect(verificationChecks(changed)).toMatchObject({ balance: 'mismatch', transactions: 'mismatch' });
+      const card = { kind: 'credit_card' as const, currency, previousBalance: 0, paymentsReceived: 0,
+        purchasesAndCharges: 100, totalDue: 100 };
+      const bank = { kind: 'bank' as const, currency, openingBalance: 200, closingBalance: 100 };
+      for (const meta of [bank, card]) {
+        const good = verifyStatement('', rows, meta);
+        expect(verificationChecks(good).passed).toBe(true);
+        const changed = meta.kind === 'bank' ? { ...bank, closingBalance: 100 - step }
+          : { ...card, totalDue: 100 + step, purchasesAndCharges: 100 + step };
+        for (const bad of [verifyStatement('', rows, changed), recheckStatementTotals(rows, changed, good)]) {
+          expect(bad.reconciliation.difference).toBe(step);
+          expect(verificationChecks(bad).balance).toBe('mismatch');
+          if (meta.kind === 'credit_card') expect(verificationChecks(bad).transactions).toBe('mismatch');
+        }
+      }
+      const credit = verifyStatement('', rows, { ...card, paymentsReceived: step });
+      expect(verificationChecks(credit).transactions).toBe('mismatch');
     });
-  it('keeps exact thresholds during the initial check and recheck', () => {
+  it('uses the exact statement equation to distinguish a separately billed small fee', () => {
+    const rows = [makeTransaction({ amount: 100 }), makeTransaction({ amount: 0.01 })];
+    const result = verifyStatement('', rows, { kind: 'credit_card', previousBalance: 0, totalDue: 100.01,
+      purchasesAndCharges: 100, otherCharges: 0.01, paymentsReceived: 0 });
+    expect(result.ccAggregate?.transactionSums.statementDebits).toBe(100.01);
+    expect(verificationChecks(result).passed).toBe(true);
+  });
+  it('rejects the previous one and ten unit limits during the initial check and recheck', () => {
     const meta = {kind:'credit_card' as const, currency:'USD', previousBalance:0, totalDue:127.01,
       purchasesAndCharges:118.01, paymentsReceived:0};
     const tx = [makeTransaction({amount:128.01, localCurrency:'USD'})];
     const result = verifyStatement('',tx,meta);
     for (const r of [result,recheckStatementTotals(tx,meta,result)]) {
-      expect(verificationChecks(r)).toMatchObject({balance:'matched',transactions:'mismatch'});
+      expect(verificationChecks(r)).toMatchObject({balance:'mismatch',transactions:'mismatch'});
     }
   });
 });

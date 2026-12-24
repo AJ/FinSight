@@ -37,7 +37,7 @@ export async function seedLedger(context: BrowserContext, transactions: Transact
 }
 
 export async function seedReview(context: BrowserContext, transactions: TransactionJSON[], incomplete = false,
-  extra: Partial<Pick<ReviewSessionPayload, 'statementSummary' | 'verificationReport' | 'statementType' | 'sourceMetadata' | 'warnings'>> = {}) {
+  extra: Partial<Pick<ReviewSessionPayload, 'currency' | 'statementSummary' | 'verificationReport' | 'statementType' | 'sourceMetadata' | 'warnings'>> = {}) {
   await context.addInitScript(({ transactions, incomplete, currency, extra }) => {
     if (sessionStorage.getItem('ui-review-seeded')) return;
     sessionStorage.setItem('review-session-v1', JSON.stringify({ transactions, currency, format: 'csv',

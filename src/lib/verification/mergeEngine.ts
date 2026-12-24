@@ -2,12 +2,18 @@
  * Merge engine - combines multi-pass outputs into canonical dataset.
  */
 
+import { extractionScale } from '@/lib/parsers/balanceReconcile';
+import { minorUnits } from '@/lib/currencyPrecision';
 import type { ExtractedTransaction } from '@/types/extractedTransaction';
 import type { StatementExtractionData } from '@/lib/parsers/extractionResult';
 import type { CCSummary, BankSummary } from '@/lib/parsers/extractSummary';
 import type { TransactionsOutput } from '@/lib/parsers/extractTransactions';
 import type { RewardsOutput } from '@/lib/parsers/extractRewards';
 import { debugLog } from '@/lib/utils/debug';
+import { checkExtractedTransactionFields } from '@/lib/validation/extractedTransactionFields';
+import { validateCCSummary, validateRewardsOutput } from './validationEngine';
+import { rewardCollectionSignature } from '@/lib/creditCard/rewardDetails';
+import type { ReportedPointsChange, ReportedPointsExpiry } from '@/types/rewards';
 
 function compareTwoStrings(a: string, b: string): number {
   if (a === b) return 1;
@@ -47,13 +53,12 @@ function deduplicateTransactions(transactions: ExtractedTransaction[]): {
   }
 
   if (potentialDuplicates.length > 0) {
-    debugLog('mergeEngine', `Found ${potentialDuplicates.length} potential duplicate(s) (keeping all transactions):`);
-    potentialDuplicates.forEach(({ tx, matchedWith }, idx) => {
-      debugLog('mergeEngine', `  Potential duplicate ${idx + 1}:`);
-      debugLog('mergeEngine', `    Tx1: ${matchedWith.date} | ${matchedWith.description} | ₹${matchedWith.amount} | ${matchedWith.type}`);
-      debugLog('mergeEngine', `    Tx2: ${tx.date} | ${tx.description} | ₹${tx.amount} | ${tx.type}`);
-      debugLog('mergeEngine', `    Similarity: ${compareTwoStrings(tx.description.toLowerCase(), matchedWith.description.toLowerCase()).toFixed(2)}`);
-    });
+    debugLog({ file: 'lib/verification/mergeEngine.ts', method: 'deduplicateTransactions' }, 'mergeEngine', `Found ${potentialDuplicates.length} potential duplicate(s) (keeping all transactions)`);
+    debugLog({ file: 'lib/verification/mergeEngine.ts', method: 'deduplicateTransactions', sensitive: true }, 'mergeEngine: potential duplicates', potentialDuplicates.map(({ tx, matchedWith }) => ({
+      transaction: tx,
+      matchedWith,
+      similarity: compareTwoStrings(tx.description.toLowerCase(), matchedWith.description.toLowerCase()),
+    })));
   }
 
   return { deduped: result, duplicatesRemoved: 0, potentialDuplicates };
@@ -82,8 +87,10 @@ function computeDerived(transactions: ExtractedTransaction[]): StatementExtracti
   for (const tx of transactions) {
     if (tx.type === 'debit') {
       totalDebit += tx.amount;
-    } else {
+    } else if (tx.type === 'credit') {
       totalCredit += tx.amount;
+    } else {
+      throw new Error('Cannot calculate extracted totals without a valid transaction direction');
     }
   }
 
@@ -139,13 +146,19 @@ export function mergeOutputs(
     warnings.push('Transaction extraction failed — transaction list will be empty');
   }
 
-  const rawTransactions = txData?.transactions ?? [];
+  // Guard before deduplication: both direction comparisons and description
+  // string operations require valid fields, even for direct merge callers.
+  const rawTransactions = (txData?.transactions ?? []).map((transaction, index) => {
+    const fields = checkExtractedTransactionFields(transaction);
+    if (!fields.ok) throw new Error(`Transaction[${index}]: ${fields.errors.join('; ')}`);
+    return transaction.type === fields.type ? transaction : { ...transaction, type: fields.type };
+  });
 
-  debugLog('mergeEngine', `${statementType}: ${rawTransactions.length} transactions from LLM`);
+  debugLog({ file: 'lib/verification/mergeEngine.ts', method: 'mergeOutputs' }, 'mergeEngine', `${statementType}: ${rawTransactions.length} transactions from LLM`);
 
   const { deduped, potentialDuplicates } = deduplicateTransactions(rawTransactions);
 
-  debugLog('mergeEngine', `${statementType}: ${rawTransactions.length} transactions (${potentialDuplicates.length} potential duplicates flagged, keeping all)`);
+  debugLog({ file: 'lib/verification/mergeEngine.ts', method: 'mergeOutputs' }, 'mergeEngine', `${statementType}: ${rawTransactions.length} transactions (${potentialDuplicates.length} potential duplicates flagged, keeping all)`);
 
   if (potentialDuplicates.length > 0) {
     warnings.push(`Found ${potentialDuplicates.length} potential duplicate transaction(s) — kept all for manual review`);
@@ -154,34 +167,45 @@ export function mergeOutputs(
   const derived = computeDerived(deduped);
 
   let finalRewards: RewardsOutput | null = null;
-  if (statementType === 'credit_card' && rewardsData) {
-    finalRewards = rewardsData;
+  if (statementType === 'credit_card' && rewardsData != null) {
+    const checked = validateRewardsOutput(rewardsData);
+    if (checked.valid) finalRewards = checked.data;
+    else warnings.push(`Rewards extraction: invalid optional values were not used. ${checked.errors.join('; ')}`);
   }
-
-  if (statementType === 'bank' && summary && 'openingBalance' in summary) {
-    const bankSummary = summary as BankSummary;
-    const transactionsWithBalance = deduped.filter(t => t.balance !== undefined && t.balance !== null);
-
-    if (transactionsWithBalance.length > 0) {
-      const firstBalance = transactionsWithBalance[0].balance;
-      if (bankSummary.openingBalance !== null && firstBalance !== undefined && firstBalance !== null) {
-        const balanceDiff = Math.abs(firstBalance - bankSummary.openingBalance);
-        if (balanceDiff > 1.0) {
-          warnings.push(
-            `Balance reconciliation: first transaction balance (${firstBalance}) does not match opening balance (${bankSummary.openingBalance}) — diff: ${balanceDiff}`,
-          );
-        }
-      }
-
-      const lastBalance = transactionsWithBalance[transactionsWithBalance.length - 1].balance;
-      if (bankSummary.closingBalance !== null && lastBalance !== undefined && lastBalance !== null) {
-        const balanceDiff = Math.abs(lastBalance - bankSummary.closingBalance);
-        if (balanceDiff > 1.0) {
-          warnings.push(
-            `Balance reconciliation: last transaction balance (${lastBalance}) does not match closing balance (${bankSummary.closingBalance}) — diff: ${balanceDiff}`,
-          );
-        }
-      }
+  if (statementType === 'credit_card' && summary && finalRewards) {
+    const checked = validateCCSummary(summary);
+    // An invalid required summary is still rejected at the bundle boundary;
+    // optional rewards must never turn a failed summary into a successful one.
+    if (checked.valid && checked.data) {
+      const original = checked.data;
+      const conflicts: string[] = [];
+      const select = (existing: number | null, dedicated: number | null, label: string): number | null => {
+        if (dedicated === null) return existing;
+        if (existing !== null && existing !== dedicated) conflicts.push(label);
+        return dedicated;
+      };
+      const selectCollection = <T extends ReportedPointsChange | ReportedPointsExpiry>(
+        existing: T[] | null | undefined, dedicated: T[] | null | undefined, label: string,
+      ): { value?: T[] | null } => {
+        if (existing === undefined && dedicated === undefined) return {};
+        if (dedicated == null) return { value: existing ?? null };
+        if (existing != null && rewardCollectionSignature(existing) !== rewardCollectionSignature(dedicated)) conflicts.push(label);
+        // Collections describe the complete reported section. Do not stitch two
+        // model passes together and double-count synonymous/overlapping figures.
+        return { value: dedicated };
+      };
+      const changes = selectCollection(original.rewardPoints?.changes, finalRewards.rewardPoints?.changes, 'other points changes');
+      const expiry = selectCollection(original.rewardPoints?.expiry, finalRewards.rewardPoints?.expiry, 'reported points expiry');
+      const rewardPoints = original.rewardPoints || finalRewards.rewardPoints ? {
+        opening: select(original.rewardPoints?.opening ?? null, finalRewards.rewardPoints?.opening ?? null, 'opening points'),
+        earned: select(original.rewardPoints?.earned ?? null, finalRewards.rewardPoints?.earned ?? null, 'earned points'),
+        redeemed: select(original.rewardPoints?.redeemed ?? null, finalRewards.rewardPoints?.redeemed ?? null, 'redeemed points'),
+        closing: select(original.rewardPoints?.closing ?? null, finalRewards.rewardPoints?.closing ?? null, 'closing points'),
+        ...(Object.hasOwn(changes, 'value') ? { changes: changes.value } : {}),
+        ...(Object.hasOwn(expiry, 'value') ? { expiry: expiry.value } : {}),
+      } : null;
+      summary = { ...original, cashbackEarned: select(original.cashbackEarned, finalRewards.cashback, 'cashback earned'), rewardPoints };
+      if (conflicts.length) warnings.push(`Rewards extraction: values differ from the summary for ${conflicts.join(', ')}. The separate rewards extraction values were used.`);
     }
   }
 
@@ -291,25 +315,21 @@ export function validateBankCrossSection(
     return warnings;
   }
 
-  const totalCredit = transactions
-    .filter((t) => t.type === 'credit')
-    .reduce((s: number, t) => s + t.amount, 0);
-
-  const totalDebit = transactions
-    .filter((t) => t.type === 'debit')
-    .reduce((s: number, t) => s + t.amount, 0);
-
-  const calculatedClosing = summary.openingBalance + totalCredit - totalDebit;
-  const diff = Math.abs(calculatedClosing - summary.closingBalance);
-
-  if (diff > 1.0) {
+  const units = (value: number) => minorUnits(value, extractionScale);
+  let credits = 0, debits = 0;
+  for (const row of transactions) {
+    if (row.type === 'credit') credits += units(row.amount);
+    if (row.type === 'debit') debits += units(row.amount);
+  }
+  const closing = units(summary.openingBalance) + credits - debits;
+  const difference = Math.abs(closing - units(summary.closingBalance));
+  if (difference !== 0) {
     warnings.push(
       `Bank cross-section: openingBalance(${summary.openingBalance}) + ` +
-      `credits(${totalCredit.toFixed(2)}) - debits(${totalDebit.toFixed(2)}) = ` +
-      `${calculatedClosing.toFixed(2)}, but closingBalance = ${summary.closingBalance} ` +
-      `(diff: ${diff.toFixed(2)}) — transactions may be incomplete`
+      `credits(${credits / extractionScale}) - debits(${debits / extractionScale}) = ` +
+      `${closing / extractionScale}, but closingBalance = ${summary.closingBalance} ` +
+      `(diff: ${difference / extractionScale}) — transactions may be incomplete`
     );
   }
-
   return warnings;
 }

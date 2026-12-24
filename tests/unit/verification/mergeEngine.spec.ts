@@ -54,14 +54,15 @@ describe('mergeOutputs — bank statement', () => {
       statementPeriodStart: '2024-01-01',
       statementPeriodEnd: '2024-01-31',
       openingBalance: 50000,
-      closingBalance: 100000, // Doesn't match last txn balance
+      closingBalance: 100000, // Doesn't match opening + credits - debits
+      accountNumber: null,
     };
     const transactions = [
       makeTxn({ description: 'TXN1', amount: 100, type: 'debit', balance: 50000 }),
       makeTxn({ description: 'TXN2', amount: 200, type: 'debit', balance: 49800 }),
     ];
     const result = mergeOutputs('bank', summary as BankSummary, { transactions }, null, []);
-    expect(result.meta.warnings.some(w => w.includes('Balance reconciliation'))).toBe(true);
+    expect(result.meta.warnings.some(w => w.includes('Bank cross-section'))).toBe(true);
   });
 
   it('runs bank cross-section validation when accountNumber is present', () => {
@@ -90,7 +91,7 @@ describe('mergeOutputs — bank statement', () => {
       statementDate: '2024-01-31',
       statementPeriodStart: '2024-01-01',
       statementPeriodEnd: '2024-01-31',
-      openingBalance: 49900,
+      openingBalance: 50000,
       closingBalance: 49800,
     };
     const transactions = [
@@ -264,20 +265,21 @@ describe('mergeOutputs — confidence scoring', () => {
     expect(result.meta.confidence).toBeLessThan(1.0);
   });
 
-  it('reduces confidence for balance reconciliation warnings', () => {
+  it('retains a confidence penalty for an actual bank total mismatch', () => {
     const summary = {
       statementDate: '2024-01-31',
       statementPeriodStart: '2024-01-01',
       statementPeriodEnd: '2024-01-31',
       openingBalance: 50000,
       closingBalance: 99999,
+      accountNumber: null,
     };
     const transactions = [
       makeTxn({ amount: 100, type: 'debit', balance: 50000 }),
       makeTxn({ amount: 200, type: 'debit', balance: 49700 }),
     ];
     const result = mergeOutputs('bank', summary as BankSummary, { transactions }, null, []);
-    expect(result.meta.warnings.some(w => w.includes('Balance reconciliation'))).toBe(true);
+    expect(result.meta.warnings.some(w => w.includes('Bank cross-section'))).toBe(true);
     expect(result.meta.confidence).toBeLessThan(1.0);
   });
 });
@@ -523,16 +525,14 @@ describe('validateCCCrossSection — 15% tolerance boundary', () => {
   });
 });
 
-describe('validateBankCrossSection — 1.0 tolerance boundary', () => {
-  // diff > 1.0 warns (strictly greater). calculatedClosing = opening + credit - debit.
-  it('does NOT warn when the calculated-vs-stated closing diff is exactly 1.0', () => {
-    const summary = { openingBalance: 1000, closingBalance: 899 } as BankSummary;
-    // one 100 debit → calculatedClosing = 900; |900 - 899| = 1.0 → not > 1.0
-    const txns = [makeTxn({ amount: 100, type: 'debit' })] as ExtractedTransaction[];
-    expect(validateBankCrossSection(summary, txns)).toEqual([]);
+describe('validateBankCrossSection — exact balance', () => {
+  it.each([899, 899.99, 899.999])('warns for a nonzero discrepancy at %s', closingBalance => {
+    const txns = [makeTxn({ amount: 100, type: 'debit', localCurrency: 'KWD' })];
+    expect(validateBankCrossSection({ openingBalance: 1000, closingBalance } as BankSummary, txns)
+      .some(w => w.includes('cross-section'))).toBe(true);
   });
 
-  it('DOES warn when the calculated-vs-stated closing diff is just over 1.0', () => {
+  it('warns above the previous one-unit limit', () => {
     const summary = { openingBalance: 1000, closingBalance: 898.99 } as BankSummary;
     // calculatedClosing = 900; |900 - 898.99| = 1.01 → > 1.0
     const txns = [makeTxn({ amount: 100, type: 'debit' })] as ExtractedTransaction[];

@@ -15,10 +15,9 @@ const rows = [
 ];
 
 describe('statement totals independent of classification', () => {
-  it('reconciles the reported combined totals without adding cashback or treating missing fees as zero', () => {
+  it('matches combined activity without counting cashback twice but rejects the 34 paise balance gap', () => {
     const result = verifyStatement('', rows, summary);
-    expect(result.reconciliation.passed).toBe(true);
-    expect(result.reconciliation.difference).toBeCloseTo(0.34);
+    expect(result.reconciliation).toMatchObject({ passed: false, difference: 0.34, computed: 42750.34 });
     expect(result.ccAggregate?.transactionSums).toMatchObject({
       passed: true, statementDebits: 43172.99, statementPayments: 58074.14,
     });
@@ -30,7 +29,7 @@ describe('statement totals independent of classification', () => {
       const changed = rows.map(t => t.id === 'fcy' ? t.cloneWith({ transactionSubType: subtype }) : t);
       const report = verifyStatement('', changed, summary);
       expect(report.ccAggregate?.transactionSums.passed).toBe(true);
-      expect(report.reconciliation.passed).toBe(true);
+      expect(report.reconciliation.passed).toBe(false);
     }
   });
 
@@ -41,7 +40,8 @@ describe('statement totals independent of classification', () => {
   });
 
   it('uses summary evidence to avoid double-counting separately printed overlapping finance charges', () => {
-    const overlapping = { ...summary, interestCharged: 64.86 };
+    const overlapping = { ...summary, totalDue: 42750.34, interestCharged: 64.86 };
+    expect(verifyStatement('', rows, { ...overlapping, totalDue: 42750 }).ccAggregate?.transactionSums.statementDebits).toBeUndefined();
     expect(verifyStatement('', rows, overlapping).ccAggregate?.transactionSums.statementDebits).toBe(43172.99);
   });
 

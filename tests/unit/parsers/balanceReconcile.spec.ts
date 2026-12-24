@@ -22,124 +22,50 @@ describe('pickBoundaryBalances', () => {
   });
 });
 
-describe('reconcileBalances', () => {
-  const base = {
-    summaryOpening: 0,
-    summaryClosing: 49154.62,
-    txnOpening: 90117.27,
-    txnClosing: 49154.62,
-    runningOpening: 90117.27,
-    runningClosing: 49154.62,
-    totalDebits: 167962.05,
-    totalCredits: 126999.40,
-  };
+describe('reconcileBalances — labelled endpoints only', () => {
+  const base = { summaryOpening: null, summaryClosing: null, txnOpening: null, txnClosing: null,
+    totalDebits: 100, totalCredits: 0 };
 
-  it('prefers labelled transaction boundary rows when both opening and closing are present and reconcile', () => {
-    // 90117.27 + 126999.40 - 167962.05 = 49154.62
-    const r = reconcileBalances(base);
-    expect(r.openingBalance).toBe(90117.27);
-    expect(r.closingBalance).toBe(49154.62);
-    expect(r.openingSource).toBe('transactions');
-    expect(r.closingSource).toBe('transactions');
-  });
-
-  it('uses summary balances when no transaction boundary rows are present and summary reconciles', () => {
-    const r = reconcileBalances({
-      summaryOpening: 1000,
-      summaryClosing: 1250,
-      txnOpening: null,
-      txnClosing: null,
-      runningOpening: null,
-      runningClosing: null,
-      totalDebits: 250,
-      totalCredits: 500,
+  it('prefers labelled table endpoints when they reconcile', () => {
+    expect(reconcileBalances({ ...base, summaryOpening: 2000, summaryClosing: 1900,
+      txnOpening: 1000, txnClosing: 900 })).toMatchObject({
+      openingBalance: 1000, closingBalance: 900, openingSource: 'transactions', closingSource: 'transactions',
     });
-    expect(r.openingSource).toBe('summary');
-    expect(r.closingSource).toBe('summary');
-    expect(r.openingBalance).toBe(1000);
-    expect(r.closingBalance).toBe(1250);
   });
-
-  it('uses labelled opening plus running-balance closing when closing boundary row is absent', () => {
-    const r = reconcileBalances({
-      summaryOpening: 0,
-      summaryClosing: 0,
-      txnOpening: 90117.27,
-      txnClosing: null,
-      runningOpening: 90117.27,
-      runningClosing: 49154.62,
-      totalDebits: 167962.05,
-      totalCredits: 126999.40,
+  it('uses labelled summary values when table endpoints are absent', () => {
+    expect(reconcileBalances({ ...base, summaryOpening: 1000, summaryClosing: 900 })).toMatchObject({
+      openingBalance: 1000, closingBalance: 900, openingSource: 'summary', closingSource: 'summary',
     });
-    expect(r.openingBalance).toBe(90117.27);
-    expect(r.closingBalance).toBe(49154.62);
-    expect(r.openingSource).toBe('transactions');
-    expect(r.closingSource).toBe('running_balance');
   });
-
-  it('uses running-balance opening plus labelled closing when opening boundary row is absent', () => {
-    const r = reconcileBalances({
-      summaryOpening: 0,
-      summaryClosing: 49154.62,
-      txnOpening: null,
-      txnClosing: 49154.62,
-      runningOpening: 90117.27,
-      runningClosing: 49154.62,
-      totalDebits: 167962.05,
-      totalCredits: 126999.40,
-    });
-    expect(r.openingBalance).toBe(90117.27);
-    expect(r.closingBalance).toBe(49154.62);
-    expect(r.openingSource).toBe('running_balance');
-    expect(r.closingSource).toBe('transactions');
+  it.each([
+    { summaryOpening: null, summaryClosing: 900, openingBalance: null, closingBalance: 900 },
+    { summaryOpening: 1000, summaryClosing: null, openingBalance: 1000, closingBalance: null },
+    { summaryOpening: null, summaryClosing: null, openingBalance: null, closingBalance: null },
+  ])('preserves missing labelled endpoints: %j', ({ summaryOpening, summaryClosing, openingBalance, closingBalance }) => {
+    expect(reconcileBalances({ ...base, summaryOpening, summaryClosing })).toMatchObject({ openingBalance, closingBalance });
   });
-
-  it('uses running balances when both labelled boundary rows are absent and summary is mangled', () => {
-    const r = reconcileBalances({
-      summaryOpening: 0,
-      summaryClosing: 0,
-      txnOpening: null,
-      txnClosing: null,
-      runningOpening: 90117.27,
-      runningClosing: 49154.62,
-      totalDebits: 167962.05,
-      totalCredits: 126999.40,
+  it.each([0, -1000])('retains a legitimate labelled opening of %s', opening => {
+    expect(reconcileBalances({ ...base, summaryOpening: opening, summaryClosing: opening - 100 })).toMatchObject({
+      openingBalance: opening, closingBalance: opening - 100,
     });
-    expect(r.openingSource).toBe('running_balance');
-    expect(r.closingSource).toBe('running_balance');
-    expect(r.openingBalance).toBe(90117.27);
-    expect(r.closingBalance).toBe(49154.62);
   });
-
-  it('keeps a legitimate zero from the highest-priority reconciled pair', () => {
-    const r = reconcileBalances({
-      summaryOpening: 50,
-      summaryClosing: 0,
-      txnOpening: 0,
-      txnClosing: 0,
-      runningOpening: 0,
-      runningClosing: 0,
-      totalDebits: 100,
-      totalCredits: 100,
-    });
-    expect(r.openingSource).toBe('transactions');
-    expect(r.openingBalance).toBe(0);
+  it('warns and retains labelled values when totals genuinely disagree', () => {
+    const result = reconcileBalances({ ...base, summaryOpening: 1000, summaryClosing: 800 });
+    expect(result).toMatchObject({ openingBalance: 1000, closingBalance: 800 });
+    expect(result.warning).toContain('No balance source pair reconciled');
   });
-
-  it('returns null/none when all sources are absent', () => {
-    const r = reconcileBalances({
-      summaryOpening: null,
-      summaryClosing: null,
-      txnOpening: null,
-      txnClosing: null,
-      runningOpening: null,
-      runningClosing: null,
-      totalDebits: 0,
-      totalCredits: 0,
-    });
-    expect(r.openingSource).toBe('none');
-    expect(r.closingSource).toBe('none');
-    expect(r.openingBalance).toBeNull();
-    expect(r.closingBalance).toBeNull();
+  it('warns about disagreeing labelled sources, without hiding either mismatch', () => {
+    const result = reconcileBalances({ ...base, summaryOpening: 2000, summaryClosing: 1900,
+      txnOpening: 1000, txnClosing: 900 });
+    expect(result.warning).toContain('Opening balance differs');
+    expect(result.warning).toContain('Closing balance differs');
+  });
+  it.each([0.01, 0.001, 1])('does not prefer a table balance off by %s over an exact summary', gap => {
+    const result = reconcileBalances({ ...base, txnOpening: 500, txnClosing: 400 + gap, summaryClosing: 400 });
+    expect(result.closingSource).toBe('summary');
+    expect(result.warning).toContain('Closing balance differs');
+  });
+  it('does not treat floating point addition noise as a real difference', () => {
+    expect(reconcileBalances({ ...base, txnOpening: 1, txnClosing: 0.7, totalDebits: 0.1 + 0.2 }).warning).toBeUndefined();
   });
 });

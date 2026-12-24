@@ -45,12 +45,12 @@ describe('A-11 verification availability is separate from discrepancies', () => 
     expect(verificationChecks(r)).toMatchObject({ failed: true, unavailable: true });
     expect(buildVerificationWarnings('credit_card', r).join(' ')).toContain('statement totals do not fully reconcile');
   });
-  it.each([109.99, 110])('keeps the existing card comparison tolerance for debits of %s', totalDebits => {
+  it.each([100, 100.01, 109.99, 110])('reports every known debit discrepancy even without credits (%s)', totalDebits => {
     const r = card();
     if (!r.ccAggregate) throw Error('Expected card fixture');
     r.ccAggregate.transactionSums = { passed: false, totalDebits, totalCredits: 0, totalFees: 0,
       statementDebits: 100, comparisonIssue: 'Credit total missing' };
-    expect(transactionCheckStatus(r)).toBe(totalDebits === 110 ? 'mismatch' : 'unavailable');
+    expect(transactionCheckStatus(r)).toBe(totalDebits !== 100 ? 'mismatch' : 'unavailable');
   });
   it('does not conceal a known credit discrepancy because the debit total is missing', () => {
     const r = card();
@@ -67,5 +67,32 @@ describe('A-11 verification availability is separate from discrepancies', () => 
     const r = verifyStatement('2024-01-15 Test Transaction 100 debit', [row], meta);
     expect(verificationChecks(r)).toMatchObject({ failed: false, passed: true });
     expect(applyVerificationReviewReasons([row], r)[0].reviewReasons).toContain('subtype_inferred');
+  });
+});
+
+describe('saved report compatibility', () => {
+  it.each([0, 95])('uses the bank balance when the report lacks card comparisons regardless of confidence %s', overallConfidence => {
+    for (const passed of [false, true]) {
+      const old = { ...report({ passed }), overallConfidence };
+      expect(verificationChecks(old)).toMatchObject({ passed, transactions: undefined });
+    }
+  });
+  it('uses both card results instead of the fallback bank field or score', () => {
+    const old = card();
+    if (!old.ccAggregate) throw Error('Expected card fixture');
+    old.overallConfidence = 0;
+    old.ccAggregate.statementTotals = { passed: true };
+    old.ccAggregate.transactionSums = { passed: true, totalDebits: 100, totalCredits: 0, totalFees: 0 };
+    expect(verificationChecks(old).passed).toBe(true);
+    old.overallConfidence = 100;
+    old.ccAggregate.statementTotals = { passed: false, computedTotalDue: 100, statementTotalDue: 110 };
+    expect(verificationChecks(old).failed).toBe(true);
+  });
+  it('reassesses numerical evidence even if an older report accepted a difference', () => {
+    expect(balanceCheckStatus(report({ passed: true, computed: 100, fromStatement: 100.01 }))).toBe('mismatch');
+    const old = card();
+    if (!old.ccAggregate) throw Error('Expected card fixture');
+    old.ccAggregate.transactionSums = { passed: true, totalDebits: 100, statementDebits: 100.01, totalCredits: 0, totalFees: 0 };
+    expect(transactionCheckStatus(old)).toBe('mismatch');
   });
 });

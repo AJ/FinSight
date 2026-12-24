@@ -2,6 +2,8 @@ import { Transaction } from "@/types";
 import { verifyStatement } from "@/lib/verification/verificationEngine";
 import type { VerificationReport } from "@/lib/verification/verificationEngine";
 import type { ExtractionBundle } from "@/lib/parsers/contracts";
+import { createCurrencyDecimalFormatter } from '@/lib/currencyPrecision';
+import { balanceExplanation, verificationChecks } from '@/lib/verification/verificationStatus';
 
 function mergeVerificationConfidence(
   transactions: Transaction[],
@@ -29,27 +31,29 @@ function mergeVerificationConfidence(
       ...t.toJSON(),
       // The report scores confidence 0-100 (a weighted sum in verificationEngine).
       // Transaction.verificationConfidence is 0-1, matching categoryConfidence and
-      // llmConfidence, and what ReviewTransactionRow's thresholds expect. Normalize
+      // llmConfidence (the extraction score), and what ReviewTransactionRow's thresholds expect. Normalize
       // at this boundary so the report's native scale doesn't leak onto the model.
       verificationConfidence: typeof raw === 'number' ? raw / 100 : undefined,
     });
   });
 }
 
-function buildVerificationWarning(
-  inputs: ExtractionBundle['verificationInputs'],
+export function buildVerificationWarnings(
+  kind: 'bank' | 'credit_card',
   report: VerificationReport,
 ): string[] {
-  if (!inputs) return [];
-
-  if (inputs.kind === "bank") {
-    if (!report.reconciliation.passed) {
+  const checks = verificationChecks(report);
+  if (kind === "bank") {
+    if (checks.balance === 'unavailable') {
+      return [`Balance verification unavailable. ${balanceExplanation(report)}`];
+    }
+    if (checks.balance === 'mismatch') {
       // Primary failure: numbers don't balance
-      const diff = report.reconciliation.difference?.toFixed(2) ?? "unknown";
-      const flagged = report.rejected.length;
+      const { currency, difference } = report.reconciliation;
+      const diff = difference === undefined ? undefined : currency
+        ? createCurrencyDecimalFormatter(currency)(difference) + ' ' + currency : String(difference);
       return [
-        `Balance reconciliation difference of ${diff}.` +
-        (flagged > 0 ? ` ${flagged} transaction(s) flagged.` : '') +
+        `Balance reconciliation${diff !== undefined ? ` difference of ${diff}` : ' mismatch'}.` +
         ` Review carefully or re-upload the statement.`,
       ];
     }
@@ -58,9 +62,8 @@ function buildVerificationWarning(
       // Numbers balance but some transactions unverified
       return [
         `Reconciliation balanced but ${report.rejected.length} transaction(s) ` +
-        `could not be verified against source text ` +
-        `(overall confidence: ${report.overallConfidence}%). ` +
-        `Review flagged transactions before import.`,
+        `could not be fully checked against source text. ` +
+        `Compare the imported transactions with the statement before import.`,
       ];
     }
 
@@ -69,36 +72,44 @@ function buildVerificationWarning(
 
   // CC: check ccAggregate
   if (report.ccAggregate) {
-    const totalsPassed = report.ccAggregate.statementTotals.passed;
-    const sumsPassed = report.ccAggregate.transactionSums.passed;
+    const totalsFailed = checks.balance === 'mismatch';
+    const sumsFailed = checks.transactions === 'mismatch';
+    const unavailableWarnings: string[] = [];
+    if (checks.balance === 'unavailable') unavailableWarnings.push(balanceExplanation(report));
+    const issue = report.ccAggregate.transactionSums.comparisonIssue;
+    if (issue || checks.transactions === 'unavailable') {
+      unavailableWarnings.push(issue ?? 'Transaction totals could not be verified.');
+    }
 
-    if (!totalsPassed && !sumsPassed) {
-      const flagged = report.rejected.length;
+    if (totalsFailed && sumsFailed) {
       return [
         `Credit card statement verification failed: totals and transaction sums do not reconcile.` +
-        (flagged > 0 ? ` ${flagged} transaction(s) flagged.` : '') +
         ` Review carefully before import.`,
+        ...unavailableWarnings,
       ];
     }
 
-    if (!totalsPassed) {
+    if (totalsFailed) {
       return [
         `Credit card statement totals do not fully reconcile. Review carefully before import.`,
+        ...unavailableWarnings,
       ];
     }
 
-    if (!sumsPassed) {
+    if (sumsFailed) {
       return [
-        `Credit card transaction sums do not fully reconcile. Review flagged transactions before import.`,
+        `Credit card transaction sums do not fully reconcile. Compare the debit and credit totals before import.`,
+        ...unavailableWarnings,
       ];
     }
+
+    if (unavailableWarnings.length > 0) return unavailableWarnings;
 
     if (report.rejected.length > 0) {
       return [
         `Reconciliation balanced but ${report.rejected.length} transaction(s) ` +
-        `could not be verified against source text ` +
-        `(overall confidence: ${report.overallConfidence}%). ` +
-        `Review flagged transactions before import.`,
+        `could not be fully checked against source text. ` +
+        `Compare the imported transactions with the statement before import.`,
       ];
     }
   }
@@ -113,16 +124,13 @@ export function attachVerificationToExtractionBundle(
 
   const inputs = bundle.verificationInputs;
 
-  // Verify the CLASSIFIED transactions (bundle.transactions), not inputs.transactions. The
-  // verification inputs are built at extraction time (pre-classification) and carry no subtypes,
-  // so the CC aggregate's subtype sums (totalPayments, totalPurchases, …) would all read 0 if
-  // verified against them. Classification only changes category/subtype/confidence — never
-  // id/amount/date/description/type — so matching against the classified set is identical, and
-  // the aggregate now reflects the classified subtypes (D3: extract → classify → verify).
+  // Verify the current classified rows. Aggregate comparisons use direction and amount,
+  // not subtype, so a category correction cannot change a combined statement total.
   const report = verifyStatement(
     inputs.rawText,
     bundle.transactions,
     { kind: inputs.kind, ...inputs.meta },
+    bundle.dateOrderEvidence,
   );
 
   return {
@@ -131,7 +139,7 @@ export function attachVerificationToExtractionBundle(
     verificationReport: report,
     warnings: [
       ...bundle.warnings,
-      ...buildVerificationWarning(inputs, report),
+      ...buildVerificationWarnings(inputs.kind, report),
     ],
   };
 }

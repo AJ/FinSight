@@ -1,22 +1,25 @@
-// Reconcile opening/closing balances from independent extraction sources.
+// Select explicitly labelled opening/closing balances from extraction passes.
 //
 // Explicit labelled boundary rows from the transaction table are strongest. Summary fields are
-// useful but can be corrupted by PDF label/value grid flattening. Running balances are a weaker
-// fallback: they are not labelled opening/closing rows, but they are statement-provided balances
-// and can rescue statements where only one boundary row is present.
+// useful but can be corrupted by PDF label/value grid flattening. Ordinary running
+// balances are not statement endpoints and must not supply missing labelled values.
 
-const TOLERANCE = 1.0; // Rs 1 - matches the recon engine's AMOUNT_TOLERANCE
+import { currencyScale, minorUnits } from '@/lib/currencyPrecision';
+import { CURRENCY_DB } from './currencyDetector';
+
+// Boundary selection precedes currency resolution. Preserve the finest supported
+// unit when converting the floating-point sums from the transaction pass.
+// Final verification separately enforces the actual billed currency's precision.
+export const extractionScale = Math.max(...CURRENCY_DB.map(({ code }) => currencyScale(code)));
 
 type Balance = number | null | undefined;
-type Source = 'transactions' | 'summary' | 'running_balance' | 'none';
+type Source = 'transactions' | 'summary' | 'none';
 
 export interface BalanceReconcileInput {
   summaryOpening: Balance;
   summaryClosing: Balance;
   txnOpening: Balance;
   txnClosing: Balance;
-  runningOpening: Balance;
-  runningClosing: Balance;
   totalDebits: number;
   totalCredits: number;
 }
@@ -46,7 +49,8 @@ function candidates(...values: Array<{ value: Balance; source: Candidate['source
 }
 
 function balanceMatches(opening: number, closing: number, totalCredits: number, totalDebits: number): boolean {
-  return Math.abs((opening + totalCredits - totalDebits) - closing) <= TOLERANCE;
+  const units = (value: number) => minorUnits(value, extractionScale);
+  return units(opening) + units(totalCredits) - units(totalDebits) === units(closing);
 }
 
 /**
@@ -70,12 +74,10 @@ export function reconcileBalances(input: BalanceReconcileInput): BalanceReconcil
   const openingCandidates = candidates(
     { value: input.txnOpening, source: 'transactions', priority: 0 },
     { value: input.summaryOpening, source: 'summary', priority: 1 },
-    { value: input.runningOpening, source: 'running_balance', priority: 2 },
   );
   const closingCandidates = candidates(
     { value: input.txnClosing, source: 'transactions', priority: 0 },
     { value: input.summaryClosing, source: 'summary', priority: 1 },
-    { value: input.runningClosing, source: 'running_balance', priority: 2 },
   );
 
   let bestPair: { opening: Candidate; closing: Candidate; score: number } | null = null;
@@ -95,14 +97,14 @@ export function reconcileBalances(input: BalanceReconcileInput): BalanceReconcil
   const closing = bestPair?.closing ?? fallbackClosing;
 
   const warningParts: string[] = [];
-  if (isNum(input.txnOpening) && isNum(input.summaryOpening) && Math.abs(input.txnOpening - input.summaryOpening) > TOLERANCE) {
+  if (isNum(input.txnOpening) && isNum(input.summaryOpening) && input.txnOpening !== input.summaryOpening) {
     warningParts.push(`Opening balance differs between transaction boundary (${input.txnOpening}) and summary (${input.summaryOpening}); used ${opening?.source ?? 'none'} (${opening?.value ?? 'null'}).`);
   }
-  if (isNum(input.txnClosing) && isNum(input.summaryClosing) && Math.abs(input.txnClosing - input.summaryClosing) > TOLERANCE) {
+  if (isNum(input.txnClosing) && isNum(input.summaryClosing) && input.txnClosing !== input.summaryClosing) {
     warningParts.push(`Closing balance differs between transaction boundary (${input.txnClosing}) and summary (${input.summaryClosing}); used ${closing?.source ?? 'none'} (${closing?.value ?? 'null'}).`);
   }
   if (!bestPair && opening && closing) {
-    warningParts.push(`No balance source pair reconciled within ${TOLERANCE}; used highest-priority available sources.`);
+    warningParts.push(`No balance source pair reconciled exactly; used highest-priority available sources.`);
   }
 
   return {

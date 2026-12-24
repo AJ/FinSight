@@ -4,7 +4,13 @@ import { hasHardReason, type ReviewReason } from '@/lib/review/reviewReasons';
 // The review-page commit gate is `pendingTransactions.some((t) => hasHardReason(t.reviewReasons))`.
 // This pins the predicate over the reason lists the page actually sees, independent of the
 // Transaction class — no factory or `as any` needed.
-describe('review page commit gate (hard-subset check on the list)', () => {
+// Page and final-write prevention are exercised by reviewGating and real finalizer tests.
+describe('hard-reason predicate over reason lists', () => {
+  it('recognizes classification_unresolved as a hard reason', () => {
+    expect([['classification_unresolved'] as ReviewReason[]].some(hasHardReason)).toBe(true);
+    expect([[] as ReviewReason[]].some(hasHardReason)).toBe(false);
+  });
+
   it('blocks when any transaction carries a hard reason', () => {
     const lists: ReviewReason[][] = [
       ['low_confidence'],
