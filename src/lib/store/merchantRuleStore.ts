@@ -4,15 +4,13 @@ import { debugLog, debugSensitive } from "@/lib/utils/debug";
 import {
   applyMerchantRuleDecision,
   findMatchingMerchantRule,
-  isLegacyMerchantRule,
-  migrateLegacyMerchantRule,
   MerchantRule,
   MerchantRuleDecision,
   MerchantRuleMatchInput,
 } from "@/lib/categorization/merchantRules";
 
 const MAX_MERCHANT_RULES = 1000;
-const MERCHANT_RULE_STORE_VERSION = 1;
+const MERCHANT_RULE_STORE_VERSION = 2;
 
 interface MerchantRuleStoreState {
   rules: MerchantRule[];
@@ -27,26 +25,6 @@ function sortAndTrimRules(rules: MerchantRule[]): MerchantRule[] {
   return [...rules]
     .sort((a, b) => b.lastConfirmedAt.localeCompare(a.lastConfirmedAt))
     .slice(0, MAX_MERCHANT_RULES);
-}
-
-function migratePersistedMerchantRuleState(
-  persisted: unknown,
-): Pick<MerchantRuleStoreState, "rules"> {
-  const state = persisted as {
-    rules?: unknown[];
-  };
-
-  const migratedRules = Array.isArray(state?.rules)
-    ? state.rules
-        .map((rule) =>
-          isLegacyMerchantRule(rule) ? migrateLegacyMerchantRule(rule) : (rule as MerchantRule),
-        )
-        .filter(Boolean)
-    : [];
-
-  return {
-    rules: sortAndTrimRules(migratedRules),
-  };
 }
 
 export const useMerchantRuleStore = create<MerchantRuleStoreState>()(
@@ -100,8 +78,18 @@ export const useMerchantRuleStore = create<MerchantRuleStoreState>()(
     {
       name: "merchant-rule-storage",
       version: MERCHANT_RULE_STORE_VERSION,
-      migrate: (persisted) =>
-        migratePersistedMerchantRuleState(persisted) as MerchantRuleStoreState,
+      partialize: ({ rules }) => ({ rules }),
+      // Versions 0 and 1 shortened names and could combine unrelated merchants.
+      // The last sample cannot identify which merchant each old vote came from.
+      migrate: (_, version) => {
+        if (version > MERCHANT_RULE_STORE_VERSION) throw new Error('Unsupported merchant rule version');
+        return { rules: [] };
+      },
+      merge: (persisted, current) => {
+        const saved = persisted as Partial<Pick<MerchantRuleStoreState, 'rules'>> | undefined;
+        const rules = Array.isArray(saved?.rules) ? saved.rules.filter(Boolean) : [];
+        return { ...current, rules: sortAndTrimRules(rules) };
+      },
     },
   ),
 );

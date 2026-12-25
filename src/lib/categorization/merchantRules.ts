@@ -1,4 +1,3 @@
-import { normalizeMerchantName } from "@/lib/categorizer";
 import type { SourceType, Transaction } from "@/types";
 import { debugLog } from "@/lib/utils/debug";
 
@@ -10,8 +9,8 @@ export type MerchantRuleStatusReason =
   | "conflict"
   | "dominance-restored";
 
-export const MERCHANT_RULE_MIN_CONFIRMATIONS = 3;
-export const MERCHANT_RULE_MIN_LEAD = 2;
+const MERCHANT_RULE_MIN_CONFIRMATIONS = 3;
+const MERCHANT_RULE_MIN_LEAD = 2;
 
 export interface MerchantRule {
   merchantKey: string;
@@ -28,17 +27,6 @@ export interface MerchantRule {
   statusReason?: MerchantRuleStatusReason;
 }
 
-export interface LegacyMerchantRule {
-  merchantKey: string;
-  categoryId: string;
-  direction: MerchantRuleDirection;
-  sourceType: MerchantRuleSourceType;
-  confirmations: number;
-  lastConfirmedAt: string;
-  sampleDescription: string;
-  ambiguous?: boolean;
-}
-
 export interface MerchantRuleMatchInput {
   merchantKey: string;
   direction: MerchantRuleDirection;
@@ -53,35 +41,24 @@ export interface MerchantRuleDecision {
   sampleDescription: string;
 }
 
-const PAYMENT_RAIL_NOISE =
-  /\b(?:upi|neft|imps|rtgs|ach|payzapp|xfer|utr|rrn)\b/gi;
-const REF_NOISE =
-  /\b(?:ref|ref#|reference|order|txn|txnid|auth|approval)\b[:#-]?\s*[a-z0-9-]+/gi;
-const DATE_TIME_NOISE =
-  /\b\d{1,2}[:/-]\d{1,2}(?:[:/-]\d{1,4})?(?:\s+\d{1,2}:\d{2})?\b/g;
-
-export function buildMerchantKey(rawText?: string): string {
+/** Identity comparison only: never reinterpret a supplied name as a brand or remove name components. */
+export function buildMerchantKey(rawText?: string | null): string {
   if (!rawText || !rawText.trim()) {
     return "__unknown__";
   }
 
-  return normalizeMerchantName(rawText)
-    .replace(/\([^)]*\)/g, " ")
-    .replace(REF_NOISE, " ")
-    .replace(DATE_TIME_NOISE, " ")
-    .replace(/\b\d{6,}\b/g, " ")
-    .replace(PAYMENT_RAIL_NOISE, " ")
-    .replace(/[^A-Za-z0-9& ]/g, " ")
-    .replace(/\s+/g, " ")
+  return rawText.replace(/\s+/g, " ")
     .trim()
-    .toUpperCase();
+    .toUpperCase()
+    // The same accented letter may be encoded as one character or two.
+    .normalize('NFC');
 }
 
 export function getMerchantRuleInput(
   transaction: Pick<Transaction, "description" | "merchant" | "type" | "sourceType">,
 ): MerchantRuleMatchInput {
   return {
-    merchantKey: buildMerchantKey(transaction.merchant || transaction.description),
+    merchantKey: buildMerchantKey(transaction.merchant?.trim() || transaction.description),
     direction: transaction.type,
     sourceType: transaction.sourceType ?? "any",
   };
@@ -93,52 +70,13 @@ export function getMerchantRuleDecision(
     "description" | "merchant" | "type" | "sourceType" | "category"
   >,
 ): MerchantRuleDecision | null {
-  const merchantKey = buildMerchantKey(transaction.merchant || transaction.description);
-  if (!merchantKey) {
-    return null;
-  }
+  const input = getMerchantRuleInput(transaction);
+  if (input.merchantKey === '__unknown__') return null;
 
   return {
-    merchantKey,
+    ...input,
     categoryId: transaction.category.id,
-    direction: transaction.type,
-    sourceType: transaction.sourceType ?? "any",
     sampleDescription: transaction.description,
-  };
-}
-
-export function isLegacyMerchantRule(rule: unknown): rule is LegacyMerchantRule {
-  const candidate = rule as Partial<LegacyMerchantRule> & {
-    categoryVotes?: unknown;
-    totalConfirmations?: unknown;
-  };
-
-  return (
-    typeof candidate?.merchantKey === "string" &&
-    typeof candidate?.categoryId === "string" &&
-    typeof candidate?.confirmations === "number" &&
-    candidate?.categoryVotes === undefined &&
-    candidate?.totalConfirmations === undefined
-  );
-}
-
-export function migrateLegacyMerchantRule(legacyRule: LegacyMerchantRule): MerchantRule {
-  const confirmations = Math.max(legacyRule.confirmations, 1);
-  return {
-    merchantKey: legacyRule.merchantKey,
-    direction: legacyRule.direction,
-    sourceType: legacyRule.sourceType,
-    categoryVotes: {
-      [legacyRule.categoryId]: confirmations,
-    },
-    activeCategoryId: legacyRule.ambiguous ? undefined : legacyRule.categoryId,
-    status: legacyRule.ambiguous ? "ambiguous" : "confident",
-    lastConfirmedCategoryId: legacyRule.categoryId,
-    lastConfirmedAt: legacyRule.lastConfirmedAt,
-    sampleDescription: legacyRule.sampleDescription,
-    totalConfirmations: confirmations,
-    runnerUpCategoryId: undefined,
-    statusReason: legacyRule.ambiguous ? "conflict" : "single-category",
   };
 }
 
@@ -177,7 +115,7 @@ export function applyMerchantRuleDecision(
   );
   const resolvedState = resolveMerchantRuleState(categoryVotes);
 
-  debugLog('MerchantRules', '[DISAMBIGUATION]', {
+  debugLog({ file: 'lib/categorization/merchantRules.ts', method: 'applyMerchantRuleDecision', sensitive: true }, 'MerchantRules', '[DISAMBIGUATION]', {
     merchantKey: existingRule.merchantKey,
     beforeStatus: existingRule.status,
     afterStatus: resolvedState.status,
@@ -271,12 +209,11 @@ export function findMatchingMerchantRule(
   rules: MerchantRule[],
   input: MerchantRuleMatchInput,
 ): MerchantRule | null {
+  if (input.merchantKey === '__unknown__') return null;
   const candidates = rules
     .filter(
       (rule) =>
         rule.merchantKey === input.merchantKey &&
-        rule.status === "confident" &&
-        !!rule.activeCategoryId &&
         (rule.direction === input.direction || rule.direction === "any") &&
         (rule.sourceType === input.sourceType || rule.sourceType === "any"),
     )
@@ -296,11 +233,13 @@ export function findMatchingMerchantRule(
     (rule) => getSpecificityScore(rule, input) === getSpecificityScore(best, input),
   );
 
-  if (tied.some((rule) => rule.activeCategoryId !== best.activeCategoryId)) {
+  // A specific conflict must block a broader rule, even if it has more votes.
+  if (tied.some((rule) => rule.status !== "confident" || !rule.activeCategoryId ||
+    rule.activeCategoryId !== best.activeCategoryId)) {
     return null;
   }
 
-  debugLog('MerchantRules', '[MATCH]', {
+  debugLog({ file: 'lib/categorization/merchantRules.ts', method: 'findMatchingMerchantRule', sensitive: true }, 'MerchantRules', '[MATCH]', {
     inputKey: input.merchantKey,
     inputDirection: input.direction,
     candidateCount: candidates.length,

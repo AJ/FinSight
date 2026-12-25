@@ -149,93 +149,60 @@ describe('merchantRuleStore', () => {
     });
   });
 
-  describe('persist migration', () => {
-    it('starts with empty rules after clear', () => {
-      const { rules } = useMerchantRuleStore.getState();
-      expect(rules).toEqual([]);
+  describe('merchant identity upgrade', () => {
+    it.each([0, 1])('resets version %i once and retains fresh corrections', async version => {
+      const oldRule = version === 0
+        ? { merchantKey: 'APPLE', categoryId: 'dining', confirmations: 3, direction: 'debit',
+            sourceType: 'bank', sampleDescription: 'APPLETON HOTEL', lastConfirmedAt: '2025-01-01' }
+        : makeRule('APPLE', { sampleDescription: 'APPLETON HOTEL' });
+      const key = 'merchant-rule-storage';
+      localStorage.setItem(key, JSON.stringify({ version, state: { rules: [oldRule] } }));
+      await useMerchantRuleStore.persist.rehydrate();
+      expect(useMerchantRuleStore.getState().rules).toEqual([]);
+      expect(JSON.parse(localStorage.getItem(key)!)).toEqual({ version: 2, state: { rules: [] } });
+      useMerchantRuleStore.getState().upsertRule(makeDecision('APPLETON HOTEL', 'dining'));
+      await useMerchantRuleStore.persist.rehydrate();
+      expect(useMerchantRuleStore.getState().rules).toMatchObject([
+        { merchantKey: 'APPLETON HOTEL', activeCategoryId: 'dining', totalConfirmations: 1 },
+      ]);
     });
 
-    it('migrates legacy-format rules from localStorage on rehydration', async () => {
-      // Legacy rule format has `categoryId` + `confirmations` but no `categoryVotes` or `totalConfirmations`
-      const legacyRule = {
-        merchantKey: 'LEGACY_MERCHANT',
-        categoryId: 'shopping',
-        direction: 'debit',
-        sourceType: 'bank',
-        confirmations: 5,
-        lastConfirmedAt: '2024-03-15T10:00:00.000Z',
-        sampleDescription: 'Payment to LEGACY_MERCHANT',
-      };
+    it('restores valid current rules without null entries and tolerates a missing collection', async () => {
+      const valid = makeRule('VALID');
+      for (const rules of [null, [null, valid, null]]) {
+        localStorage.setItem('merchant-rule-storage', JSON.stringify({ version: 2, state: { rules } }));
+        await useMerchantRuleStore.persist.rehydrate();
+        expect(useMerchantRuleStore.getState().rules).toEqual(rules ? [valid] : []);
+      }
+    });
 
-      const modernRule = makeRule('MODERN_MERCHANT', {
-        lastConfirmedAt: '2024-04-01T10:00:00.000Z',
+    it('keeps a tie and one-vote lead unresolved, then restores confidence at three to one', async () => {
+      const input = makeDecision('MARKET', 'shopping');
+      const vote = (category: string) => useMerchantRuleStore.getState().upsertRule(makeDecision('MARKET', category));
+      vote('shopping');
+      vote('dining');
+      expect(useMerchantRuleStore.getState().getRule(input)).toBeUndefined();
+      expect(useMerchantRuleStore.getState().rules[0]).toMatchObject({
+        status: 'ambiguous', runnerUpCategoryId: 'shopping', categoryVotes: { dining: 1, shopping: 1 },
       });
-
-      const persisted = {
-        state: {
-          rules: [legacyRule, modernRule],
-        },
-        version: 0,
-      };
-
-      localStorage.setItem('merchant-rule-storage', JSON.stringify(persisted));
-
-      // Re-import the store to trigger persist migrate
-      const { useMerchantRuleStore: freshStore } = await import('@/lib/store/merchantRuleStore?' + Date.now());
-
-      const rules = freshStore.getState().rules;
-      expect(rules.length).toBe(2);
-
-      // Legacy rule should be migrated to new format
-      const migrated = rules.find((r: MerchantRule) => r.merchantKey === 'LEGACY_MERCHANT');
-      expect(migrated).toBeDefined();
-      expect(migrated!.activeCategoryId).toBe('shopping');
-      expect(migrated!.categoryVotes).toEqual({ shopping: 5 });
-      expect(migrated!.totalConfirmations).toBe(5);
-      expect(migrated!.status).toBe('confident');
-
-      // Modern rule should be unchanged
-      const modern = rules.find((r: MerchantRule) => r.merchantKey === 'MODERN_MERCHANT');
-      expect(modern).toBeDefined();
-      expect(modern!.activeCategoryId).toBe('groceries');
-
-      // Clean up
-      localStorage.removeItem('merchant-rule-storage');
-    });
-
-    it('handles null rules in persisted state', async () => {
-      const persisted = {
-        state: { rules: null },
-        version: 0,
-      };
-      localStorage.setItem('merchant-rule-storage', JSON.stringify(persisted));
-      const { useMerchantRuleStore: freshStore } = await import('@/lib/store/merchantRuleStore?' + Date.now());
-      expect(freshStore.getState().rules).toEqual([]);
-      localStorage.removeItem('merchant-rule-storage');
-    });
-
-    it('handles rules array containing null entries', async () => {
-      const validRule = makeRule('VALID');
-      const persisted = {
-        state: { rules: [null, validRule, null] },
-        version: 0,
-      };
-      localStorage.setItem('merchant-rule-storage', JSON.stringify(persisted));
-      const { useMerchantRuleStore: freshStore } = await import('@/lib/store/merchantRuleStore?' + Date.now());
-      const rules = freshStore.getState().rules;
-      expect(rules.length).toBe(1);
-      expect(rules[0].merchantKey).toBe('VALID');
-      localStorage.removeItem('merchant-rule-storage');
+      vote('shopping');
+      await useMerchantRuleStore.persist.rehydrate();
+      expect(useMerchantRuleStore.getState().getRule(input)).toBeUndefined();
+      vote('shopping');
+      await useMerchantRuleStore.persist.rehydrate();
+      expect(useMerchantRuleStore.getState().getRule(input)).toMatchObject({
+        activeCategoryId: 'shopping', categoryVotes: { shopping: 3, dining: 1 },
+        statusReason: 'dominance-restored', totalConfirmations: 4,
+      });
     });
   });
 
   describe('sortAndTrimRules trim boundary', () => {
     it('exactly 1000 rules are kept when 1001 exist after upsert', () => {
-      // Create 1000 rules with incrementing timestamps so sort is deterministic
+      // Create 1000 rules with one-minute intervals so sort is deterministic
       const manyRules: MerchantRule[] = Array.from({ length: 1000 }, (_, i) =>
         makeRule(`RULE_${String(i).padStart(4, '0')}`, {
-          lastConfirmedAt: new Date(2024, 0, 1 + i).toISOString(),
-          totalConfirmations: 1,
+          lastConfirmedAt: new Date(Date.UTC(2024, 0, 1, 0, i)).toISOString(),
         }),
       );
       useMerchantRuleStore.setState({ rules: manyRules });
@@ -251,7 +218,7 @@ describe('merchantRuleStore', () => {
       expect(extra).toBeDefined();
 
       // The oldest rule (RULE_0000 with date 2024-01-01) should have been trimmed
-      // since all other rules have later dates (RULE_0001=Jan 2, ..., RULE_0999=Oct 27)
+      // since all other rules have later timestamps
       const oldest = rules.find(r => r.merchantKey === 'RULE_0000');
       expect(oldest).toBeUndefined();
     });

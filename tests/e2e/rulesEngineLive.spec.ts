@@ -8,40 +8,49 @@ import {
   setupConsoleCapture,
   dumpLogsOnFailure,
   elapsedSince,
-  FIXTURES_DIR,
   VALID_CATEGORIES,
+  getTransactionsFromStore,
 } from '@tests/e2e/helpers/liveTestHelpers';
 import { uploadFile } from '@tests/e2e/helpers/e2eHelpers';
 import { clearAllStorage } from '@tests/utils/storageHelpers';
 import * as path from 'path';
 import { LLM_TEST_TIMEOUT, BANK_PIPELINE_TIMEOUT } from '@tests/e2e/helpers/liveTimeouts';
 
-const BANK_FIXTURE = path.join(FIXTURES_DIR, 'bank_statement_noisy.pdf');
+const BANK_FIXTURE = path.resolve('tests/fixtures/merchant-rule-live-classification.csv');
 
-/**
- * Edit a transaction's category via the Edit (pencil) dialog.
- * Returns the new category ID.
- */
+const purchases = [
+  { description: 'EXAMPLE SHOP', amount: 100 },
+  { description: 'RIVER CAFE', amount: 200 },
+];
+
 async function editTransactionCategory(
   page: import('@playwright/test').Page,
-  rowIndex: number,
+  description: string,
+  original: unknown,
+  chosen: string[],
 ): Promise<string> {
-  const editBtn = page.locator('tbody tr').nth(rowIndex).locator('td').last().locator('button').first();
-  await editBtn.click();
-
+  const row = page.locator('tbody tr').filter({ hasText: description });
+  await expect(row).toHaveCount(1);
+  // Review places the pencil immediately before Delete, after any warning.
+  const edit = row.getByRole('cell').last().getByRole('button').nth(-2);
+  await expect(edit).toBeVisible();
+  await edit.click();
   const dialog = page.getByRole('dialog');
   await expect(dialog).toBeVisible();
-
-  const categorySelect = dialog.locator('#edit-category');
-  const lastOptionValue = await categorySelect.locator('option').last().getAttribute('value');
-  const options = await categorySelect.locator('option').allTextContents();
-  expect(options.length).toBeGreaterThan(1);
-  await categorySelect.selectOption({ value: lastOptionValue! });
-
+  const subtype = dialog.locator('#edit-subtype');
+  if (await subtype.inputValue() !== 'purchase') await subtype.selectOption('purchase');
+  const select = dialog.locator('#edit-category');
+  const current = await select.inputValue();
+  const enabled = await select.locator('option:enabled').evaluateAll(options =>
+    options.map(option => option.getAttribute('value')));
+  const category = ['shopping', 'dining', 'groceries', 'entertainment'].find(id =>
+    enabled.includes(id) && id !== original && id !== current && !chosen.includes(id));
+  if (!category) throw new Error('Expected a distinct purchase category for ' + description);
+  expect(VALID_CATEGORIES.has(category)).toBe(true);
+  await select.selectOption(category);
   await dialog.getByRole('button', { name: /save/i }).click();
   await expect(dialog).not.toBeVisible();
-
-  return lastOptionValue!;
+  return category;
 }
 
 test.describe('Rules Engine — Live LLM', () => {
@@ -53,149 +62,83 @@ test.describe('Rules Engine — Live LLM', () => {
     await seedLiveLLMSettings(context);
   });
 
-  test('learned rule overrides AI categorization on re-upload', async ({ page }) => {
-    test.setTimeout(LLM_TEST_TIMEOUT);
-    const consoleLogs = setupConsoleCapture(page);
-    const t0 = Date.now();
+  for (const count of [1, 2]) {
+    test(`learns ${count} manual corrections and reapplies each to the right merchant after reload`, async ({ page }) => {
+      test.setTimeout(LLM_TEST_TIMEOUT);
+      const logs = setupConsoleCapture(page);
+      const started = Date.now();
+      let responses = 0;
+      page.on('response', response => {
+        if (response.request().method() === 'POST' && response.ok() &&
+          new URL(response.url()).pathname.endsWith('/chat/completions')) responses++;
+      });
+      async function review(label: string) {
+        try {
+          await waitForUploadOrFailure(page, BANK_PIPELINE_TIMEOUT);
+        } catch (err) {
+          dumpLogsOnFailure(logs, err, label);
+        }
+        await expect(page).toHaveURL(/\/review/);
+        const session = await getReviewSession(page);
+        if (!session) throw new Error('Missing staged transactions');
+        expect(session.transactions).toHaveLength(2);
+        console.log(label, elapsedSince(started));
+        return purchases.map(purchase => {
+          const matches = session.transactions.filter(row => row.description === purchase.description);
+          expect(matches).toHaveLength(1);
+          expect(matches[0]).toMatchObject({ ...purchase, type: 'debit', sourceType: 'bank' });
+          return matches[0];
+        });
+      }
 
-    // ── Upload 1: Process and confirm ──
-    await page.goto('/');
-    await uploadFile(page, BANK_FIXTURE, { statementType: 'bank' });
-    console.log(`[rules] upload 1: ${elapsedSince(t0)}`);
+      await page.goto('/');
+      await uploadFile(page, BANK_FIXTURE, { statementType: 'bank' });
+      const before = await review('rules-first');
+      expect(responses).toBeGreaterThan(0);
+      const categories: string[] = [];
+      for (let i = 0; i < count; i++) {
+        categories.push(await editTransactionCategory(page, purchases[i].description, before[i].category, categories));
+      }
+      expect(new Set(categories).size).toBe(count);
+      const confirm = page.getByRole('button', { name: /confirm.*import/i });
+      await expect(confirm).toBeEnabled();
+      await confirm.click();
+      await expect(page).toHaveURL(/\/dashboard$/, { timeout: 15000 });
+      const rules = await getMerchantRules(page);
+      const saved = await getTransactionsFromStore(page);
+      expect(rules).toHaveLength(count);
+      expect(saved).toHaveLength(2);
+      for (const [i, category] of categories.entries()) {
+        const key = purchases[i].description;
+        const learned = rules.find(rule => rule.merchantKey === key);
+        expect(learned).toMatchObject({ direction: 'debit', sourceType: 'bank',
+          activeCategoryId: category, status: 'confident', totalConfirmations: 1 });
+        expect(learned?.categoryVotes).toEqual({ [category]: 1 });
+        const row = saved.find(row => row.id === before[i].id);
+        expect(row).toMatchObject({ ...purchases[i], category, categorizedBy: 'manual', date: before[i].date });
+        expect(row?.llmConfidence).toBe(before[i].llmConfidence);
+      }
 
-    try {
-      await waitForUploadOrFailure(page, BANK_PIPELINE_TIMEOUT);
-    } catch (err) {
-      dumpLogsOnFailure(consoleLogs, err, 'rules');
-    }
-    console.log(`[rules] pipeline 1 done: ${elapsedSince(t0)}`);
-
-    await expect(page).toHaveURL(/\/review/);
-
-    const session1 = await getReviewSession(page);
-    expect(session1).not.toBeNull();
-
-    // Remember the first transaction's identity for matching later
-    const firstTxn = session1!.transactions[0];
-    const firstTxnDesc = String(firstTxn?.description ?? firstTxn?.merchant ?? '');
-
-    // Edit first transaction's category via Edit dialog
-    const editedCategory = await editTransactionCategory(page, 0);
-    console.log(`[rules] edited first txn to: ${editedCategory}`);
-
-    // The edited category must be a valid category
-    expect(
-      VALID_CATEGORIES.has(String(editedCategory).toLowerCase()),
-      `Edited category "${editedCategory}" is not a valid category`,
-    ).toBe(true);
-
-    // Confirm import
-    await page.getByRole('button', { name: /confirm.*import/i }).click();
-    await expect(page).not.toHaveURL(/\/review/, { timeout: 15_000 });
-    console.log(`[rules] import confirmed: ${elapsedSince(t0)}`);
-
-    // Verify merchant rule was learned
-    const rules = await getMerchantRules(page);
-    expect(rules.length).toBeGreaterThan(0);
-    console.log(`[rules] rules learned: ${rules.length}`);
-
-    // ── Upload 2: Same file triggers duplicate detection ──
-    // uploadFile helper can't handle duplicates — use manual flow
-    await page.goto('/');
-    const sidebarBtn2 = page.locator('button').filter({ hasText: /^Upload$/ }).first();
-    const emptyStateBtn2 = page.getByRole('button', { name: 'Upload Statement', exact: true });
-    const isDashboard2 = await sidebarBtn2.isVisible().catch(() => false);
-    if (isDashboard2) {
-      await sidebarBtn2.click();
-    } else {
-      await emptyStateBtn2.click();
-    }
-    await expect(page.getByText('Upload Your Statement')).toBeVisible({ timeout: 5_000 });
-    await page.waitForTimeout(100);
-    await page.locator('#file-upload').setInputFiles(BANK_FIXTURE);
-
-    // Duplicate dialog appears instead of statement type dialog
-    const importAnywayBtn = page.getByRole('button', { name: /import anyway/i });
-    await expect(importAnywayBtn).toBeVisible({ timeout: 30_000 });
-    await importAnywayBtn.click();
-
-    console.log(`[rules] upload 2: ${elapsedSince(t0)}`);
-
-    try {
-      await waitForUploadOrFailure(page, BANK_PIPELINE_TIMEOUT);
-    } catch (err) {
-      dumpLogsOnFailure(consoleLogs, err, 'rules-reupload');
-    }
-    console.log(`[rules] pipeline 2 done: ${elapsedSince(t0)}`);
-
-    await expect(page).toHaveURL(/\/review/);
-
-    const session2 = await getReviewSession(page);
-    expect(session2).not.toBeNull();
-
-    // Find the same transaction by description and verify the rule was applied
-    const matchedTxn = session2!.transactions.find((t) => {
-      const desc = String(t.description ?? t.merchant ?? '');
-      return desc.toLowerCase().includes(firstTxnDesc.toLowerCase().substring(0, 10));
+      await page.reload();
+      await expect(page.getByRole('button', { name: 'Upload', exact: true }).first()).toBeVisible();
+      expect(await getTransactionsFromStore(page)).toEqual(saved);
+      expect(await getMerchantRules(page)).toEqual(rules);
+      const firstResponses = responses;
+      await page.getByRole('button', { name: 'Upload', exact: true }).first().click();
+      await expect(page.getByText('Upload Your Statement')).toBeVisible();
+      await page.locator('#file-upload').setInputFiles(BANK_FIXTURE);
+      await page.getByRole('button', { name: /import anyway/i }).click();
+      const after = await review('rules-reupload');
+      expect(responses).toBeGreaterThan(firstResponses);
+      for (const [i, row] of after.entries()) {
+        expect(row.date).toBe(before[i].date);
+        if (i < count) {
+          expect(row).toMatchObject({ categorizedBy: 'rule', category: categories[i], transactionSubType: 'purchase' });
+        } else {
+          expect(row.categorizedBy).not.toBe('rule');
+        }
+      }
+      expect(await getMerchantRules(page)).toEqual(rules);
     });
-
-    expect(matchedTxn).toBeDefined();
-    expect(
-      matchedTxn!.categorizedBy === 'rule',
-      `Expected categorizedBy 'rule', got '${matchedTxn!.categorizedBy}'`,
-    ).toBe(true);
-
-    // The category must match the edit we made
-    expect(
-      String(matchedTxn!.category).toLowerCase(),
-    ).toBe(String(editedCategory).toLowerCase());
-
-    console.log(
-      `[rules] verified: txn "${firstTxnDesc.substring(0, 20)}..." → category=${matchedTxn!.category}, source=${matchedTxn!.categorizedBy}`,
-    );
-
-    console.log(`[rules] total: ${elapsedSince(t0)}`);
-  });
-
-  test('editing two transactions before confirm preserves both edits', async ({ page }) => {
-    test.setTimeout(LLM_TEST_TIMEOUT);
-    const consoleLogs = setupConsoleCapture(page);
-    const t0 = Date.now();
-
-    await page.goto('/');
-    await uploadFile(page, BANK_FIXTURE, { statementType: 'bank' });
-    console.log(`[rules-multi] upload: ${elapsedSince(t0)}`);
-
-    try {
-      await waitForUploadOrFailure(page, BANK_PIPELINE_TIMEOUT);
-    } catch (err) {
-      dumpLogsOnFailure(consoleLogs, err, 'rules-multi');
-    }
-    console.log(`[rules-multi] pipeline done: ${elapsedSince(t0)}`);
-
-    await expect(page).toHaveURL(/\/review/);
-
-    // Edit first and second transactions via Edit dialog
-    const firstEdit = await editTransactionCategory(page, 0);
-    console.log(`[rules-multi] edit 1: ${firstEdit}`);
-
-    const secondEdit = await editTransactionCategory(page, 1);
-    console.log(`[rules-multi] edit 2: ${secondEdit}`);
-
-    // Both edits must be valid categories
-    expect(VALID_CATEGORIES.has(String(firstEdit).toLowerCase())).toBe(true);
-    expect(VALID_CATEGORIES.has(String(secondEdit).toLowerCase())).toBe(true);
-
-    // Confirm — both edits should be preserved
-    await page.getByRole('button', { name: /confirm.*import/i }).click();
-    await expect(page).not.toHaveURL(/\/review/, { timeout: 15_000 });
-    console.log(`[rules-multi] confirmed: ${elapsedSince(t0)}`);
-
-    // Verify multiple rules learned
-    const rules = await getMerchantRules(page);
-    expect(rules.length).toBeGreaterThanOrEqual(2);
-    console.log(`[rules-multi] rules learned: ${rules.length}`);
-
-    console.log(`[rules-multi] total: ${elapsedSince(t0)}`);
-  });
+  }
 });

@@ -5,32 +5,51 @@ import {
   applyMerchantRuleDecision,
   getMerchantRuleInput,
   getMerchantRuleDecision,
-  isLegacyMerchantRule,
-  migrateLegacyMerchantRule,
-  MERCHANT_RULE_MIN_CONFIRMATIONS,
-  MERCHANT_RULE_MIN_LEAD,
   type MerchantRule,
-  type MerchantRuleSourceType,
 } from '@/lib/categorization/merchantRules';
 import { SourceType, TransactionType } from '@/types';
 import { Category } from '@/models/Category';
 import '@/lib/categorization/categories';
 
 describe('buildMerchantKey', () => {
-  it('normalizes known merchant patterns', () => {
-    expect(buildMerchantKey('AMAZON INDIA PVT LTD')).toBe('AMAZON');
+  it('preserves names, Unicode, significant digits and punctuation instead of substituting brands', () => {
+    expect(buildMerchantKey('APPLETON HOTEL')).toBe('APPLETON HOTEL');
+    expect(buildMerchantKey('SBUX')).toBe('SBUX');
+    expect(buildMerchantKey('NEFT MC BOOKS')).toBe('NEFT MC BOOKS');
+    expect(buildMerchantKey('Google Cloud')).not.toBe(buildMerchantKey('Google Workspace'));
+    expect(buildMerchantKey('TARGET FITNESS')).toBe('TARGET FITNESS');
+    expect(buildMerchantKey('  Café   北京 123456  ')).toBe('CAFÉ 北京 123456');
+    expect(buildMerchantKey('Shop (North)')).not.toBe(buildMerchantKey('Shop (South)'));
+    expect(buildMerchantKey('Cafe Example ABC')).not.toBe(buildMerchantKey('Cafe Example XYZ'));
+    expect(buildMerchantKey('cafe  example')).toBe(buildMerchantKey('CAFE EXAMPLE'));
+  });
+  it('matches equivalent accents through learning and lookup without dropping accents', () => {
+    const txn = { description: 'Fallback', merchant: '  Cafe\u0301  北京 ',
+      type: TransactionType.Debit, sourceType: SourceType.Bank, category: makeCategory('dining') };
+    const decision = getMerchantRuleDecision(txn);
+    expect(decision?.merchantKey).toBe('CAFÉ 北京');
+    const rule = applyMerchantRuleDecision(undefined, decision!, '2025-10-01');
+    const lookup = (merchant: string) => findMatchingMerchantRule([rule], getMerchantRuleInput({ ...txn, merchant }));
+    expect(lookup('Café 北京')).toBe(rule);
+    expect(lookup('Cafe 北京')).toBeNull();
+    expect(getMerchantRuleInput({ ...txn, merchant: '  ' }).merchantKey).toBe('FALLBACK');
+    expect(getMerchantRuleDecision({ ...txn, merchant: '  ' })?.merchantKey).toBe('FALLBACK');
   });
 
-  it('normalizes food delivery merchants', () => {
-    expect(buildMerchantKey('SWIGGY FOOD ORDER')).toBe('SWIGGY');
+  it('retains the complete identified merchant', () => {
+    expect(buildMerchantKey('AMAZON INDIA PVT LTD')).toBe('AMAZON INDIA PVT LTD');
   });
 
-  it('normalizes streaming services', () => {
-    expect(buildMerchantKey('NETFLIX.COM SUBSCRIPTION')).toBe('NETFLIX');
+  it('keeps order wording in food delivery names', () => {
+    expect(buildMerchantKey('SWIGGY FOOD ORDER')).toBe('SWIGGY FOOD ORDER');
   });
 
-  it('strips UPI prefixes', () => {
-    expect(buildMerchantKey('UPI/AMAZON 123456')).toBe('AMAZON');
+  it('keeps punctuation in streaming service names', () => {
+    expect(buildMerchantKey('NETFLIX.COM SUBSCRIPTION')).toBe('NETFLIX.COM SUBSCRIPTION');
+  });
+
+  it('does not reinterpret a description fallback as a known merchant', () => {
+    expect(buildMerchantKey('UPI/AMAZON 123456')).toBe('UPI/AMAZON 123456');
   });
 
   it('returns __unknown__ for empty input', () => {
@@ -38,29 +57,28 @@ describe('buildMerchantKey', () => {
   });
 
   it('returns __unknown__ for null/undefined', () => {
-    expect(buildMerchantKey(null as unknown as string)).toBe('__unknown__');
+    expect(buildMerchantKey(null)).toBe('__unknown__');
+    expect(buildMerchantKey(undefined)).toBe('__unknown__');
   });
 
   it('handles generic unknown merchants', () => {
     expect(buildMerchantKey('XYZ UNKNOWN MERCHANT')).toBe('XYZ UNKNOWN MERCHANT');
   });
 
-  it('strips date/time noise patterns', () => {
-    expect(buildMerchantKey('AMAZON 20/01/2024')).toBe('AMAZON');
+  it('does not silently erase date-like name components', () => {
+    expect(buildMerchantKey('AMAZON 20/01/2024')).toBe('AMAZON 20/01/2024');
   });
 
-  it('strips reference number patterns', () => {
-    expect(buildMerchantKey('AMAZON Ref 123456')).toBe('AMAZON');
+  it('does not change an already supplied identity by parsing references again', () => {
+    expect(buildMerchantKey('AMAZON Ref 123456')).toBe('AMAZON REF 123456');
   });
 
-  it('strips 6+ digit sequences', () => {
-    expect(buildMerchantKey('AMAZON 1234567890')).toBe('AMAZON');
+  it('retains significant numeric identity components', () => {
+    expect(buildMerchantKey('AMAZON 1234567890')).toBe('AMAZON 1234567890');
   });
 
-  it('strips parenthesized content', () => {
-    // The regex /\([^)]*\)/g removes entire parenthesized segments.
-    // "MERCHANT (NOISE) STORE" → "MERCHANT  STORE" → "MERCHANT STORE"
-    expect(buildMerchantKey('MERCHANT (NOISE) STORE')).toBe('MERCHANT STORE');
+  it('retains parenthesized name components', () => {
+    expect(buildMerchantKey('MERCHANT (NORTH) STORE')).toBe('MERCHANT (NORTH) STORE');
   });
 
   it('returns __unknown__ for whitespace-only input', () => {
@@ -69,18 +87,29 @@ describe('buildMerchantKey', () => {
 });
 
 describe('findMatchingMerchantRule', () => {
-  const makeRule = (overrides: Partial<MerchantRule> = {}): MerchantRule => ({
-    merchantKey: 'AMAZON',
-    direction: 'any',
-    sourceType: 'any',
-    categoryVotes: { shopping: 5 },
-    activeCategoryId: 'shopping',
-    status: 'confident',
-    lastConfirmedCategoryId: 'shopping',
-    lastConfirmedAt: '2024-01-01',
-    sampleDescription: 'AMAZON PURCHASE',
-    totalConfirmations: 5,
-    ...overrides,
+  const bankDebit = { merchantKey: 'AMAZON', direction: 'debit', sourceType: SourceType.Bank } as const;
+  const conflict = makeRule({ ...bankDebit, categoryVotes: { dining: 1, shopping: 1 },
+    totalConfirmations: 2, status: 'ambiguous', activeCategoryId: undefined });
+
+  it('does not revive a general rule when a bank debit has conflicting corrections', () => {
+    const broad = makeRule({ direction: 'debit', totalConfirmations: 20 });
+    for (const rules of [[conflict, broad], [broad, conflict]]) {
+      expect(findMatchingMerchantRule(rules, bankDebit)).toBeNull();
+      expect(findMatchingMerchantRule(rules, { ...bankDebit, sourceType: SourceType.CreditCard })).toBe(broad);
+    }
+  });
+
+  it('blocks an equally specific conflict but honors a more specific confident rule', () => {
+    const bySource = { ...conflict, direction: 'any' as const };
+    const byType = makeRule({ direction: 'debit' });
+    expect(findMatchingMerchantRule([byType, bySource], bankDebit)).toBeNull();
+    const exact = makeRule(bankDebit);
+    expect(findMatchingMerchantRule([bySource, exact], bankDebit)).toBe(exact);
+  });
+
+  it('never applies a stored placeholder for an unknown merchant', () => {
+    const merchantKey = '__unknown__';
+    expect(findMatchingMerchantRule([makeRule({ merchantKey })], { ...bankDebit, merchantKey })).toBeNull();
   });
 
   it('finds exact match', () => {
@@ -96,7 +125,7 @@ describe('findMatchingMerchantRule', () => {
   });
 
   it('returns null for ambiguous rules', () => {
-    const rules = [makeRule({ status: 'ambiguous', activeCategoryId: undefined })];
+    const rules = [conflict];
     const result = findMatchingMerchantRule(rules, { merchantKey: 'AMAZON', direction: 'debit', sourceType: SourceType.Bank });
     expect(result).toBeNull();
   });
@@ -263,7 +292,7 @@ describe('applyMerchantRuleDecision', () => {
     expect(result.totalConfirmations).toBe(3);
   });
 
-  it('resolves to ambiguous on tie', () => {
+  it('remains ambiguous with a one-vote lead', () => {
     const existing = makeRule({
       categoryVotes: { shopping: 2, travel: 2 },
       activeCategoryId: undefined,
@@ -297,7 +326,7 @@ describe('applyMerchantRuleDecision', () => {
     expect(result.categoryVotes.shopping).toBe(5);
   });
 
-  it('transitions ambiguous to confident via single-category statusReason', () => {
+  it('repairs an inconsistent ambiguous flag when only one category has votes', () => {
     // Existing rule has votes only for one category but was previously ambiguous.
     const existing = makeRule({
       categoryVotes: { shopping: 2 },
@@ -318,17 +347,17 @@ describe('applyMerchantRuleDecision', () => {
 
   it('dominance-restored sets runnerUpCategoryId and statusReason', () => {
     const existing = makeRule({
-      categoryVotes: { shopping: 4, travel: 2 },
+      categoryVotes: { shopping: 3, travel: 2 },
       activeCategoryId: undefined,
       status: 'ambiguous',
-      totalConfirmations: 6,
+      totalConfirmations: 5,
     });
     const result = applyMerchantRuleDecision(
       existing,
       { merchantKey: 'AMAZON', categoryId: 'shopping', direction: 'debit', sourceType: SourceType.Bank, sampleDescription: 'AMAZON PURCHASE' },
       '2024-01-02'
     );
-    // shopping=5, travel=2, lead=3 >= MIN_LEAD(2) and shopping(5) >= MIN_CONFIRMATIONS(3)
+    // A 4–2 vote restores confidence exactly at the required lead.
     expect(result.status).toBe('confident');
     expect(result.activeCategoryId).toBe('shopping');
     expect(result.runnerUpCategoryId).toBe('travel');
@@ -353,7 +382,7 @@ describe('applyMerchantRuleDecision', () => {
     expect(result.categoryVotes.groceries).toBe(1);
   });
 
-  it('sorts categories deterministically when votes are equal', () => {
+  it('reports the runner-up when a tied vote gains a one-vote lead', () => {
     const existing = makeRule({
       categoryVotes: { shopping: 3, dining: 3 },
       activeCategoryId: undefined,
@@ -370,9 +399,7 @@ describe('applyMerchantRuleDecision', () => {
     expect(result.runnerUpCategoryId).toBe('dining');
   });
 
-  it('returns ambiguous when all category votes are zero (resolveMerchantRuleState empty votes)', () => {
-    // When categoryVotes has all zero counts, getSortedCategoryVotes filters them all out,
-    // leaving sortedVotes empty. topVote is undefined → line 224 path.
+  it('counts the first positive vote after zero counts', () => {
     const existing = makeRule({
       categoryVotes: { shopping: 0, dining: 0 },
       activeCategoryId: undefined,
@@ -389,8 +416,7 @@ describe('applyMerchantRuleDecision', () => {
     expect(result.activeCategoryId).toBe('shopping');
   });
 
-  it('returns ambiguous when existing has zero votes and new vote is for unknown category', () => {
-    // Create a rule with genuinely empty categoryVotes (no entries at all)
+  it('allows a deliberate Other choice on a new rule', () => {
     const result = applyMerchantRuleDecision(
       undefined,
       { merchantKey: 'TEST', categoryId: 'other', direction: 'debit', sourceType: SourceType.Bank, sampleDescription: 'TEST' },
@@ -406,35 +432,16 @@ function makeCategory(id: string): Category {
   return Category.fromId(id)!;
 }
 
-function makeRule(overrides: Partial<MerchantRule>): MerchantRule {
+function makeRule(overrides: Partial<MerchantRule> = {}): MerchantRule {
+  const category = overrides.activeCategoryId ?? 'shopping';
+  const count = overrides.totalConfirmations ?? 5;
   return {
-    merchantKey: 'AMAZON',
-    direction: 'any',
-    sourceType: 'any',
-    categoryVotes: { shopping: 5 },
-    activeCategoryId: 'shopping',
-    status: 'confident',
-    lastConfirmedCategoryId: 'shopping',
-    lastConfirmedAt: '2024-01-01',
-    sampleDescription: 'AMAZON PURCHASE',
-    totalConfirmations: 5,
-    ...overrides,
+    merchantKey: 'AMAZON', direction: 'any', sourceType: 'any',
+    categoryVotes: { [category]: count }, activeCategoryId: category,
+    status: 'confident', lastConfirmedCategoryId: category, lastConfirmedAt: '2024-01-01',
+    sampleDescription: 'AMAZON PURCHASE', totalConfirmations: count, ...overrides,
   };
 }
-
-// ── Constants ──────────────────────────────────────────────────────────────
-
-describe('MERCHANT_RULE_MIN_CONFIRMATIONS', () => {
-  it('has expected value', () => {
-    expect(MERCHANT_RULE_MIN_CONFIRMATIONS).toBe(3);
-  });
-});
-
-describe('MERCHANT_RULE_MIN_LEAD', () => {
-  it('has expected value', () => {
-    expect(MERCHANT_RULE_MIN_LEAD).toBe(2);
-  });
-});
 
 // ── getMerchantRuleInput ───────────────────────────────────────────────────
 
@@ -458,7 +465,7 @@ describe('getMerchantRuleInput', () => {
       type: TransactionType.Debit,
       sourceType: SourceType.Bank,
     });
-    expect(input.merchantKey).toBe('SWIGGY');
+    expect(input.merchantKey).toBe('SWIGGY ORDER');
   });
 
   it('defaults sourceType to any when undefined', () => {
@@ -489,15 +496,14 @@ describe('getMerchantRuleDecision', () => {
     expect(decision!.sampleDescription).toBe('AMAZON PURCHASE');
   });
 
-  it('returns null when merchant key normalizes to empty', () => {
+  it('does not learn a rule for an empty merchant and empty description', () => {
     const result = getMerchantRuleDecision({
-      description: 'UPI 1234567890',
-      merchant: 'UPI 1234567890',
+      description: '   ',
+      merchant: '   ',
       type: TransactionType.Debit,
       sourceType: SourceType.Bank,
       category: makeCategory('other'),
     });
-    // buildMerchantKey strips "UPI" prefix and 6+ digit numbers, leaving empty
     expect(result).toBeNull();
   });
 
@@ -510,7 +516,7 @@ describe('getMerchantRuleDecision', () => {
       category: makeCategory('shopping'),
     });
     expect(result).not.toBeNull();
-    expect(result!.merchantKey).toContain('AMAZON');
+    expect(result!.merchantKey).toBe('AMAZON INDIA');
   });
 
   it('defaults sourceType to "any" when undefined', () => {
@@ -535,138 +541,5 @@ describe('getMerchantRuleDecision', () => {
     });
     expect(result).not.toBeNull();
     expect(result!.sampleDescription).toBe('NETFLIX SUBSCRIPTION PAYMENT');
-  });
-});
-
-// ── isLegacyMerchantRule ───────────────────────────────────────────────────
-
-describe('isLegacyMerchantRule', () => {
-  it('returns true for legacy rule shape', () => {
-    const legacy = {
-      merchantKey: 'AMAZON',
-      categoryId: 'shopping',
-      direction: 'debit' as const,
-      sourceType: SourceType.Bank,
-      confirmations: 5,
-      lastConfirmedAt: '2024-01-01',
-      sampleDescription: 'AMAZON PURCHASE',
-    };
-    expect(isLegacyMerchantRule(legacy)).toBe(true);
-  });
-
-  it('returns false for new rule shape (has categoryVotes)', () => {
-    const newRule = {
-      merchantKey: 'AMAZON',
-      categoryId: 'shopping',
-      categoryVotes: { shopping: 5 },
-      totalConfirmations: 5,
-      confirmations: 5,
-      direction: 'debit' as const,
-      sourceType: SourceType.Bank,
-      lastConfirmedAt: '2024-01-01',
-      sampleDescription: 'AMAZON PURCHASE',
-    };
-    expect(isLegacyMerchantRule(newRule)).toBe(false);
-  });
-
-  it('returns false for non-object', () => {
-    expect(isLegacyMerchantRule(null)).toBe(false);
-    expect(isLegacyMerchantRule('string')).toBe(false);
-  });
-
-  it('returns false when categoryId is missing', () => {
-    expect(isLegacyMerchantRule({
-      merchantKey: 'AMAZON',
-      confirmations: 5,
-      direction: 'debit',
-      sourceType: SourceType.Bank,
-      lastConfirmedAt: '2024-01-01',
-      sampleDescription: 'AMAZON',
-    })).toBe(false);
-  });
-
-  it('returns false when totalConfirmations is present (new-format indicator)', () => {
-    expect(isLegacyMerchantRule({
-      merchantKey: 'AMAZON',
-      categoryId: 'shopping',
-      confirmations: 5,
-      totalConfirmations: 5,
-      direction: 'debit',
-      sourceType: SourceType.Bank,
-      lastConfirmedAt: '2024-01-01',
-      sampleDescription: 'AMAZON',
-    })).toBe(false);
-  });
-});
-
-// ── migrateLegacyMerchantRule ──────────────────────────────────────────────
-
-describe('migrateLegacyMerchantRule', () => {
-  it('migrates a confident legacy rule', () => {
-    const legacy = {
-      merchantKey: 'AMAZON',
-      categoryId: 'shopping',
-      direction: 'debit' as const,
-      sourceType: SourceType.Bank,
-      confirmations: 5,
-      lastConfirmedAt: '2024-01-01',
-      sampleDescription: 'AMAZON PURCHASE',
-      ambiguous: false,
-    };
-    const migrated = migrateLegacyMerchantRule(legacy);
-    expect(migrated.merchantKey).toBe('AMAZON');
-    expect(migrated.categoryVotes).toEqual({ shopping: 5 });
-    expect(migrated.activeCategoryId).toBe('shopping');
-    expect(migrated.status).toBe('confident');
-    expect(migrated.totalConfirmations).toBe(5);
-    expect(migrated.statusReason).toBe('single-category');
-  });
-
-  it('migrates an ambiguous legacy rule', () => {
-    const legacy = {
-      merchantKey: 'SWIGGY',
-      categoryId: 'dining',
-      direction: 'debit' as const,
-      sourceType: SourceType.Bank,
-      confirmations: 2,
-      lastConfirmedAt: '2024-01-01',
-      sampleDescription: 'SWIGGY ORDER',
-      ambiguous: true,
-    };
-    const migrated = migrateLegacyMerchantRule(legacy);
-    expect(migrated.status).toBe('ambiguous');
-    expect(migrated.activeCategoryId).toBeUndefined();
-    expect(migrated.statusReason).toBe('conflict');
-  });
-
-  it('ensures minimum 1 confirmation', () => {
-    const legacy = {
-      merchantKey: 'TEST',
-      categoryId: 'other',
-      direction: 'debit' as const,
-      sourceType: 'any' as MerchantRuleSourceType,
-      confirmations: 0,
-      lastConfirmedAt: '2024-01-01',
-      sampleDescription: 'TEST',
-      ambiguous: false,
-    };
-    const migrated = migrateLegacyMerchantRule(legacy);
-    expect(migrated.totalConfirmations).toBe(1);
-    expect(migrated.categoryVotes.other).toBe(1);
-  });
-
-  it('defaults to confident when ambiguous field is absent', () => {
-    const legacy = {
-      merchantKey: 'NETFLIX',
-      categoryId: 'entertainment',
-      direction: 'debit' as const,
-      sourceType: SourceType.Bank,
-      confirmations: 3,
-      lastConfirmedAt: '2024-01-01',
-      sampleDescription: 'NETFLIX SUB',
-    };
-    const migrated = migrateLegacyMerchantRule(legacy);
-    expect(migrated.status).toBe('confident');
-    expect(migrated.activeCategoryId).toBe('entertainment');
   });
 });

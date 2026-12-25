@@ -880,6 +880,9 @@ describe('review correction learning through real stores', () => {
       // expose premature learning independently of the autosave regression.
       reviewSessionRepository.save(session);
       const savedReview = sessionStorage.getItem('review-session-v1');
+      const savedRules = localStorage.getItem('merchant-rule-storage');
+      expect(savedRules).not.toBeNull();
+      expect(JSON.parse(savedRules!).state.rules).toEqual([]);
       const normalWrite = Storage.prototype.setItem;
       const setItem = vi.spyOn(Storage.prototype, 'setItem');
       let transactionWrites = 0;
@@ -892,9 +895,10 @@ describe('review correction learning through real stores', () => {
       });
       try {
         await expect(finalizeReviewImport([corrected], dependencies)).rejects.toThrow('Storage quota exceeded');
-      if (boundary === 'transaction-storage') expect(useTransactionStore.getState().transactions).toEqual([]);
+        if (boundary === 'transaction-storage') expect(useTransactionStore.getState().transactions).toEqual([]);
         expect(useMerchantRuleStore.getState().rules).toEqual([]);
-        expect(localStorage.getItem('merchant-rule-storage')).toBe(JSON.stringify({ state: { rules: [] }, version: 1 }));
+        expect(setItem).not.toHaveBeenCalledWith('merchant-rule-storage', expect.anything());
+        expect(localStorage.getItem('merchant-rule-storage')).toBe(savedRules);
         expect(sessionStorage.getItem('review-session-v1')).toBe(savedReview);
       } finally {
         setItem.mockRestore();

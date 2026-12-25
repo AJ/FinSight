@@ -9,6 +9,17 @@ const purchase = (amount: number, date = new Date(2025, 0, 1)) =>
   makeTransaction({ amount, date, sourceType: SourceType.CreditCard, transactionSubType: 'purchase' });
 
 describe('card spending breakdowns', () => {
+  it('combines equivalent accents without merging a distinct unaccented merchant', () => {
+    const rows = ['Cafe\u0301', 'Café', 'Cafe'].map((merchant, index) =>
+      makeTransaction({ merchant, id: String(index), amount: [100, 200, 400][index],
+        sourceType: SourceType.CreditCard, transactionSubType: 'purchase' }));
+    const result = prepareSpendingGroups(rows, 'merchant', base);
+    expect(result.groups).toHaveLength(2);
+    expect(result.groups.find(group => group.label === 'Cafe')).toMatchObject({ amount: 400, transactionCount: 1 });
+    expect(result.groups.find(group => group.label.normalize('NFC') === 'Café')).toMatchObject({ amount: 300, transactionCount: 2 });
+    expect(result.total).toBe(700);
+  });
+
   it('keeps cards distinct and uses billed amounts rather than foreign amounts', () => {
     const rows = ['1234', '5678', undefined].map((suffix, index) => {
       const txn = makeTransaction({ id: String(index), amount: 1500, sourceType: SourceType.CreditCard,
