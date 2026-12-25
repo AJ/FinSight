@@ -205,7 +205,8 @@ for (const sourceType of ['bank', 'credit_card'] as const) {
   });
 }
 
-test('07B import storage failure shows an error, preserves review edits and allows retry', async ({ context, page }) => {
+for (const retryAmount of [250, 240]) {
+test('failed first ledger write preserves edits and retries once at ' + retryAmount, async ({ context, page }) => {
   await setupTestContext(context);
   await page.goto('/');
   await page.evaluate(() => sessionStorage.setItem('review-session-v1', JSON.stringify({
@@ -249,7 +250,12 @@ test('07B import storage failure shows an error, preserves review edits and allo
   await openEditFor(page, 'Corner Cafe');
   await expect(page.getByLabel('Description', { exact: true })).toHaveValue('Corrected cafe narration');
   await expect(page.locator('#edit-category')).toHaveValue('dining');
-  await page.getByRole('button', { name: 'Cancel', exact: true }).click();
+  if (retryAmount === 250) {
+    await page.getByRole('button', { name: 'Cancel', exact: true }).click();
+  } else {
+    await page.locator('#edit-amount').fill(String(retryAmount));
+    await page.getByRole('button', { name: 'Save', exact: true }).click();
+  }
   await page.evaluate(() => window.dispatchEvent(new Event('release-07b-storage-failure')));
   await confirmBtn(page).click();
   await expectImportDashboard(page);
@@ -259,11 +265,41 @@ test('07B import storage failure shows an error, preserves review edits and allo
     review: sessionStorage.getItem('review-session-v1'),
   }));
   expect(imported.transactions).toHaveLength(1);
-  expect(imported.transactions[0]).toMatchObject({ description: 'Corrected cafe narration', category: 'dining', categorizedBy: 'manual' });
+  expect(imported.transactions[0]).toMatchObject({ id: 'retry-correction', amount: retryAmount, description: 'Corrected cafe narration', category: 'dining', categorizedBy: 'manual' });
   expect(imported.rules).toHaveLength(1);
   expect(imported.rules[0]).toMatchObject({ categoryVotes: { dining: 1 }, totalConfirmations: 1 });
   expect(imported.review).toBeNull();
   expect(unhandledErrors).toEqual([]);
+});
+}
+
+test('failed merchant learning finishes the card import once and warns about future categorization', async ({ context, page }) => {
+  await setupTestContext(context);
+  await page.goto('/');
+  await page.evaluate(() => sessionStorage.setItem('review-session-v1', JSON.stringify({
+    transactions: [{ id: 'meal', description: 'Corner Cafe', merchant: 'Corner Cafe', date: '2025-01-15',
+      amount: 250, type: 'debit', transactionSubType: 'purchase', category: 'dining', categorizedBy: 'manual',
+      reviewReasons: [], sourceType: 'credit_card', cardIssuer: 'Example', cardLastFour: '1234' }],
+    currency: { code: 'INR', symbol: '₹', name: 'Indian Rupee' }, originalCategoryIds: { meal: 'shopping' },
+    statementSummary: { cardIssuer: 'Example', cardLastFour: '1234', statementDate: '2025-01-31',
+      totalDue: 250, previousBalance: 0, purchasesAndCharges: 250, paymentsReceived: 0 },
+    format: 'pdf', statementType: 'credit_card', fileName: 'sample.pdf', parseDate: '2025-02-01', warnings: [],
+  })));
+  await page.goto('/review');
+  await page.evaluate(() => {
+    const write = Storage.prototype.setItem;
+    Storage.prototype.setItem = function(key, value) {
+      if (this === localStorage && key === 'merchant-rule-storage') throw new DOMException('full', 'QuotaExceededError');
+      write.call(this, key, value);
+    };
+  });
+  await confirmBtn(page).click();
+  await expectImportDashboard(page);
+  await expect(page.getByText(/future transactions/).first()).toBeVisible();
+  await page.reload();
+  expect(await getTransactionsFromStorage(page)).toMatchObject([{ id: 'meal', amount: 250, category: 'dining' }]);
+  expect(await page.evaluate(() => sessionStorage.getItem('review-session-v1'))).toBeNull();
+  expect(await page.evaluate(() => JSON.parse(localStorage.getItem('credit-card-storage')!).state.statements)).toHaveLength(1);
 });
 
 test('unresolved purpose survives reload and cancel, then clears only after explicit valid classification', async ({ context, page }) => {

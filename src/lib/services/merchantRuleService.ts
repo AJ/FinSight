@@ -13,7 +13,7 @@ export function teachMerchantRuleFromTransaction(transaction: Transaction): bool
     return false;
   }
 
-  debugLog('MerchantRules', '[LEARNED]', {
+  debugLog({ file: 'lib/services/merchantRuleService.ts', method: 'teachMerchantRuleFromTransaction', sensitive: true }, 'MerchantRules', '[LEARNED]', {
     merchantKey: decision.merchantKey,
     categoryId: decision.categoryId,
     narration: transaction.description?.substring(0, 80),
@@ -24,29 +24,27 @@ export function teachMerchantRuleFromTransaction(transaction: Transaction): bool
 }
 
 export function teachMerchantRulesFromConfirmedTransactions(
-  originalTransactions: Transaction[],
+  originalCategoryIds: Readonly<Record<string, string>>,
   reviewedTransactions: Transaction[],
 ): number {
-  const originalById = new Map(originalTransactions.map((transaction) => [transaction.id, transaction]));
-  let learnedRuleUpdates = 0;
+  const decisions = [];
 
   for (const reviewedTransaction of reviewedTransactions) {
-    const originalTransaction = originalById.get(reviewedTransaction.id);
-    if (!originalTransaction) {
+    if (!Object.prototype.hasOwnProperty.call(originalCategoryIds, reviewedTransaction.id)) {
       continue;
     }
 
-    const categoryChanged = reviewedTransaction.category.id !== originalTransaction.category.id;
+    const categoryChanged = reviewedTransaction.category.id !== originalCategoryIds[reviewedTransaction.id];
     const manualCategoryEdit = reviewedTransaction.categorizedBy === "manual";
 
     if (!categoryChanged || !manualCategoryEdit) {
       continue;
     }
 
-    if (teachMerchantRuleFromTransaction(reviewedTransaction)) {
-      learnedRuleUpdates += 1;
-    }
+    const decision = getMerchantRuleDecision(reviewedTransaction);
+    if (decision) decisions.push(decision);
   }
 
-  return learnedRuleUpdates;
+  if (decisions.length) useMerchantRuleStore.getState().upsertRules(decisions);
+  return decisions.length;
 }

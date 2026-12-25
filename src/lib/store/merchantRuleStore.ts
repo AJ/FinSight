@@ -1,6 +1,6 @@
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
-import { debugLog } from "@/lib/utils/debug";
+import { debugLog, debugSensitive } from "@/lib/utils/debug";
 import {
   applyMerchantRuleDecision,
   findMatchingMerchantRule,
@@ -18,6 +18,7 @@ interface MerchantRuleStoreState {
   rules: MerchantRule[];
   getRule: (input: MerchantRuleMatchInput) => MerchantRule | undefined;
   upsertRule: (decision: MerchantRuleDecision) => void;
+  upsertRules: (decisions: MerchantRuleDecision[]) => void;
   listRules: () => MerchantRule[];
   clearAll: () => void;
 }
@@ -53,10 +54,13 @@ export const useMerchantRuleStore = create<MerchantRuleStoreState>()(
     (set, get) => ({
       rules: [],
       getRule: (input) => findMatchingMerchantRule(get().rules, input) ?? undefined,
-      upsertRule: (decision) =>
-        set((state) => {
+      upsertRule: (decision) => get().upsertRules([decision]),
+      upsertRules: (decisions) => {
+        const previous = get().rules;
+        let rules = previous;
+        for (const decision of decisions) {
           const now = new Date().toISOString();
-          const matchIndex = state.rules.findIndex(
+          const matchIndex = rules.findIndex(
             (rule) =>
               rule.merchantKey === decision.merchantKey &&
               rule.direction === decision.direction &&
@@ -64,37 +68,31 @@ export const useMerchantRuleStore = create<MerchantRuleStoreState>()(
           );
 
           const isNew = matchIndex === -1;
-          let updatedRule: ReturnType<typeof applyMerchantRuleDecision>;
-
-          if (isNew) {
-            updatedRule = applyMerchantRuleDecision(undefined, decision, now);
-            debugLog('MerchantRules', '[UPSERTED]', {
-              merchantKey: decision.merchantKey,
-              isNew: true,
-              status: updatedRule.status,
-              activeCategoryId: updatedRule.activeCategoryId,
-            });
-            return {
-              rules: sortAndTrimRules([updatedRule, ...state.rules]),
-            };
-          }
-
-          updatedRule = applyMerchantRuleDecision(state.rules[matchIndex], decision, now);
-          debugLog('MerchantRules', '[UPSERTED]', {
-            merchantKey: decision.merchantKey,
-            isNew: false,
-            status: updatedRule.status,
+          const updatedRule = applyMerchantRuleDecision(isNew ? undefined : rules[matchIndex], decision, now);
+          const origin = { file: 'lib/store/merchantRuleStore.ts', method: 'upsertRule' };
+          const status = updatedRule.status;
+          debugLog(origin, isNew ? 'Merchant rule created' : 'Merchant rule updated',
+            isNew ? { status } : { status, totalConfirmations: updatedRule.totalConfirmations });
+          debugSensitive(origin, 'Merchant rule details', {
+            operation: isNew ? 'create' : 'update',
+            merchantKey: updatedRule.merchantKey,
             activeCategoryId: updatedRule.activeCategoryId,
-            totalConfirmations: updatedRule.totalConfirmations,
           });
 
-          const updatedRules = [...state.rules];
-          updatedRules[matchIndex] = updatedRule;
-
-          return {
-            rules: sortAndTrimRules(updatedRules),
-          };
-        }),
+          const updatedRules = [...rules];
+          if (isNew) updatedRules.unshift(updatedRule);
+          else updatedRules[matchIndex] = updatedRule;
+          rules = sortAndTrimRules(updatedRules);
+        }
+        if (rules === previous) return;
+        try {
+          set({ rules });
+        } catch (error) {
+          // Restore the in-memory votes even if storage still rejects the write.
+          try { set({ rules: previous }); } catch { /* Keep the original failure. */ }
+          throw error;
+        }
+      },
       listRules: () => get().rules,
 
       clearAll: () => set({ rules: [] }),

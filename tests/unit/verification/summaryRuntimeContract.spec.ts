@@ -104,7 +104,7 @@ describe('restored summary is validated before any import writes', () => {
     let writes = 0;
     const real = useTransactionStore.getState();
     await expect(finalizeReviewImport(reviewSessionRepository.load()!.transactions, {
-      addTransactions: (...args) => { writes++; real.addTransactions(...args); },
+      addTransactions: (...args) => { writes++; return real.addTransactions(...args); },
       addBankSummary: value => { writes++; real.addBankSummary(value); },
       addCreditCardStatement: value => { writes++; useCreditCardStore.getState().addStatement(value); },
     })).rejects.toThrow(/summary\./);

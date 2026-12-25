@@ -198,12 +198,16 @@ export default function ReviewPage() {
 
     const t0 = performance.now();
     try {
-      await finalizeReviewImport(pendingTransactions, {
+      const result = await finalizeReviewImport(pendingTransactions, {
         addTransactions,
         addCreditCardStatement: addCCStatement,
         addBankSummary: useTransactionStore.getState().addBankSummary,
       });
       debugLog({ file: 'app/review/page.tsx', method: 'proceedWithImport' }, `[Review] import: ${Math.round(performance.now() - t0)}ms`);
+      if (result.skippedCount) {
+        toast.warning(`${result.importedCount} added · ${result.skippedCount} skipped as possible duplicates`);
+      }
+      if (result.ruleWarning) toast.warning('Statement imported successfully.', { description: result.ruleWarning });
       router.push("/dashboard");
     } catch (error) {
       if (error instanceof DOMException && error.name === 'QuotaExceededError') {

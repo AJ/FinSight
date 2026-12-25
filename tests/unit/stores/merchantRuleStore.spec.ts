@@ -1,9 +1,10 @@
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
 
 import { type MerchantRule, type MerchantRuleDecision, type MerchantRuleMatchInput } from '@/lib/categorization/merchantRules';
 import { SourceType } from '@/models';
 
 import { useMerchantRuleStore } from '@/lib/store/merchantRuleStore';
+import * as debug from '@/lib/utils/debug';
 
 beforeEach(() => {
   useMerchantRuleStore.setState({ rules: [] });
@@ -61,6 +62,38 @@ describe('merchantRuleStore', () => {
   });
 
   describe('upsertRule', () => {
+    it.each([false, true])('distinguishes create and update while gating merchant details (detailed logging: %s)', (detailed) => {
+      const merchantKey = 'EXAMPLE MERCHANT';
+      const origin = { file: 'lib/store/merchantRuleStore.ts', method: 'upsertRule' };
+      const consoleOrigin = '[lib/store/merchantRuleStore.ts:upsertRule]';
+      vi.stubEnv('DEBUG_LOGGING', 'false');
+      vi.stubEnv('SENSITIVE_DEBUG_LOGGING', String(detailed));
+      const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+      const routine = vi.spyOn(debug, 'debugLog');
+
+      try {
+        const { upsertRule } = useMerchantRuleStore.getState();
+        upsertRule(makeDecision(merchantKey));
+        upsertRule(makeDecision(merchantKey));
+
+        expect(routine.mock.calls.filter(([source]) => source && typeof source === 'object' &&
+          'file' in source && source.file === origin.file)).toEqual([
+          [origin, 'Merchant rule created', { status: 'confident' }],
+          [origin, 'Merchant rule updated', { status: 'confident', totalConfirmations: 2 }],
+        ]);
+        expect(log.mock.calls.filter(([source, message]) =>
+          source === consoleOrigin && message === 'Merchant rule details')).toEqual(detailed ? [
+          [consoleOrigin, 'Merchant rule details', { operation: 'create', merchantKey, activeCategoryId: 'groceries' }],
+          [consoleOrigin, 'Merchant rule details', { operation: 'update', merchantKey, activeCategoryId: 'groceries' }],
+        ] : []);
+        if (!detailed) expect(JSON.stringify(log.mock.calls)).not.toContain(merchantKey);
+      } finally {
+        routine.mockRestore();
+        log.mockRestore();
+        vi.unstubAllEnvs();
+      }
+    });
+
     it('creates new rule for unknown merchant', () => {
       useMerchantRuleStore.getState().upsertRule(makeDecision('FLIPKART'));
 

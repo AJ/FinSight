@@ -53,12 +53,14 @@ function rehydrateTransactions(txns: Transaction[]): Transaction[] {
 }
 
 /** Persistence publishes memory before writing; restore the previous rows on failure. */
-function persistRows(setRows: (rows: Transaction[]) => void, previous: Transaction[], next: Transaction[]) {
+function persistRows(setRows: (rows: Transaction[]) => void, previous: Transaction[], next: Transaction[], preserveError = false) {
   try { setRows(next); } catch (error) {
     try { setRows(previous); } catch (rollbackError) {
+      if (preserveError) throw error;
       throw new Error('The change could not be saved. The previous values were restored in this session; browser storage remains unavailable.',
         { cause: new AggregateError([error, rollbackError]) });
     }
+    if (preserveError) throw error;
     throw new Error('The change could not be saved. Your previous transaction values were restored.', { cause: error });
   }
 }
@@ -79,7 +81,7 @@ interface TransactionStore {
   transactions: Transaction[];
   bankSummaries: BankStatementSummary[];
   selectedIds: string[];
-  addTransactions: (txns: Transaction[], options?: { skipDedup?: boolean }) => void;
+  addTransactions: (txns: Transaction[], options?: { skipDedup?: boolean }) => Transaction[];
   replaceTransactions: (transactions: Transaction[]) => void;
   refreshAnomalies: () => void;
   editTransaction: (expected: Transaction, edit: SavedTransactionEdit) => { changed: boolean; ruleWarning?: string };
@@ -110,22 +112,23 @@ export const useTransactionStore = create<TransactionStore>()(
       bankSummaries: [],
       selectedIds: [],
 
-      addTransactions: (txns, options) =>
-        set((state) => {
-          // Validate the whole incoming batch before deduplication or state changes.
-          for (const txn of txns) assertValidTransactionSource(txn.sourceType);
-          const rehydrated = rehydrateTransactions(txns);
-          const toAdd = options?.skipDedup
-            ? rehydrated
-            : deduplicateTransactions(rehydrated, state.transactions);
-          if (toAdd.length < rehydrated.length) {
-            debugLog({ file: 'lib/store/transactionStore.ts', method: 'addTransactions' }, `[Store] Filtered ${rehydrated.length - toAdd.length} duplicate transaction(s)`);
-          }
-          logCurrencyEvidence('ledger accepted', toAdd);
-          return {
-            transactions: [...state.transactions, ...toAdd],
-          };
-        }),
+      addTransactions: (txns, options) => {
+        const state = get();
+        // Validate the whole incoming batch before deduplication or state changes.
+        for (const txn of txns) assertValidTransactionSource(txn.sourceType);
+        const rehydrated = rehydrateTransactions(txns);
+        const toAdd = options?.skipDedup
+          ? rehydrated
+          : deduplicateTransactions(rehydrated, state.transactions);
+        if (toAdd.length < rehydrated.length) {
+          debugLog({ file: 'lib/store/transactionStore.ts', method: 'addTransactions' }, `[Store] Filtered ${rehydrated.length - toAdd.length} duplicate transaction(s)`);
+        }
+        if (!toAdd.length) return [];
+        // Review needs the original storage error to distinguish quota failures.
+        persistRows(transactions => set({ transactions }), state.transactions, [...state.transactions, ...toAdd], true);
+        logCurrencyEvidence('ledger accepted', toAdd);
+        return toAdd;
+      },
 
       replaceTransactions: (next) => {
         const previous = get().transactions;

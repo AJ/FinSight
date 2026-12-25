@@ -30,14 +30,15 @@ export interface ReviewSessionPayload {
 
 export interface ReviewFinalizeResult {
   importedCount: number;
+  skippedCount: number;
+  ruleWarning?: string;
   learnedRuleUpdates: number;
   postImportJobsTriggered: string[];
   warnings: string[];
-  errors: string[];
 }
 
 export interface ReviewFinalizeDependencies {
-  addTransactions: (transactions: Transaction[], options?: { skipDedup?: boolean }) => void;
+  addTransactions: (transactions: Transaction[], options?: { skipDedup?: boolean }) => Transaction[];
   addCreditCardStatement?: (statement: CreditCardStatement) => void;
   addBankSummary?: (summary: BankStatementSummary) => void;
 }
