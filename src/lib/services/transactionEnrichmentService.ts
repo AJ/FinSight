@@ -2,7 +2,8 @@ import { applyCategorizationResults, categorizeTransactions } from "@/lib/catego
 import type { CategorizationOptions } from "@/lib/categorization/aiCategorizer";
 import { CategorizedBy, Transaction } from "@/types";
 import { toCategorizationInput } from "@/lib/categorization/types";
-import { requiresManualClassification } from "@/lib/review/reviewReasons";
+import { shouldSkipAICategorization } from "@/lib/categorization/core";
+import { needsAttention, requiresManualClassification } from "@/lib/review/reviewReasons";
 
 function categorizationStateKey(transaction: Transaction): string {
   return JSON.stringify({
@@ -42,15 +43,16 @@ export function mergeRecategorizedTransactions(
   currentTransactions: Transaction[],
   recategorizedTransactions: Transaction[],
   requestedTransactions: Transaction[],
-): Transaction[] {
+) {
   const requestedById = new Map(requestedTransactions.map(transaction => [transaction.id, transaction]));
   const resultsById = new Map(recategorizedTransactions.map(transaction => [transaction.id, transaction]));
 
-  return currentTransactions.map(current => {
+  let categorized = 0, needReview = 0, failed = 0;
+  const transactions = currentTransactions.map(current => {
     const requested = requestedById.get(current.id);
     const result = resultsById.get(current.id);
     // A response describes the dispatch snapshot, not a newer user decision.
-    if (!requested || !result ||
+    if (!requested || shouldSkipAICategorization(toCategorizationInput(requested)) ||
         current.categorizedBy === CategorizedBy.Manual ||
         requiresManualClassification(current.reviewReasons) ||
         categorizationStateKey(current) !== categorizationStateKey(requested)) {
@@ -59,10 +61,15 @@ export function mergeRecategorizedTransactions(
 
     // A failed/omitted/truncated attempt is not a replacement classification.
     // Explicitly unresolved model decisions can still carry a review explanation.
-    if (result.categorizedBy === CategorizedBy.Keyword ||
-        (result.classificationIssue && result.classificationIssue.kind !== 'unresolved')) {
+    const issue = result?.classificationIssue?.kind;
+    const unresolved = issue === 'unresolved' || issue === 'category-conflict';
+    if (!result || (!unresolved && (result.categorizedBy === CategorizedBy.Keyword || issue))) {
+      failed++;
       return current;
     }
+
+    if (unresolved || needsAttention(result.reviewReasons)) needReview++;
+    else categorized++;
 
     // Retain newer non-classification metadata from the current saved row.
     return current.cloneWith({
@@ -76,4 +83,7 @@ export function mergeRecategorizedTransactions(
       classificationIssue: result.classificationIssue,
     });
   });
+  // Rows deleted during generation are also skipped.
+  const skipped = requestedTransactions.length - categorized - needReview - failed;
+  return { transactions, categorized, needReview, skipped, failed };
 }

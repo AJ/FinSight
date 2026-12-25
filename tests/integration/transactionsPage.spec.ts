@@ -323,6 +323,40 @@ test.describe('Transactions page', () => {
     await expect(page.locator('tbody tr')).toHaveCount(6);
   });
 
+  test('Reprocess separates protected rows, absent answers, unresolved purposes and accepted changes', async ({ page, context }) => {
+    const sent: string[] = [];
+    await context.route('**/v1/chat/completions', async route => {
+      const prompt = route.request().postDataJSON().messages[1].content as string;
+      sent.push(...Array.from(prompt.matchAll(/"id":"([^"]+)"/g), m => m[1]));
+      const purchase = { classificationStatus: 'resolved', transactionSubType: 'purchase', category: 'dining', confidence: 0.95 };
+      await route.fulfill({ json: { choices: [{ message: { content: JSON.stringify({
+        manual: purchase, confirmed: purchase, unknown: { classificationStatus: 'unresolved', reason: 'Purpose unclear' },
+      }) }, finish_reason: 'stop' }] } });
+    });
+    const rows = ['investment', 'manual', 'missing', 'unknown', 'confirmed'].map((id, i) => ({
+      id, date: '2024-01-10T00:00:00.000Z', description: 'Example purchase ' + i, amount: 100 + i,
+      type: 'debit', localCurrency: INR, sourceType: 'bank',
+      category: id === 'investment' ? 'investment' : 'groceries',
+      transactionSubType: id === 'investment' ? 'investment' : 'purchase',
+      categorizedBy: id === 'investment' ? 'rule' : id === 'manual' ? 'manual' : 'ai',
+      reviewReasons: [], categoryConfidence: 0.95,
+    }));
+    await seedTransactions(context, rows);
+    await page.goto('/transactions');
+    await waitForReady(page, 'Example purchase 0');
+    await page.getByRole('button', { name: 'Reprocess All' }).click();
+    await expect(page.getByText('1 categorized. 1 needs review. 2 skipped. 1 could not be classified. Their existing categories were kept.', {exact:true})).toBeVisible();
+    expect(sent.sort()).toEqual(['confirmed','manual','missing','unknown']);
+    const saved = await page.evaluate(() => JSON.parse(localStorage.getItem('transaction-storage')!).state.transactions);
+    expect(saved).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id:'investment', category:'investment', categorizedBy:'rule' }),
+      expect.objectContaining({ id:'manual', category:'groceries', categorizedBy:'manual' }),
+      expect.objectContaining({ id:'missing', category:'groceries', categorizedBy:'ai' }),
+      expect.objectContaining({ id:'unknown', reviewReasons:expect.arrayContaining(['classification_unresolved']) }),
+      expect.objectContaining({ id:'confirmed', category:'dining', categorizedBy:'ai' }),
+    ]));
+  });
+
   test('07C delayed reprocessing preserves a manual category and saves the eligible sibling subtype', async ({ page, context }) => {
     let release!: () => void;
     let started!: () => void;
@@ -335,10 +369,10 @@ test.describe('Transactions page', () => {
       await held;
       await route.fulfill({
         status: 200, contentType: 'application/json',
-        body: JSON.stringify({ choices: [{ message: { content: JSON.stringify([
-          { id: 'race-edited', classificationStatus: 'resolved', transactionSubType: 'purchase', category: 'shopping', confidence: 0.96 },
-          { id: 'race-sibling', classificationStatus: 'resolved', transactionSubType: 'charge', category: 'taxes', confidence: 0.95 },
-        ]) }, finish_reason: 'stop' }] }),
+        body: JSON.stringify({ choices: [{ message: { content: JSON.stringify({
+          'race-edited': { classificationStatus: 'resolved', transactionSubType: 'purchase', category: 'shopping', confidence: 0.96 },
+          'race-sibling': { classificationStatus: 'resolved', transactionSubType: 'charge', category: 'taxes', confidence: 0.95 },
+        }) }, finish_reason: 'stop' }] }),
       });
     });
 
@@ -374,7 +408,7 @@ test.describe('Transactions page', () => {
         expect.objectContaining({ id: 'race-edited', category: 'dining', transactionSubType: 'purchase', categorizedBy: 'manual' }),
         expect.objectContaining({ id: 'race-sibling', category: 'taxes', transactionSubType: 'charge', categorizedBy: 'ai' }),
       ]));
-      await expect(page.getByText('1 categorized. 0 need review. 1 skipped because it was manual, unresolved or changed.', { exact: true })).toBeVisible();
+      await expect(page.getByText('1 categorized. 0 need review. 1 skipped.', { exact: true })).toBeVisible();
       await page.reload();
       await waitForReady(page, 'Corner Cafe purchase');
       await expect(row(page, 'Corner Cafe purchase').getByText('Dining', { exact: true })).toBeVisible();

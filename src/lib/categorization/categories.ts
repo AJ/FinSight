@@ -84,7 +84,7 @@ Category.register(new Category("entertainment", "Entertainment", true,
 Category.register(new Category("income", "Income", false,
   ["salary", "paycheck", "deposit", "income", "payment received",
     "wage", "earnings", "credited", "refund",
-    "cashback", "dividend", "bonus", "stipend",
+    "cashback", "bonus", "stipend",
     "freelance", "invoice paid", "direct deposit", "payroll"],
   "TrendingUp", "#10b981", undefined,
   "Salary, payroll, freelance income, reimbursements treated as income, and money earned from work."));
@@ -126,21 +126,26 @@ Category.register(new Category("cc_bill_payment", "CC Bill Payment", false,
   ["cc payment", "credit card payment", "card payment",
     "credit card bill", "card bill"],
   "CreditCard", "#a855f7", "needs",
-  "Credit card bill payments — bank-side debits for paying off credit card balances."));
+  "Credit card bill payments: Debt with CC Bill Payment, whether a bank debit paying the balance or a card credit receiving that payment."));
 
 Category.register(new Category("loans", "Loans", false,
   ["loan emi", "loan repayment", "personal loan", "home loan",
-    "car loan", "auto loan", "education loan", "emi"],
+    "car loan", "auto loan", "education loan", "emi",
+    "loan advance", "loan disbursement", "loan received", "money lent"],
   "Landmark", "#dc2626", "needs",
-  "Loan repayments — EMI payments for personal loans, home loans, car loans, education loans."));
+  "Loans with Investment: debit for money lent, credit for repayments received. Loans with Debt: credit for borrowing received, debit for repayments made. Keep an unsplit repayment as its full amount; do not infer how much is principal or interest. Separately identified interest uses Interest."));
 
 Category.register(new Category("investment", "Investment", true,
-  ["stock", "stocks", "dividend", "crypto", "bitcoin", "ethereum",
+  ["stock", "stocks", "crypto", "bitcoin", "ethereum",
     "trading", "investment", "brokerage", "fidelity", "vanguard",
     "schwab", "robinhood", "coinbase", "binance", "etf", "mutual fund",
     "401k", "ira", "securities"],
   "LineChart", "#0891b2", "saves",
-  "Brokerage, securities, mutual funds, crypto, dividends, or investment-related flows."));
+  "Investment debits put money into investments; credits receive redemption or sale proceeds. Record the full proceeds, not calculated profit: cost basis is unavailable. Explicit dividends use Investment with Dividends; separately identified interest uses Interest."));
+
+Category.register(new Category("dividends", "Dividends", false,
+  ["dividend"], "TrendingUp", "#10b981", undefined,
+  "Explicit dividend receipts: credit direction, Investment subtype, Dividends category. Not investment redemption/sale proceeds or loan repayments."));
 
 Category.register(new Category("insurance", "Insurance", true,
   ["insurance", "premium", "coverage", "policy", "geico",
@@ -210,11 +215,4 @@ export const DEFAULT_CATEGORIES: Category[] = Category.getAll();
  */
 export function getCategoryById(id: string): Category | undefined {
   return Category.fromId(id);
-}
-
-/**
- * Get all category IDs.
- */
-export function getCategoryIds(): string[] {
-  return DEFAULT_CATEGORIES.map((c) => c.id);
 }

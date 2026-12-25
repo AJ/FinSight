@@ -12,9 +12,20 @@ import type {
 import { PROVIDERS } from './types';
 import { ollamaAdapter } from './ollamaAdapter';
 import { createOpenAIAdapter } from './openaiAdapter';
-import { debugLog, debugError } from '@/lib/utils/debug';
-import { getBudgetContext, observeRequestUsage, tokenBudgetKey } from './contextWindow';
+import { debugLog, debugError, debugWarn } from '@/lib/utils/debug';
+import { getBudgetContext, observeRequestUsage, tokenBudgetKey, type BudgetProfile } from './contextWindow';
 import { useSettingsStore } from '@/lib/store/settingsStore';
+
+// Usage history improves the next estimate. A full settings store must
+// never discard a completed generation or trigger a second model request.
+export function saveTokenBudgetProfile(key: string, profile: BudgetProfile): void {
+  try {
+    useSettingsStore.getState().setTokenBudgetProfile(key, profile);
+  } catch {
+    debugWarn({ file: 'lib/llm/client.ts', method: 'saveTokenBudgetProfile' },
+      'Could not save token statistics. The model response is still available.');
+  }
+}
 
 // A provider may exhaust its output allowance before producing visible text.
 // Keep that reason distinct from an unexplained empty response.
@@ -181,7 +192,7 @@ export function createClient(provider: LLMProvider): LLMClient {
           }
 
           const budget = getBudgetContext({ provider, baseUrl, model }, stage, temperature, options.topP, options.budgetSessionId);
-          useSettingsStore.getState().setTokenBudgetProfile(tokenBudgetKey(budget.identity), observeRequestUsage({
+          saveTokenBudgetProfile(tokenBudgetKey(budget.identity), observeRequestUsage({
             profile: budget.profile, messages: [
               ...(options.systemPrompt ? [{ role: 'system', content: options.systemPrompt }] : []),
               { role: 'user', content: prompt },
@@ -239,7 +250,7 @@ export function createClient(provider: LLMProvider): LLMClient {
           signal.throwIfAborted();
           if (chunk.usage) {
             const budget = getBudgetContext({ provider, baseUrl, model }, options.stage ?? 'unknown', temperature, options.topP);
-            useSettingsStore.getState().setTokenBudgetProfile(tokenBudgetKey(budget.identity), observeRequestUsage({
+            saveTokenBudgetProfile(tokenBudgetKey(budget.identity), observeRequestUsage({
               profile: budget.profile, messages, usage: chunk.usage, finished: chunk.finishReason === 'stop', usable: false,
             }));
           }

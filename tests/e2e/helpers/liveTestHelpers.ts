@@ -1,8 +1,11 @@
 import { test } from '@playwright/test';
 import { waitForUploadCompletion } from '@tests/e2e/helpers/e2eHelpers';
-import { getCategoryIds } from '@/lib/categorization/categories';
+import { DEFAULT_CATEGORIES } from '@/lib/categorization/categories';
 import * as path from 'path';
 import * as fs from 'fs';
+import { readStoredRecords, readStoredReview, type StorageReadOptions } from '../../utils/financialAssertions';
+export type { ReviewSession } from '../../utils/financialAssertions';
+import type { ReviewSession } from '../../utils/financialAssertions';
 
 // Load .env.test.live at import time so env vars are available without manual exports
 const envPath = path.resolve(__dirname, '../../../.env.test.live');
@@ -30,7 +33,7 @@ export const FIXTURES_DIR = path.resolve(__dirname, '../../fixtures');
 // category was added to the registry without updating this list (exactly how
 // cc_bill_payment and loans broke the live suite). The categoryListSync unit test that
 // guarded the drift is now redundant (registry ⊆ itself is always true).
-export const VALID_CATEGORIES = new Set(getCategoryIds());
+export const VALID_CATEGORIES = new Set(DEFAULT_CATEGORIES.map(category => category.id));
 
 export const VALID_CATEGORY_SOURCES = new Set([
   'ai', 'rule', 'keyword', 'manual',
@@ -77,39 +80,32 @@ export async function seedLiveLLMSettings(
   );
 }
 
-export interface ReviewSession {
-  transactions: Array<Record<string, unknown>>;
-  verificationReport?: Record<string, unknown>;
-  currency?: Record<string, unknown>;
-  statementSummary?: Record<string, unknown> | null;
-  statementType?: string;
-}
-
 export async function getReviewSession(
   page: import('@playwright/test').Page,
+  options: StorageReadOptions = {},
 ): Promise<ReviewSession | null> {
   await page.waitForLoadState('domcontentloaded');
   const raw = await page.evaluate(() => window.sessionStorage.getItem('review-session-v1'));
-  if (!raw) return null;
-  try {
-    return JSON.parse(raw);
-  } catch {
-    return null;
-  }
+  return readStoredReview(raw, options);
 }
 
 /**
- * Like waitForUploadCompletion, but fails fast when the pipeline completes
- * without navigating to /review (e.g., wrong PDF password, extraction failure).
+ * Adds the reported upload outcome when waiting for Review fails.
  */
 export async function waitForUploadOrFailure(
   page: import('@playwright/test').Page,
   timeout: number,
 ): Promise<void> {
-  let pipelineCompleted = false;
+  const blockingOutcomes = [
+    'File check failed', 'File extraction failed', 'File processing cancelled',
+    'PDF password required', 'PDF password rejected; retry available', 'PDF password attempts exhausted',
+    'Statement type selection required',
+  ];
+  let uploadOutcome: string | undefined;
   const handler = (msg: import('@playwright/test').ConsoleMessage) => {
-    if (msg.text().includes('[FileProcessor] Processing completed')) {
-      pipelineCompleted = true;
+    const text = msg.text();
+    if (text.includes('[components/upload/FileProcessor.tsx:')) {
+      uploadOutcome = blockingOutcomes.find(outcome => text.includes(outcome)) ?? uploadOutcome;
     }
   };
   page.on('console', handler);
@@ -117,11 +113,8 @@ export async function waitForUploadOrFailure(
   try {
     await waitForUploadCompletion(page, timeout);
   } catch (err) {
-    if (pipelineCompleted) {
-      throw new Error(
-        'Pipeline completed without navigating to /review. ' +
-          'Likely cause: incorrect PDF password or extraction failure.',
-      );
+    if (uploadOutcome) {
+      throw new Error(`Upload did not open Review. Last reported outcome: ${uploadOutcome}.`);
     }
     throw err;
   } finally {
@@ -188,29 +181,19 @@ export async function seedTransactions(
 /** Reads transactions from localStorage (post-review saved state). */
 export async function getTransactionsFromStore(
   page: import('@playwright/test').Page,
+  options: StorageReadOptions = {},
 ): Promise<Array<Record<string, unknown>>> {
   const raw = await page.evaluate(() => window.localStorage.getItem('transaction-storage'));
-  if (!raw) return [];
-  try {
-    const parsed = JSON.parse(raw);
-    return parsed?.state?.transactions ?? [];
-  } catch {
-    return [];
-  }
+  return readStoredRecords(raw, 'transaction-storage', ['state', 'transactions'], options);
 }
 
 /** Reads merchant rules from localStorage (Zustand persist envelope). */
 export async function getMerchantRules(
   page: import('@playwright/test').Page,
+  options: StorageReadOptions = {},
 ): Promise<Array<Record<string, unknown>>> {
   const raw = await page.evaluate(() => window.localStorage.getItem('merchant-rule-storage'));
-  if (!raw) return [];
-  try {
-    const parsed = JSON.parse(raw);
-    return parsed?.state?.rules ?? [];
-  } catch {
-    return [];
-  }
+  return readStoredRecords(raw, 'merchant-rule-storage', ['state', 'rules'], options);
 }
 
 /** Timing helper for logging test step durations. */

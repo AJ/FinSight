@@ -1,8 +1,9 @@
 import { describe, it, expect } from 'vitest';
 import { applyCategorizationResults } from '@/lib/categorization/aiCategorizer';
-import { makeTransaction } from '@tests/unit/factories';
+import { makeTransaction, makeCategory } from '@tests/unit/factories';
 import { TransactionType } from '@/models/TransactionType';
-import type { TransactionSubType } from '@/models/Transaction';
+import { SourceType } from '@/models/SourceType';
+import { Transaction, type TransactionSubType } from '@/models/Transaction';
 import '@/lib/categorization/categories';
 
 function makeTxn(subType: TransactionSubType, type: TransactionType) {
@@ -16,7 +17,84 @@ function makeTxn(subType: TransactionSubType, type: TransactionType) {
 // The categorizer produces ONLY invalid_subtype_category and self_transfer_unresolved
 // (spec §6.3 reasons 4–5). low_confidence is NOT its job — that moved to the
 // verification stamper, which reads both verification and category confidence.
+describe('explicit classification certainty', () => {
+  it('restores legacy source-invalid classification without silently repairing it', () => {
+    const old = makeTransaction({ sourceType: SourceType.CreditCard, type: 'credit', transactionSubType: 'income',
+      category: makeCategory('income') });
+    const saved = old.toJSON();
+    expect(Transaction.fromJSON(saved).toJSON()).toEqual(saved);
+    expect(old.reviewReasons).toEqual([]);
+  });
+  it.each([
+    [SourceType.Bank, TransactionType.Debit, 'debt', 'cc_bill_payment', true],
+    [SourceType.Bank, TransactionType.Credit, 'debt', 'cc_bill_payment', false],
+    [SourceType.CreditCard, TransactionType.Credit, 'debt', 'cc_bill_payment', true],
+    [SourceType.CreditCard, TransactionType.Debit, 'debt', 'cc_bill_payment', false],
+    [SourceType.Bank, TransactionType.Credit, 'income', 'income', true],
+    [SourceType.CreditCard, TransactionType.Credit, 'income', 'income', false],
+  ] as const)('checks confirmed %s/%s/%s/%s without rewriting transaction data', (sourceType, type, subtype, category, valid) => {
+    const txn = makeTxn('purchase', type).cloneWith({ sourceType, llmConfidence: 0.82 });
+    const result = applyCategorizationResults([txn], [{ id: txn.id, transactionSubType: subtype, category, confidence: 0.99, source: 'ai' }])[0];
+    expect(result.reviewReasons).toEqual(valid ? [] : ['invalid_subtype_category']);
+    expect(result.transactionSubType).toBe(subtype);
+    expect(result.category.id).toBe(category);
+    expect(result.toJSON()).toMatchObject({ id: txn.id, description: txn.description, amount: txn.amount,
+      type: txn.type, sourceType: txn.sourceType, llmConfidence: 0.82 });
+  });
+
+  it('keeps a card Income fallback inferred even when no permitted category exists', () => {
+    const txn = makeTxn('income', TransactionType.Credit).cloneWith({ sourceType: SourceType.CreditCard });
+    const result = applyCategorizationResults([txn], [{ id: txn.id, category: 'other', confidence: 0.3, source: 'keyword' }])[0];
+    expect(result.reviewReasons).toContain('subtype_inferred');
+    expect(result.categorizedBy).toBe('keyword');
+  });
+  it('preserves placeholders and extraction confidence when unresolved, and rejects silent reclassification', () => {
+    const txn = makeTxn('income', TransactionType.Credit).cloneWith({ llmConfidence: 0.82 });
+    const out = applyCategorizationResults([txn], [{ id: 't1', classificationStatus: 'unresolved', source: 'ai' }])[0];
+    expect(out.category).toEqual(txn.category);
+    expect(out.transactionSubType).toBe(txn.transactionSubType);
+    expect(out.llmConfidence).toBe(0.82);
+    expect(out.reviewReasons).toContain('classification_unresolved');
+    expect(applyCategorizationResults([out], [{ id: 't1', category: 'income', transactionSubType: 'income', confidence: 1, source: 'ai' }])[0]).toBe(out);
+  });
+
+  it('a confirmed result clears stale classification reasons without changing extraction confidence', () => {
+    const txn = makeTxn('purchase', TransactionType.Debit).cloneWith({
+      llmConfidence: 0,
+      reviewReasons: ['subtype_inferred', 'invalid_subtype_category', 'subtype_direction_mismatch', 'self_transfer_unresolved', 'fingerprint_collision', 'low_confidence'],
+    });
+    const out = applyCategorizationResults([txn], [{ id: 't1', transactionSubType: 'purchase', category: 'groceries', confidence: 0.95, source: 'ai' }])[0];
+    expect(out.llmConfidence).toBe(0);
+    expect(out.reviewReasons).toEqual(['fingerprint_collision', 'low_confidence']);
+  });
+
+  it('a fallback adds an explicit inferred reason without overwriting extraction confidence', () => {
+    const txn = makeTxn('purchase', TransactionType.Debit).cloneWith({ llmConfidence: 0.82 });
+    const out = applyCategorizationResults([txn], [{ id: 't1', category: 'groceries', confidence: 0.3, source: 'keyword' }])[0];
+    expect(out.reviewReasons).toContain('subtype_inferred');
+    expect(out.llmConfidence).toBe(0.82);
+  });
+});
+
 describe('applyCategorizationResults — reviewReasons (collect-all, spec §6.3/§6.4)', () => {
+  it.each([TransactionType.Credit, TransactionType.Debit])('validates dividend direction on %s classifier results', type => {
+    const out = applyCategorizationResults(
+      [makeTxn('investment', type)],
+      [{ id: 't1', transactionSubType: 'investment', category: 'dividends', confidence: 0.95, source: 'ai' }],
+    );
+    expect(out[0].category.id).toBe('dividends');
+    expect(out[0].transactionSubType).toBe('investment');
+    expect(out[0].reviewReasons.includes('invalid_subtype_category')).toBe(type === TransactionType.Debit);
+  });
+
+  it.each([TransactionType.Credit, TransactionType.Debit])('accepts Investment/Loans classifier results on %s', type => {
+    const out = applyCategorizationResults(
+      [makeTxn('investment', type)],
+      [{ id: 't1', transactionSubType: 'investment', category: 'loans', confidence: 0.95, source: 'ai' }],
+    );
+    expect(out[0].reviewReasons).toEqual([]);
+  });
+
   it('flags invalid_subtype_category when category not valid under subtype', () => {
     // D1: classification is the subtype authority, so the result carries the subtype it is
     // asserting. 'purchase' + 'income' is an unreachable (subtype, category) combo.
@@ -62,7 +140,7 @@ describe('applyCategorizationResults — reviewReasons (collect-all, spec §6.3/
     // to the verification stamper. A clean combo produces no categorizer-side reason.
     const out = applyCategorizationResults(
       [makeTxn('purchase', TransactionType.Debit)],
-      [{ id: 't1', category: 'groceries', confidence: 0.6, source: 'ai' as const }],
+      [{ id: 't1', transactionSubType: 'purchase', category: 'groceries', confidence: 0.6, source: 'ai' as const }],
     );
     expect(out[0].reviewReasons).toEqual([]);
   });
@@ -70,7 +148,7 @@ describe('applyCategorizationResults — reviewReasons (collect-all, spec §6.3/
   it('leaves reviewReasons empty when confident and consistent', () => {
     const out = applyCategorizationResults(
       [makeTxn('purchase', TransactionType.Debit)],
-      [{ id: 't1', category: 'groceries', confidence: 0.95, source: 'ai' as const }],
+      [{ id: 't1', transactionSubType: 'purchase', category: 'groceries', confidence: 0.95, source: 'ai' as const }],
     );
     expect(out[0].reviewReasons).toEqual([]);
   });
@@ -86,24 +164,21 @@ describe('applyCategorizationResults — reviewReasons (collect-all, spec §6.3/
     // purchase, llmConfidence 0). A conflicting category (fees under purchase) is
     // the dummy's fault, not a data error — so the combo check is skipped.
     const txn = makeTransaction({ id: 't1', type: 'debit' }); // no subType → inferred
-    expect(txn.llmConfidence).toBe(0); // guardrail: this is the inferred signal
+    expect(txn.reviewReasons).toContain('subtype_inferred'); // guardrail: this is the inferred signal
 
     const out = applyCategorizationResults(
       [txn],
       [{ id: 't1', category: 'fees', confidence: 0.95, source: 'ai' as const }],
     );
-    expect(out[0].reviewReasons).toEqual([]);
+    expect(out[0].reviewReasons).toEqual(['subtype_inferred']);
   });
 
-  it('an inferred subtype with low category confidence produces no categorizer-side reason', () => {
-    // low_confidence is the verification stamper's concern, not the categorizer's, so
-    // even a low-confidence inferred row gets nothing here (combo skipped + no
-    // low_confidence). The verification stamper adds subtype_inferred + low_confidence.
+  it('flags the inferred subtype independently of category confidence', () => {
     const txn = makeTransaction({ id: 't1', type: 'debit' }); // inferred purchase
     const out = applyCategorizationResults(
       [txn],
       [{ id: 't1', category: 'fees', confidence: 0.5, source: 'ai' as const }],
     );
-    expect(out[0].reviewReasons).toEqual([]);
+    expect(out[0].reviewReasons).toEqual(['subtype_inferred']);
   });
 });

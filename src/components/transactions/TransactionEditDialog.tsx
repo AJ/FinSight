@@ -299,7 +299,8 @@ export function TransactionEditDialog(props: TransactionEditDialogProps) {
               </p>
               {transaction.classificationIssue && (
                 <p className="mb-2 break-words">
-                  {transaction.classificationIssue.kind === 'unresolved' ? 'Model explanation: ' : 'Classification issue: '}
+                  {transaction.classificationIssue.kind === 'category-conflict' ? 'Category conflict: '
+                    : transaction.classificationIssue.kind === 'unresolved' ? 'Model explanation: ' : 'Classification issue: '}
                   {transaction.classificationIssue.message}
                 </p>
               )}

@@ -1,13 +1,54 @@
-import { describe, it, expect } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import {
   buildCategorizationPrompt,
   CATEGORIZATION_SYSTEM_PROMPT,
-  parseCategorizationResponse,
   normalizeCategoryId,
-  CATEGORIZATION_SCHEMA,
 } from '@/lib/categorization/prompts';
 import { DEFAULT_CATEGORIES } from '@/lib/categorization/categories';
 import { SourceType } from '@/types';
+import { TransactionType } from '@/models/TransactionType';
+import { TRANSACTION_SUB_TYPES } from '@/models/Transaction';
+import { categoriesFor } from '@/lib/classification/subtypeCategories';
+import { buildCategorizationSchema } from '@/lib/categorization/batchContract';
+
+describe('direction-constrained classification instructions', () => {
+  it('advertises exactly the combinations permitted by the shared classification authority', () => {
+    const advertised = CATEGORIZATION_SYSTEM_PROMPT.split('\n').filter(line => line.startsWith('- sourceType '));
+    const expected = [SourceType.Bank, SourceType.CreditCard].flatMap(source =>
+      [TransactionType.Debit, TransactionType.Credit].flatMap(direction =>
+        TRANSACTION_SUB_TYPES.flatMap(subtype => {
+          const categories = categoriesFor(subtype, direction, source);
+          return categories.length ? [
+            `- sourceType "${source}", direction "${direction}", transactionSubType "${subtype}": category ${categories.map(category => `"${category.id}"`).join(', ')}`,
+          ] : [];
+        })));
+    expect(advertised).toEqual(expected);
+    expect(advertised.some(line => line.includes('direction "credit", transactionSubType "purchase"'))).toBe(false);
+    expect(advertised.some(line => line.includes('sourceType "credit_card", direction "credit", transactionSubType "refund"'))).toBe(true);
+  });
+
+  it('limits merchant-purchase guidance to debits without forcing all merchant credits into refunds', () => {
+    expect(CATEGORIZATION_SYSTEM_PROMPT).toContain("FIRST use the row's recorded sourceType and direction");
+    expect(CATEGORIZATION_SYSTEM_PROMPT).toContain('NOT permission to use every subtype for every row');
+    expect(CATEGORIZATION_SYSTEM_PROMPT).toContain('For a DEBIT representing goods or services');
+    expect(CATEGORIZATION_SYSTEM_PROMPT).toContain('For a CREDIT from a merchant, purchase is not permitted');
+    expect(CATEGORIZATION_SYSTEM_PROMPT).toContain('A merchant name alone does not prove a refund');
+    expect(CATEGORIZATION_SYSTEM_PROMPT).not.toContain('or any description of goods/services means purchase');
+  });
+});
+
+describe('dividend category normalization', () => {
+  it('preserves dividend receipts as Dividends rather than capital proceeds', () => {
+    expect(normalizeCategoryId('dividend')).toBe('dividends');
+  });
+
+  it('advertises the status contract in both prompts and schema', () => {
+    expect(CATEGORIZATION_SYSTEM_PROMPT).toContain('purpose cannot be established');
+    expect(buildCategorizationPrompt([])).toContain('"classificationStatus":"unresolved"');
+    const schema = buildCategorizationSchema([{ id: 'row', description: 'Receipt', amount: 1, type: 'credit', sourceType: SourceType.Bank }]);
+    expect(schema.properties?.row.anyOf?.at(-1)?.properties?.classificationStatus?.enum).toEqual(['unresolved']);
+  });
+});
 
 describe('buildCategorizationPrompt', () => {
   it('includes all transaction descriptions', () => {
@@ -58,10 +99,10 @@ describe('buildCategorizationPrompt', () => {
     // It asks the model to OUTPUT transactionSubType. The per-transaction payload must not
     // carry the input subtype value.
     const transactions = [
-      { id: '1', description: 'NETFLIX', amount: 15, type: 'debit' as const, transactionSubType: 'debt_payment' as const },
+      { id: '1', description: 'NETFLIX', amount: 15, type: 'debit' as const, transactionSubType: 'debt' as const },
     ];
     const result = buildCategorizationPrompt(transactions);
-    expect(result).not.toContain('"transactionSubType":"debt_payment"');
+    expect(result).not.toContain('"transactionSubType":"debt"');
   });
 
   it('omits sourceType from transaction payload when not provided', () => {
@@ -75,13 +116,13 @@ describe('buildCategorizationPrompt', () => {
     expect(payloadMatch![0]).not.toContain('sourceType');
   });
 
-  it('falls back to normalized description when merchant is empty', () => {
+  it('omits absent merchant without inventing a brand from the description', () => {
     const transactions = [
       { id: '1', description: 'NETFLIX SUBSCRIPTION', amount: 15, type: 'debit' as const, merchant: '' },
     ];
     const result = buildCategorizationPrompt(transactions);
-    // merchant is empty string → fallback to normalizeMerchantName(description) = "Netflix"
-    expect(result).toContain('"merchant":"Netflix"');
+    expect(result).not.toContain('"merchant":');
+    expect(result).toContain('"description":"NETFLIX SUBSCRIPTION"');
   });
 
   it('handles empty transaction array', () => {
@@ -101,105 +142,6 @@ describe('buildCategorizationPrompt', () => {
   });
 });
 
-describe('parseCategorizationResponse', () => {
-  it('parses valid JSON array', () => {
-    const response = JSON.stringify([{ id: '1', category: 'dining', confidence: 0.9 }]);
-    const result = parseCategorizationResponse(response);
-    expect(result).toHaveLength(1);
-    expect(result[0].category).toBe('dining');
-    expect(result[0].confidence).toBe(0.9);
-    expect(result[0].source).toBe('ai');
-  });
-
-  it('parses markdown code block', () => {
-    const response = '```json\n[{"id":"1","category":"dining","confidence":0.9}]\n```';
-    const result = parseCategorizationResponse(response);
-    expect(result).toHaveLength(1);
-    expect(result[0].category).toBe('dining');
-  });
-
-  it('fixes trailing commas', () => {
-    const response = '[{"id":"1","category":"dining",}]';
-    const result = parseCategorizationResponse(response);
-    expect(result).toHaveLength(1);
-  });
-
-  it('returns empty on total failure', () => {
-    const response = 'not json at all';
-    expect(parseCategorizationResponse(response)).toEqual([]);
-  });
-
-  it('normalizes category aliases', () => {
-    const response = JSON.stringify([{ id: '1', category: 'bill_payment', confidence: 0.9 }]);
-    const result = parseCategorizationResponse(response);
-    expect(result[0].category).toBe('bills');
-  });
-
-  it('maps invalid categories to other', () => {
-    // normalizeCategoryId maps unknown categories to 'other' which IS valid
-    const response = JSON.stringify([{ id: '1', category: 'nonexistent_cat', confidence: 0.9 }]);
-    const result = parseCategorizationResponse(response);
-    expect(result).toHaveLength(1);
-    expect(result[0].category).toBe('other');
-  });
-
-  it('defaults to 0.2 confidence when missing', () => {
-    const response = JSON.stringify([{ id: '1', category: 'other' }]);
-    const result = parseCategorizationResponse(response);
-    expect(result[0].confidence).toBe(0.2);
-  });
-
-  it('extracts JSON array from surrounding text', () => {
-    const response = `Here are the categorizations:
-[{"id":"1","category":"dining","confidence":0.9}]
-Hope this helps!`;
-    const result = parseCategorizationResponse(response);
-    expect(result).toHaveLength(1);
-    expect(result[0].category).toBe('dining');
-    expect(result[0].confidence).toBe(0.9);
-  });
-
-  it('handles string confidence value', () => {
-    const response = JSON.stringify([{ id: '1', category: 'dining', confidence: '0.85' }]);
-    const result = parseCategorizationResponse(response);
-    expect(result[0].confidence).toBe(0.85);
-    expect(result[0].source).toBe('ai');
-  });
-
-  it('handles out-of-range string confidence as keyword source', () => {
-    const response = JSON.stringify([{ id: '1', category: 'dining', confidence: '1.5' }]);
-    const result = parseCategorizationResponse(response);
-    expect(result[0].confidence).toBe(0.2);
-    expect(result[0].source).toBe('keyword');
-  });
-
-  it('handles non-numeric string confidence as keyword source', () => {
-    const response = JSON.stringify([{ id: '1', category: 'dining', confidence: 'high' }]);
-    const result = parseCategorizationResponse(response);
-    expect(result[0].confidence).toBe(0.2);
-    expect(result[0].source).toBe('keyword');
-  });
-
-  it('carries transactionSubType through when canonical', () => {
-    const response = JSON.stringify([{ id: '1', category: 'transfer', transactionSubType: 'self_transfer', confidence: 0.5 }]);
-    const result = parseCategorizationResponse(response);
-    expect(result[0].transactionSubType).toBe('self_transfer');
-  });
-
-  it('drops a non-canonical transactionSubType', () => {
-    const response = JSON.stringify([{ id: '1', category: 'other', transactionSubType: 'emi', confidence: 0.5 }]);
-    const result = parseCategorizationResponse(response);
-    expect(result[0].transactionSubType).toBeUndefined();
-  });
-
-  it('leaves transactionSubType absent and confidence untouched when the model omits it', () => {
-    const response = JSON.stringify([{ id: '1', category: 'dining', confidence: 0.9 }]);
-    const result = parseCategorizationResponse(response);
-    expect(result[0].transactionSubType).toBeUndefined();
-    expect(result[0].confidence).toBe(0.9);
-  });
-});
-
 describe('normalizeCategoryId', () => {
   it('returns canonical ID for valid category', () => {
     expect(normalizeCategoryId('groceries')).toBe('groceries');
@@ -213,12 +155,12 @@ describe('normalizeCategoryId', () => {
     expect(normalizeCategoryId('crypto')).toBe('investment');
   });
 
-  it('maps partial alias', () => {
+  it('maps the exact insurance alias', () => {
     expect(normalizeCategoryId('insurance_payment')).toBe('insurance');
   });
 
-  it('returns other for unknown category', () => {
-    expect(normalizeCategoryId('completely_made_up')).toBe('other');
+  it('rejects unknown categories', () => {
+    expect(normalizeCategoryId('completely_made_up')).toBeUndefined();
   });
 
   it('is case-insensitive', () => {
@@ -234,38 +176,14 @@ describe('normalizeCategoryId', () => {
     expect(normalizeCategoryId('bill-pay')).toBe('bills');
   });
 
-  it('does NOT fuzzy-match a short token inside an alias (seminar is not a loan)', () => {
-    // Bidirectional substring matching was removed. "seminar" used to contain the
-    // "emi" alias and misroute an education expense to "loans"; it now falls to "other".
-    expect(normalizeCategoryId('seminar')).toBe('other');
-  });
+  it.each(['other_category', 'seminar', 'livestocks', 'bill', 'bill-payment', 'transfer_in', 'bank', 'wire_transfer'])(
+    'does not assign a category for the unrecognized label %s', label => {
+      expect(normalizeCategoryId(label)).toBeUndefined();
+    });
 
-  it('does NOT fuzzy-match a short token inside an alias (livestocks is not investment)', () => {
-    // "livestocks" used to contain "stocks" and misroute a purchase to "investment".
-    expect(normalizeCategoryId('livestocks')).toBe('other');
-  });
-
-  it('does not fuzzy-match a bare prefix ("bill" is ambiguous, not "bills")', () => {
-    // With substring matching gone, "bill" is no longer pulled into "bills". Only the
-    // exact aliases (bill_payment, bill-pay, billpay) map to "bills".
-    expect(normalizeCategoryId('bill')).toBe('other');
-  });
-
-  it('does not fuzzy-match a hyphenated near-miss ("bill-payment" → other)', () => {
-    // Only the exact alias "bill-pay" maps to "bills"; "bill-payment" does not.
-    expect(normalizeCategoryId('bill-payment')).toBe('other');
-  });
-
-  it('"transfer_in" returns "other" when no partial alias matches', () => {
-    const result = normalizeCategoryId('transfer_in');
-    expect(result).toBe('other');
-  });
-
-  it('"bank" maps via partial match to first matching alias', () => {
-    // "bank_transfer" maps to "other" (transfer variants no longer map to excluded "transfer").
-    // "bank_transfer".includes("bank") → true, so result is "other".
-    const result = normalizeCategoryId('bank');
-    expect(result).toBe('other');
+  it('distinguishes an explicit Other from an unrecognized label', () => {
+    expect(normalizeCategoryId('other')).toBe('other');
+    expect(normalizeCategoryId('bill payments')).toBe('bills');
   });
 
   it('category with spaces converts to underscores before matching', () => {
@@ -275,23 +193,24 @@ describe('normalizeCategoryId', () => {
   });
 });
 
-describe('CATEGORIZATION_SCHEMA', () => {
-  it('is an array whose items constrain category to the registry IDs', () => {
-    expect(CATEGORIZATION_SCHEMA.type).toBe('array');
-    expect(CATEGORIZATION_SCHEMA.items?.properties?.category?.enum).toEqual(
-      DEFAULT_CATEGORIES.map((c) => c.id),
-    );
-    expect(CATEGORIZATION_SCHEMA.items?.required).toEqual(['id', 'category', 'confidence', 'transactionSubType']);
-    expect(CATEGORIZATION_SCHEMA.items?.additionalProperties).toBe(true);
+describe('batch categorization schema', () => {
+  it('requires the requested IDs and forbids extra keys', () => {
+    const schema = buildCategorizationSchema([{ id: 'row', description: 'Purchase', amount: 1, type: 'debit', sourceType: SourceType.Bank }]);
+    expect(schema.type).toBe('object');
+    expect(schema.required).toEqual(['row']);
+    expect(schema.additionalProperties).toBe(false);
+    const categories = schema.properties?.row.anyOf?.flatMap(branch => branch.properties?.category?.enum ?? []) ?? [];
+    expect(categories.every(id => DEFAULT_CATEGORIES.some(category => category.id === id))).toBe(true);
   });
 });
 
 describe('categorization prompt skeleton (restored)', () => {
-  it('includes the "Return ONLY the JSON array" boilerplate', () => {
+  it('requests only the keyed JSON object', () => {
     const p = buildCategorizationPrompt([
       { id: '1', description: 'x', amount: 1, type: 'debit' },
     ]);
-    expect(p).toContain('Return ONLY the JSON array');
+    expect(p).toContain('Return ONLY the JSON object');
+    expect(p).not.toContain('Return a JSON array');
   });
 
   it('carries the self_transfer ownership guidance (semantic, not shape)', () => {
@@ -300,94 +219,5 @@ describe('categorization prompt skeleton (restored)', () => {
     ]);
     expect(p).toContain('self_transfer');
     expect(p).toContain('transactionSubType');
-  });
-});
-
-// ── Invalid-entry drop observability (fix 1) ───────────────────────────────────
-// Entries failing validation were silently filtered, making model-response loss
-// (unknown category, bad confidence, empty id) undiagnosable. Every drop logs.
-
-import { vi, beforeEach } from 'vitest';
-import { debugLog } from '@/lib/utils/debug';
-
-vi.mock('@/lib/utils/debug', () => ({
-  debugLog: vi.fn(),
-  debugError: vi.fn(),
-}));
-
-describe('invalid-entry drop logging', () => {
-  beforeEach(() => {
-    vi.clearAllMocks();
-  });
-
-  it('coerces an unknown category to other — KEPT, not dropped, not logged (documented behavior)', () => {
-    // normalizeResult maps unknown categories to 'other' BEFORE validation runs,
-    // so isValidResult's category check never fires for them. A garbage category
-    // therefore surfaces as 'other' at the model's own confidence — this test
-    // pins that (surprising) behavior so it is at least a known quantity.
-    const response = JSON.stringify([
-      { id: '1', category: 'dining', confidence: 0.9 },
-      { id: '2', category: 'not_a_real_category', confidence: 0.9 },
-    ]);
-
-    const results = parseCategorizationResponse(response);
-
-    expect(results).toHaveLength(2);
-    expect(results[1].category).toBe('other');
-    expect(results[1].id).toBe('2');
-    expect(
-      (debugLog as ReturnType<typeof vi.fn>).mock.calls.some((call) =>
-        String(call[1]).includes('INVALID ENTRY DROPPED'),
-      ),
-    ).toBe(false);
-  });
-
-  it('drops and LOGS an entry with an empty id', () => {
-    const response = JSON.stringify([
-      { id: '', category: 'dining', confidence: 0.9 },
-    ]);
-
-    const results = parseCategorizationResponse(response);
-
-    expect(results).toHaveLength(0);
-    expect(
-      (debugLog as ReturnType<typeof vi.fn>).mock.calls.some((call) =>
-        String(call[1]).includes('INVALID ENTRY DROPPED'),
-      ),
-    ).toBe(true);
-  });
-
-  it('does NOT log a drop for fully valid entries (negative case)', () => {
-    const response = JSON.stringify([
-      { id: '1', category: 'dining', confidence: 0.9 },
-      { id: '2', category: 'other', confidence: 0.2 },
-    ]);
-
-    const results = parseCategorizationResponse(response);
-
-    expect(results).toHaveLength(2);
-    expect(
-      (debugLog as ReturnType<typeof vi.fn>).mock.calls.some((call) =>
-        String(call[1]).includes('INVALID ENTRY DROPPED'),
-      ),
-    ).toBe(false);
-  });
-
-  it('normalizes a known alias without dropping it (kept, not logged)', () => {
-    // "cc_payment" is an alias the alias table maps to cc_bill_payment —
-    // normalization maps it, the entry survives, and no drop log fires.
-    const response = JSON.stringify([
-      { id: '1', category: 'cc_payment', confidence: 0.9 },
-    ]);
-
-    const results = parseCategorizationResponse(response);
-
-    expect(results).toHaveLength(1);
-    expect(results[0].category).toBe('cc_bill_payment');
-    expect(
-      (debugLog as ReturnType<typeof vi.fn>).mock.calls.some((call) =>
-        String(call[1]).includes('INVALID ENTRY DROPPED'),
-      ),
-    ).toBe(false);
   });
 });

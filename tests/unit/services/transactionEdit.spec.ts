@@ -229,7 +229,7 @@ it.each(['manual', 'rule', 'ai'] as const)('a %s category edit refreshes categor
   } else {
     const results = applyCategorizationResults([large], [{ id: large.id, source: kind,
       category: 'groceries', transactionSubType: 'purchase', confidence: 0.95 }]);
-    useTransactionStore.getState().replaceTransactions(mergeRecategorizedTransactions(rows, results, [large]));
+    useTransactionStore.getState().replaceTransactions(mergeRecategorizedTransactions(rows, results, [large]).transactions);
   }
   expect(useTransactionStore.getState().transactions.find(row => row.id === large.id)?.toJSON())
     .toMatchObject({ category: 'groceries', categorizedBy: kind });

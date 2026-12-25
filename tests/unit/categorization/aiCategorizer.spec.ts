@@ -1,28 +1,26 @@
+import { batchTransactions, categorizeByKeywords } from '@/lib/categorization/core';
+import { setTestContext, withModelDiscovery } from '../helpers/modelTransport';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
-import { applyCategorizationResults, categorizeByKeywords, categorizeTransactions, batchTransactions, deriveBatchSize } from '@/lib/categorization/aiCategorizer';
-import { CategorizedBy } from '@/types';
+import { applyCategorizationResults, categorizeTransactions, deriveBatchSize } from '@/lib/categorization/aiCategorizer';
+import { CategorizedBy, SourceType } from '@/types';
 import { makeTransaction, makeCategory } from '@tests/unit/factories';
 import { useMerchantRuleStore } from '@/lib/store/merchantRuleStore';
 import '@/lib/categorization/categories';
 
+function keyed(rows: Array<{ id: string; category: string; confidence: number; transactionSubType?: string; source?: string }>) {
+  return JSON.stringify(Object.fromEntries(rows.map(({ id, category, confidence, transactionSubType }) =>
+    [id, { classificationStatus: 'resolved', transactionSubType: transactionSubType ?? 'purchase', category, confidence }])));
+}
+
 const mockFetch = vi.fn();
-const mockGetContextWindowInfo = vi.fn();
-
-vi.mock('@/lib/llm/contextWindow', async (importOriginal) => {
-  const original = await importOriginal<typeof import('@/lib/llm/contextWindow')>();
-  return {
-    ...original,
-    getContextWindowInfo: (...args: unknown[]) => mockGetContextWindowInfo(...args),
-  };
-});
-
-vi.stubGlobal('fetch', mockFetch);
+vi.stubGlobal('fetch', withModelDiscovery(mockFetch));
 
 beforeEach(() => {
   vi.clearAllMocks();
   localStorage.clear();
-  mockGetContextWindowInfo.mockResolvedValue({
+  useMerchantRuleStore.setState({ rules: [] });
+  setTestContext({
     contextLength: undefined,
     source: 'settings_cache',
     provider: 'ollama',
@@ -30,14 +28,14 @@ beforeEach(() => {
   });
 });
 
-describe('categorizeByKeywords (re-exported)', () => {
+describe('categorizeByKeywords', () => {
   it('returns shopping for Amazon descriptions', () => {
-    const result = categorizeByKeywords({ description: 'AMAZON PURCHASE', amount: 1299, type: 'debit', transactionSubType: 'purchase' });
+    const result = categorizeByKeywords({ description: 'AMAZON PURCHASE', amount: 1299, type: 'debit', transactionSubType: 'purchase', sourceType: SourceType.Bank });
     expect(result).toBe('shopping');
   });
 
   it('returns other for unknown merchant', () => {
-    const result = categorizeByKeywords({ description: 'XYZ UNKNOWN MERCHANT', amount: 500, type: 'debit', transactionSubType: 'purchase' });
+    const result = categorizeByKeywords({ description: 'XYZ UNKNOWN MERCHANT', amount: 500, type: 'debit', transactionSubType: 'purchase', sourceType: SourceType.Bank });
     expect(result).toBe('other');
   });
 });
@@ -86,14 +84,14 @@ describe('applyCategorizationResults', () => {
     // low_confidence from it — covering both low (0.5) and high (1.0) bounds.
     const low = applyCategorizationResults(
       [makeTransaction({ id: '1' })],
-      [{ id: '1', category: 'dining', confidence: 0.5, source: 'ai' as const }],
+      [{ id: '1', transactionSubType: 'purchase', category: 'dining', confidence: 0.5, source: 'ai' as const }],
     );
     expect(low[0].reviewReasons).toEqual([]);
     expect(low[0].categoryConfidence).toBe(0.5);
 
     const high = applyCategorizationResults(
       [makeTransaction({ id: '1' })],
-      [{ id: '1', category: 'dining', confidence: 1.0, source: 'rule' as const }],
+      [{ id: '1', transactionSubType: 'purchase', category: 'dining', confidence: 1.0, source: 'rule' as const }],
     );
     expect(high[0].reviewReasons).toEqual([]);
   });
@@ -184,7 +182,7 @@ describe('categorizeTransactions', () => {
   });
 
   it('uses LLM for transactions without merchant rules', async () => {
-    mockFetch.mockResolvedValue(ollamaResponse(JSON.stringify([{
+    mockFetch.mockResolvedValue(ollamaResponse(keyed([{
       id: '1',
       category: 'groceries',
       confidence: 0.9,
@@ -198,23 +196,21 @@ describe('categorizeTransactions', () => {
       model: 'llama3',
     });
 
-    expect(results.length).toBeGreaterThan(0);
+    expect(results).toEqual([expect.objectContaining({id:'1',source:'ai',category:'groceries',transactionSubType:'purchase'})]);
     expect(mockFetch).toHaveBeenCalled();
   });
 
   it('forwards the caller abort signal to the LLM fetch and propagates cancellation', async () => {
-    // Mirrors real fetch: an aborted signal makes fetch reject with an AbortError. The fix
-    // threads options.signal through client.generate, so the composite fetch signal is aborted
-    // and the failure classifies as kind 'cancelled' — which runCategorizationCore rethrows
-    // instead of swallowing into keyword fallback.
-    mockFetch.mockImplementation(() => {
-      const e = new Error('The user aborted a request');
-      e.name = 'AbortError';
-      return Promise.reject(e);
-    });
-
+    // Cancel during the actual request and reject with the forwarded signal's reason.
+    // Cancellation must propagate instead of becoming a keyword fallback.
     const controller = new AbortController();
-    controller.abort();
+    const reason = new Error('stop classification');
+    let receivedSignal: AbortSignal | null | undefined;
+    mockFetch.mockImplementation((_url, options: RequestInit) => {
+      receivedSignal = options.signal;
+      controller.abort(reason);
+      return Promise.reject(receivedSignal?.reason);
+    });
 
     const txns = [makeTransaction({ id: '1', description: 'MYSTORE GROCERY' })];
     await expect(categorizeTransactions(txns, {
@@ -222,17 +218,26 @@ describe('categorizeTransactions', () => {
       baseUrl: 'http://localhost:11434',
       model: 'llama3',
       signal: controller.signal,
-    })).rejects.toMatchObject({ name: 'LLMError', kind: 'cancelled' });
+    })).rejects.toMatchObject({ name: 'LLMError', kind: 'cancelled', cause: reason });
 
     // The forwarded signal reached fetch and was aborted because the caller's signal was.
-    const callInit = mockFetch.mock.calls[0][1] as RequestInit;
-    expect((callInit.signal as AbortSignal).aborted).toBe(true);
+    expect(receivedSignal?.aborted).toBe(true);
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('propagates pre-existing cancellation without dispatching a classification request', async () => {
+    const controller = new AbortController();
+    controller.abort('stop before classification');
+    await expect(categorizeTransactions([makeTransaction({ id: '1', description: 'MYSTORE GROCERY' })], {
+      provider: 'ollama', baseUrl: 'http://localhost:11434', model: 'llama3', signal: controller.signal,
+    })).rejects.toMatchObject({ kind: 'cancelled' });
+    expect(mockFetch).not.toHaveBeenCalled();
   });
 
   it('returns empty when all transactions have transfer/investment category', async () => {
     const txns = [
-      makeTransaction({ id: '1', category: makeCategory('transfer', false) }),
-      makeTransaction({ id: '2', category: makeCategory('investment', false) }),
+      makeTransaction({ id: '1', category: makeCategory('transfer', false), transactionSubType: 'self_transfer', categorizedBy: CategorizedBy.Manual }),
+      makeTransaction({ id: '2', category: makeCategory('investment', false), transactionSubType: 'investment', categorizedBy: CategorizedBy.Rule }),
     ];
 
     const results = await categorizeTransactions(txns, {
@@ -266,14 +271,14 @@ describe('categorizeTransactions', () => {
       }],
     });
 
-    mockFetch.mockResolvedValue(ollamaResponse(JSON.stringify([{
+    mockFetch.mockResolvedValue(ollamaResponse(keyed([{
       id: '1',
       category: 'other',
       transactionSubType: 'purchase',
       confidence: 0.4,
     }])));
 
-    const txns = [makeTransaction({ id: '1', description: 'AMAZON PURCHASE' })];
+    const txns = [makeTransaction({ id: '1', description: 'AMAZON PURCHASE', merchant: 'Amazon' })];
     const results = await categorizeTransactions(txns, {
       provider: 'ollama',
       baseUrl: 'http://localhost:11434',
@@ -286,6 +291,59 @@ describe('categorizeTransactions', () => {
     expect(results[0].confidence).toBe(0.98);
     expect(results[0].transactionSubType).toBe('purchase'); // LLM subtype kept
     expect(mockFetch).toHaveBeenCalled(); // LLM ran — no pre-emption
+  });
+
+  it('requires review instead of applying a source-incompatible merchant category', async () => {
+    useMerchantRuleStore.setState({ rules: [{
+      merchantKey: 'AMAZON', direction: 'any', sourceType: 'any',
+      categoryVotes: { cc_bill_payment: 5 }, activeCategoryId: 'cc_bill_payment', status: 'confident',
+      lastConfirmedCategoryId: 'cc_bill_payment', lastConfirmedAt: '2024-01-15T10:00:00.000Z',
+      sampleDescription: 'AMAZON PURCHASE', totalConfirmations: 5, runnerUpCategoryId: undefined,
+      statusReason: 'single-category',
+    }] });
+    mockFetch.mockResolvedValue(ollamaResponse(keyed([
+      { id: 'override', transactionSubType: 'debt', category: 'loans', confidence: 0.9 },
+    ])));
+    const txn = makeTransaction({ id: 'override', description: 'AMAZON PURCHASE', merchant: 'Amazon', sourceType: SourceType.CreditCard });
+    const results = await categorizeTransactions([txn], { provider: 'ollama', baseUrl: 'http://localhost:11434', model: 'llama3' });
+    expect(results[0]).toMatchObject({ classificationStatus: 'unresolved' });
+    expect(results[0].category).toBeUndefined();
+    const updated = applyCategorizationResults([txn], results)[0];
+    expect(updated.reviewReasons).toContain('classification_unresolved');
+    expect(updated.type).toBe(txn.type);
+    expect(updated.amount).toBe(txn.amount);
+    expect(updated.sourceType).toBe(txn.sourceType);
+    expect(updated.category.id).toBe(txn.category.id);
+    expect(updated.classificationIssue?.kind).toBe('category-conflict');
+    expect(updated.classificationIssue?.message).toContain('CC Bill Payment');
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([SourceType.Bank, SourceType.CreditCard])('does not manufacture Charge / Other from a merchant rule on %s', async sourceType => {
+    useMerchantRuleStore.setState({ rules: [{
+      merchantKey: 'EXAMPLE MERCHANT', direction: 'debit', sourceType,
+      categoryVotes: { other: 5 }, activeCategoryId: 'other', status: 'confident',
+      lastConfirmedCategoryId: 'other', lastConfirmedAt: '2024-01-15T10:00:00.000Z',
+      sampleDescription: 'EXAMPLE MERCHANT', totalConfirmations: 5, runnerUpCategoryId: undefined,
+      statusReason: 'single-category',
+    }] });
+    const txn = makeTransaction({ id: 'conflict', description: 'EXAMPLE MERCHANT', merchant: 'Example Merchant', sourceType });
+    mockFetch.mockResolvedValue(ollamaResponse(JSON.stringify({ conflict: {
+      classificationStatus: 'resolved', transactionSubType: 'charge', category: 'fees', confidence: 0.95,
+    } })));
+    const results = await categorizeTransactions([txn], { provider: 'ollama', baseUrl: 'http://localhost', model: 'test' });
+    expect(results[0]).toMatchObject({ id: txn.id, classificationStatus: 'unresolved' });
+    expect(results[0].category).toBeUndefined();
+    expect(results[0].transactionSubType).toBeUndefined();
+    const updated = applyCategorizationResults([txn], results)[0];
+    expect(updated.reviewReasons).toContain('classification_unresolved');
+    expect(updated.classificationIssue).toMatchObject({ kind: 'category-conflict' });
+    expect(updated.classificationIssue?.message).toContain('Charge');
+    expect(updated.category.id).toBe(txn.category.id);
+    expect(updated.transactionSubType).toBe(txn.transactionSubType);
+    expect(updated.amount).toBe(txn.amount);
+    expect(updated.type).toBe(txn.type);
+    expect(mockFetch).toHaveBeenCalledTimes(1);
   });
 
   it('still invokes the LLM and reports progress when a rule matches (no pre-emption)', async () => {
@@ -306,14 +364,14 @@ describe('categorizeTransactions', () => {
       }],
     });
 
-    mockFetch.mockResolvedValue(ollamaResponse(JSON.stringify([{
+    mockFetch.mockResolvedValue(ollamaResponse(keyed([{
       id: '1',
       category: 'other',
       transactionSubType: 'purchase',
       confidence: 0.4,
     }])));
 
-    const txns = [makeTransaction({ id: '1', description: 'AMAZON PURCHASE' })];
+    const txns = [makeTransaction({ id: '1', description: 'AMAZON PURCHASE', merchant: 'Amazon' })];
     const onProgress = vi.fn();
     const results = await categorizeTransactions(txns, {
       provider: 'ollama',
@@ -335,7 +393,7 @@ describe('categorizeTransactions', () => {
   it('invokes onProgress callback with correct progress numbers', async () => {
     const onProgress = vi.fn();
 
-    mockFetch.mockResolvedValue(ollamaResponse(JSON.stringify([{
+    mockFetch.mockResolvedValue(ollamaResponse(keyed([{
       id: '1',
       category: 'groceries',
       confidence: 0.9,
@@ -358,15 +416,16 @@ describe('categorizeTransactions', () => {
   });
 
   it('excludes skip-category transactions from mixed batch', async () => {
-    mockFetch.mockResolvedValue(ollamaResponse(JSON.stringify([{
+    mockFetch.mockResolvedValue(ollamaResponse(keyed([{
       id: '2',
+      transactionSubType: 'purchase',
       category: 'groceries',
       confidence: 0.9,
       source: 'ai',
     }])));
 
     const txns = [
-      makeTransaction({ id: '1', category: makeCategory('transfer', false) }),
+      makeTransaction({ id: '1', category: makeCategory('transfer', false), transactionSubType: 'self_transfer', categorizedBy: CategorizedBy.Manual }),
       makeTransaction({ id: '2', description: 'WHOLEFOODS MARKET' }),
     ];
     const results = await categorizeTransactions(txns, {
@@ -381,7 +440,7 @@ describe('categorizeTransactions', () => {
     expect(results[0].source).toBe('ai');
   });
 
-  it('returns mix of rule-matched and AI-categorized results', async () => {
+  it('does not promote a model-omitted row to a confirmed merchant-rule classification', async () => {
     // Seed a rule for "AMAZON"
     useMerchantRuleStore.setState({
       rules: [{
@@ -400,15 +459,16 @@ describe('categorizeTransactions', () => {
       }],
     });
 
-    mockFetch.mockResolvedValue(ollamaResponse(JSON.stringify([{
+    mockFetch.mockResolvedValue(ollamaResponse(keyed([{
       id: '2',
+      transactionSubType: 'purchase',
       category: 'groceries',
       confidence: 0.9,
       source: 'ai',
     }])));
 
     const txns = [
-      makeTransaction({ id: '1', description: 'AMAZON PURCHASE' }),
+      makeTransaction({ id: '1', description: 'AMAZON PURCHASE', merchant: 'Amazon' }),
       makeTransaction({ id: '2', description: 'WHOLEFOODS MARKET' }),
     ];
     const results = await categorizeTransactions(txns, {
@@ -420,12 +480,15 @@ describe('categorizeTransactions', () => {
     expect(results).toHaveLength(2);
     const ruleResult = results.find(r => r.id === '1');
     const aiResult = results.find(r => r.id === '2');
-    expect(ruleResult?.source).toBe('rule');
+    expect(ruleResult?.source).toBe('keyword');
+    expect(ruleResult?.confidence).toBe(0.3);
+    const updated = applyCategorizationResults(txns, results).find(t => t.id === '1')!;
+    expect(updated.reviewReasons).toContain('subtype_inferred');
     expect(aiResult?.source).toBe('ai');
   });
 
   it('forwards statementType to the fetch call body', async () => {
-    mockFetch.mockResolvedValue(ollamaResponse(JSON.stringify([{
+    mockFetch.mockResolvedValue(ollamaResponse(keyed([{
       id: '1',
       category: 'dining',
       confidence: 0.9,
@@ -446,55 +509,32 @@ describe('categorizeTransactions', () => {
     expect(fetchBody.prompt).toContain('Credit Card');
   });
 
-  it('passes stage: categorize to generate call', async () => {
-    mockFetch.mockResolvedValue(ollamaResponse(JSON.stringify([{
-      id: '1',
-      category: 'groceries',
-      confidence: 0.9,
-      source: 'ai',
-    }])));
-
-    const txns = [makeTransaction({ id: '1', description: 'WHOLEFOODS MARKET' })];
-    await categorizeTransactions(txns, {
-      provider: 'ollama',
-      baseUrl: 'http://localhost:11434',
-      model: 'llama3',
-    });
-
-    // The generate call goes through fetch. Verify the body includes the stage option.
-    // For Ollama, options are sent as part of the request body.
-    const fetchBody = JSON.parse(mockFetch.mock.calls[0][1].body);
-    // The Ollama adapter passes LLMCallOptions as 'options' in the body
-    // stage is passed through in the request
-    expect(fetchBody).toBeDefined();
+  it('identifies categorization in a real client empty-response failure and uses keyword fallback', async () => {
+    const errors = vi.spyOn(console, 'error');
+    try {
+      mockFetch.mockResolvedValue(ollamaResponse(''));
+      const results = await categorizeTransactions([makeTransaction({ id: '1', description: 'WHOLEFOODS MARKET' })], {
+        provider: 'ollama', baseUrl: 'http://localhost:11434', model: 'llama3',
+      });
+      expect(results[0].source).toBe('keyword');
+      const messages = errors.mock.calls.flatMap(args => args.map(value => value instanceof Error ? value.message : String(value))).join(' ');
+      expect(messages).toContain('[categorize]');
+      expect(messages).not.toContain('[unknown]');
+    } finally { errors.mockRestore(); }
   });
 
-  it('calls getContextWindowInfo with correct parameters', async () => {
-    mockFetch.mockResolvedValue(ollamaResponse(JSON.stringify([{
-      id: '1',
-      category: 'groceries',
-      confidence: 0.9,
-      source: 'ai',
-    }])));
-
-    const txns = [makeTransaction({ id: '1', description: 'WHOLEFOODS MARKET' })];
-    await categorizeTransactions(txns, {
-      provider: 'ollama',
-      baseUrl: 'http://localhost:11434',
-      model: 'llama3',
+  it('sends the requested model to the configured server', async () => {
+    mockFetch.mockResolvedValue(ollamaResponse(keyed([{id:'1',category:'groceries',confidence:0.9}])));
+    await categorizeTransactions([makeTransaction({id:'1'})], {
+      provider:'ollama', baseUrl:'http://localhost:11434', model:'llama3',
     });
-
-    expect(mockGetContextWindowInfo).toHaveBeenCalledWith({
-      provider: 'ollama',
-      baseUrl: 'http://localhost:11434',
-      model: 'llama3',
-    });
+    expect(mockFetch.mock.calls[0][0]).toBe('http://localhost:11434/api/generate');
+    expect(JSON.parse(mockFetch.mock.calls[0][1].body).model).toBe('llama3');
   });
 
   it('uses derived batch size when context length is available', async () => {
-    // 8192 token model → (8192 - 1500) / 60 = 111 → clamped to 50
-    mockGetContextWindowInfo.mockResolvedValue({
-      contextLength: 8192,
+    setTestContext({
+      contextLength: 16384,
       source: 'settings_cache',
       provider: 'ollama',
       modelId: 'llama3',
@@ -516,21 +556,21 @@ describe('categorizeTransactions', () => {
         confidence: 0.9,
         source: 'ai',
       }));
-      return ollamaResponse(JSON.stringify(results));
+      return ollamaResponse(keyed(results));
     });
 
-    await categorizeTransactions(txns, {
+    const classified = await categorizeTransactions(txns, {
       provider: 'ollama',
       baseUrl: 'http://localhost:11434',
       model: 'llama3',
     });
-
-    // With 60 transactions and batch size 50, should get 2 fetch calls
+    expect(classified.map(row => row.id)).toEqual(txns.map(row => row.id));
+    expect(classified.every(row => row.source === 'ai')).toBe(true);
     expect(mockFetch).toHaveBeenCalledTimes(2);
   });
 
   it('packs verbose credit-card descriptions against the actual prompt budget', async () => {
-    mockGetContextWindowInfo.mockResolvedValue({
+    setTestContext({
       contextLength: 8192,
       source: 'settings_cache',
       provider: 'ollama',
@@ -542,7 +582,7 @@ describe('categorizeTransactions', () => {
     mockFetch.mockImplementation((_url: string, opts: RequestInit) => {
       const prompt = JSON.parse(opts.body as string).prompt as string;
       const ids = [...prompt.matchAll(/"id":\s*"(\d+)"/g)].map(match => match[1]);
-      return ollamaResponse(JSON.stringify(ids.map(id => ({
+      return ollamaResponse(keyed(ids.map(id => ({
         id, category: 'shopping', confidence: 0.9, source: 'ai', transactionSubType: 'purchase',
       }))));
     });
@@ -559,13 +599,13 @@ describe('categorizeTransactions', () => {
   });
 
   it('passes a context-aware maxTokens to the generate call when context window is known', async () => {
-    mockGetContextWindowInfo.mockResolvedValue({
+    setTestContext({
       contextLength: 8192,
       source: 'settings_cache',
       provider: 'ollama',
       modelId: 'llama3',
     });
-    mockFetch.mockResolvedValue(ollamaResponse(JSON.stringify([{
+    mockFetch.mockResolvedValue(ollamaResponse(keyed([{
       id: '1', category: 'groceries', confidence: 0.9, source: 'ai',
     }])));
 
@@ -587,7 +627,7 @@ describe('categorizeTransactions', () => {
   it('falls back to keyword categorization when the prompt overflows the context window', async () => {
     // Tiny context window → calculateMaxOutputTokens returns 0 → generate closure throws →
     // runCategorizationCore catches per-batch and falls back to keywords.
-    mockGetContextWindowInfo.mockResolvedValue({
+    setTestContext({
       contextLength: 500, // far too small for the categorization system prompt
       source: 'settings_cache',
       provider: 'ollama',
@@ -611,7 +651,7 @@ describe('categorizeTransactions', () => {
 });
 
 describe('deriveBatchSize', () => {
-  // deriveBatchSize(ctx) = clamp(calculateMaxItems(ctx, CATEGORIZATION_SYSTEM_PROMPT, 40, 30), [5, 50]).
+  // deriveBatchSize estimates the complete resolved result shape for its output reserve.
   // Linear-coupled regime (spec §6). CATEGORIZATION_SYSTEM_PROMPT is large (persona + category
   // taxonomy + rules), so windows too small to fit it yield a degenerate batch of 1; once the
   // window fits the overhead, batches grow with the window up to the 50-item cap.
@@ -621,7 +661,9 @@ describe('deriveBatchSize', () => {
   });
 
   it('clamps to MAX_BATCH_SIZE (50) for large windows', () => {
-    expect(deriveBatchSize(8192)).toBe(50);
+    expect(deriveBatchSize(8192)).toBeLessThanOrEqual(50);
+    // The complete unresolved-result shape and 15% allowance admit 49 at 16K.
+    expect(deriveBatchSize(16384)).toBe(49);
     expect(deriveBatchSize(128000)).toBe(50);
   });
 
@@ -634,7 +676,7 @@ describe('deriveBatchSize', () => {
   });
 
   it('grows with the window where the overhead fits (non-decreasing)', () => {
-    const vals = [2048, 4096, 8192].map(deriveBatchSize);
+    const vals = [2048, 4096, 8192].map(size => deriveBatchSize(size));
     expect(vals[0]).toBeLessThanOrEqual(vals[1]);
     expect(vals[1]).toBeLessThanOrEqual(vals[2]);
   });

@@ -1,16 +1,33 @@
 import type { SourceType, Transaction } from "@/types";
-import { normalizeTransactionType, TransactionType } from "@/models/TransactionType";
 import type { TransactionSubType } from "@/models/Transaction";
+import type { CategorizedBy } from "@/models/CategorizedBy";
+import type { ReviewReason } from "@/lib/review/reviewReasons";
+import type { ClassificationIssue } from '@/models/Transaction';
 
 export type CategorizationSource = "rule" | "ai" | "keyword";
 
-export interface CategorizationResult {
+export interface ResolvedCategorizationResult {
+  classificationStatus?: "resolved"; // Older responses and keyword fallbacks omit status.
   id: string;
   category: string;
   confidence: number;
   source: CategorizationSource;
   transactionSubType?: TransactionSubType; // classification is the subtype authority
+  classificationIssue?: ClassificationIssue;
 }
+
+export interface UnresolvedCategorizationResult {
+  classificationStatus: "unresolved";
+  id: string;
+  source: "ai";
+  categoryConflict?: boolean;
+  reason?: string; // Older saved/test responses may lack it; new batch responses require it.
+  category?: never;
+  confidence?: never;
+  transactionSubType?: never;
+}
+
+export type CategorizationResult = ResolvedCategorizationResult | UnresolvedCategorizationResult;
 
 export interface CategorizationProgress {
   total: number;
@@ -27,6 +44,8 @@ export interface CategorizationTransactionInput {
   sourceType?: SourceType;
   transactionSubType?: TransactionSubType;
   categoryId?: string;
+  categorizedBy?: CategorizedBy;
+  reviewReasons?: readonly ReviewReason[];
 }
 
 export function toCategorizationInput(
@@ -41,9 +60,7 @@ export function toCategorizationInput(
     sourceType: transaction.sourceType,
     transactionSubType: transaction.transactionSubType,
     categoryId: transaction.category.id,
+    categorizedBy: transaction.categorizedBy,
+    reviewReasons: transaction.reviewReasons,
   };
-}
-
-export function toTransactionType(type: "credit" | "debit"): TransactionType {
-  return normalizeTransactionType(type) ?? TransactionType.Debit;
 }

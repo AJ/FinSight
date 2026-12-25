@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { Category } from '@/models';
-import { DEFAULT_CATEGORIES, getCategoryById, getCategoryIds } from '@/lib/categorization/categories';
+import { DEFAULT_CATEGORIES, getCategoryById } from '@/lib/categorization/categories';
 
 describe('DEFAULT_CATEGORIES', () => {
   it('has all expected categories', () => {
@@ -9,13 +9,13 @@ describe('DEFAULT_CATEGORIES', () => {
       'healthcare', 'entertainment', 'shopping', 'income', 'interest',
       'cashback', 'transfer', 'bills', 'cc_bill_payment', 'loans',
       'investment', 'insurance', 'education', 'travel', 'fees', 'taxes',
-      'cash_withdrawal', 'adjustment', 'other',
+      'cash_withdrawal', 'adjustment', 'other', 'dividends',
     ];
     const actualIds = DEFAULT_CATEGORIES.map(c => c.id);
     for (const id of expectedIds) {
       expect(actualIds).toContain(id);
     }
-    expect(DEFAULT_CATEGORIES.length).toBe(24);
+    expect(DEFAULT_CATEGORIES.length).toBe(25);
   });
 
   it('collapses interest-expense into a single interest category', () => {
@@ -32,7 +32,7 @@ describe('DEFAULT_CATEGORIES', () => {
 describe('Category', () => {
   it('getAll returns all registered categories', () => {
     const all = Category.getAll();
-    expect(all.length).toBeGreaterThanOrEqual(24);
+    expect(all.length).toBeGreaterThanOrEqual(25);
   });
 
   it('fromId finds valid category', () => {
@@ -58,7 +58,7 @@ describe('budgetable flag (spec §5.1)', () => {
     'healthcare', 'entertainment', 'shopping', 'bills', 'investment', 'insurance',
     'education', 'travel', 'other'];
   const notBudgetable = ['income', 'interest', 'cashback', 'transfer', 'cc_bill_payment',
-    'loans', 'fees', 'taxes', 'cash_withdrawal', 'adjustment'];
+    'loans', 'fees', 'taxes', 'cash_withdrawal', 'adjustment', 'dividends'];
 
   it('planned spending + investment + other are budgetable', () => {
     for (const id of budgetable) expect(Category.fromId(id)?.budgetable, id).toBe(true);
@@ -66,6 +66,15 @@ describe('budgetable flag (spec §5.1)', () => {
 
   it('income, interest, transfers, debt, fees, taxes, withdrawal, adjustment are not budgetable', () => {
     for (const id of notBudgetable) expect(Category.fromId(id)?.budgetable, id).toBe(false);
+  });
+});
+
+describe('Dividends', () => {
+  it('registers a non-budgetable category distinct from capital investment flows', () => {
+    expect(getCategoryById('dividends')).toMatchObject({ name: 'Dividends', budgetable: false });
+    expect(getCategoryById('dividends')!.keywords).toContain('dividend');
+    expect(getCategoryById('investment')!.keywords).not.toContain('dividend');
+    expect(getCategoryById('income')!.keywords).not.toContain('dividend');
   });
 });
 
@@ -81,10 +90,11 @@ describe('getCategoryById', () => {
   });
 });
 
-describe('getCategoryIds', () => {
+describe('registered category IDs', () => {
   it('returns all category IDs as strings', () => {
-    const ids = getCategoryIds();
-    expect(ids.length).toBe(24);
+    const ids = DEFAULT_CATEGORIES.map(category => category.id);
+    expect(new Set(ids).size).toBe(ids.length);
+    expect(ids.length).toBe(25);
     expect(ids).toContain('groceries');
     expect(ids).toContain('other');
     expect(ids).toContain('cc_bill_payment');

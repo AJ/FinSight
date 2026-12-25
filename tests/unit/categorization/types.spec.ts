@@ -1,10 +1,10 @@
 import { describe, it, expect } from 'vitest';
 import {
   toCategorizationInput,
-  toTransactionType,
 } from '@/lib/categorization/types';
 import { TransactionType } from '@/models';
 import { Transaction, Category, SourceType } from '@/types';
+import '@/lib/categorization/categories';
 
 function makeCategory(id: string): Category {
   return new Category(id, id, true);
@@ -21,7 +21,6 @@ function makeTransaction(overrides: Partial<Transaction> = {}): Transaction {
     undefined,  // balance
     undefined,  // merchant
     undefined,  // originalText
-    undefined,  // budgetMonth
     undefined,  // categoryConfidence
     undefined,  // categorizedBy
     overrides.sourceType,  // sourceType
@@ -29,7 +28,7 @@ function makeTransaction(overrides: Partial<Transaction> = {}): Transaction {
     undefined,  // cardIssuer
     undefined,  // cardLastFour
     undefined,  // cardHolder
-    undefined,  // localCurrency
+    { code: 'INR', symbol: '₹', name: 'Indian Rupee' },  // localCurrency
     undefined,  // originalCurrency
     undefined,  // originalAmount
     undefined,  // isInternational
@@ -37,7 +36,7 @@ function makeTransaction(overrides: Partial<Transaction> = {}): Transaction {
     undefined,  // anomalyTypes
     undefined,  // anomalyDetails
     undefined,  // anomalyDismissed
-    overrides.transactionSubType,  // transactionSubType (position 27)
+    overrides.transactionSubType,  // transactionSubType
   );
 }
 
@@ -61,12 +60,14 @@ describe('toCategorizationInput', () => {
   });
 });
 
-describe('toTransactionType', () => {
-  it('maps credit to TransactionType.Credit', () => {
-    expect(toTransactionType('credit')).toBe(TransactionType.Credit);
-  });
-
-  it('maps debit to TransactionType.Debit', () => {
-    expect(toTransactionType('debit')).toBe(TransactionType.Debit);
+describe('classification provenance', () => {
+  it('carries unresolved review reasons and manual provenance into the existing pass', () => {
+    const txn = makeTransaction({ transactionSubType: 'income' }).cloneWith({
+      reviewReasons: ['classification_unresolved'],
+      categorizedBy: 'manual' as import('@/models/CategorizedBy').CategorizedBy,
+    });
+    expect(toCategorizationInput(txn)).toMatchObject({
+      categorizedBy: 'manual', reviewReasons: ['classification_unresolved'],
+    });
   });
 });

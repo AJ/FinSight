@@ -202,18 +202,22 @@ function TransactionsPageContent() {
       });
 
       const currentTransactions = useTransactionStore.getState().transactions;
-      const mergedTransactions = mergeRecategorizedTransactions(
+      const outcome = mergeRecategorizedTransactions(
         currentTransactions, recategorizedTransactions, requestedTransactions,
       );
-      const appliedTransactions = mergedTransactions.filter((transaction, index) => transaction !== currentTransactions[index]);
-      const reviewCount = appliedTransactions.filter(transaction => needsAttention(transaction.reviewReasons)).length;
-      const skippedCount = recategorizedTransactions.length - appliedTransactions.length;
-      useTransactionStore.getState().replaceTransactions(mergedTransactions);
+      const { categorized, needReview, skipped, failed } = outcome;
+      if (categorized + needReview > 0) {
+        useTransactionStore.getState().replaceTransactions(outcome.transactions);
+      }
 
-      toast.success("Categorization complete", {
-        id: toastId,
-        description: `${appliedTransactions.length} categorized. ${reviewCount} need review.${skippedCount ? ` ${skippedCount} skipped because it was manual, unresolved or changed.` : ''}`
-      });
+      const description = [
+        `${categorized} categorized.`,
+        `${needReview} ${needReview === 1 ? 'needs' : 'need'} review.`,
+        skipped && `${skipped} skipped.`,
+        failed && `${failed} could not be classified. Their existing categories were kept.`,
+      ].filter(Boolean).join(' ');
+      const notify = failed ? toast.warning : toast.success;
+      notify("Categorization complete", { id: toastId, description });
     } catch (error) {
       debugError({ file: 'app/transactions/page.tsx', method: 'runCategorization', sensitive: true }, 'Categorize', error);
       toast.error("Categorization failed", {

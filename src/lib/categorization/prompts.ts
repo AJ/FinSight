@@ -1,13 +1,9 @@
 import { DEFAULT_CATEGORIES } from "./categories";
-import { debugLog } from '@/lib/utils/debug';
-import { normalizeMerchantName } from "@/lib/categorizer";
-import { normalizeTransactionType } from '@/models/TransactionType';
-import type { SourceType } from "@/types";
+import { TransactionType, normalizeTransactionType } from '@/models/TransactionType';
+import { SourceType } from "@/models/SourceType";
 import { TRANSACTION_SUB_TYPES, type TransactionSubType } from "@/models/Transaction";
 import { categoriesFor } from '@/lib/classification/subtypeCategories';
 import type { StatementType } from "@/types/creditCard";
-import type { CategorizationSource } from "./types";
-import type { JSONSchema } from "@/lib/llm/types";
 
 /**
  * System prompt for transaction categorization.
@@ -32,23 +28,29 @@ Rules:
    - 0.9-1.0: Very certain (description clearly matches category)
    - 0.7-0.89: Fairly certain (description strongly suggests category)
    - 0.5-0.69: Somewhat certain (reasonable guess based on patterns)
-   - Below 0.5: Uncertain (use "other" category)
-4. If truly uncertain, use "other" with confidence around 0.4
+   - Below 0.5: Uncertain; do not invent a transaction purpose
+4. If the transaction's purpose cannot be established, return classificationStatus "unresolved" and a short reason stating what evidence is missing or ambiguous, without transactionSubType, category or confidence. Do not guess income, investment, debt, transfer or adjustment just to fill the fields. A known purchase with an unknown merchant/category may still be resolved as purchase/other. A known combined loan repayment may be resolved without inventing a principal/interest split.
 5. The "direction" field indicates credit (money in) or debit (money out)
 6. The "merchant" field is a cleaned hint, not authoritative. It is useful when it surfaces a real retailer hidden in a noisy description, but it can also be wrong — for transfers it may carry a bank name or payment app rather than a payee. When "merchant" and "description" disagree, trust the description.
-7. You are the SOLE authority for transactionSubType. Decide the subType FIRST from the narration and direction, THEN pick a category valid for that subType. Allowed subTypes: ${TRANSACTION_SUB_TYPES.join(", ")}. You MUST include transactionSubType in EVERY result object — never omit it. Decide the subType from the narration per rule 11.
-8. If the merchant is low-signal and the transaction is ambiguous, prefer "other" with low confidence instead of overconfident guessing
+7. FIRST use the row's recorded sourceType and direction to select its allowed combinations from the list below. THEN choose a permitted transactionSubType supported by the narration, and finally a category permitted for that combination. Subtype vocabulary: ${TRANSACTION_SUB_TYPES.join(", ")}; this is the complete vocabulary, NOT permission to use every subtype for every row. Never change direction or sourceType to fit a classification. Resolved results MUST include classificationStatus "resolved", transactionSubType, category and confidence. Unresolved results follow rule 4.
+8. A low-signal merchant does not establish the transaction's purpose. Use rule 4 when the purpose itself is ambiguous.
 9. Do NOT infer category from amount alone or from unrelated numeric tokens
 10. If a learned merchant mapping is provided in future prompts, treat it as a strong hint, but still return one of the allowed category IDs
 11. FUND MOVEMENTS vs PURCHASES (self_transfer): self_transfer means a FUND MOVEMENT — money sent to another account or person. It does NOT mean "a debit you can't otherwise categorize." Decide from what the money did, not from whether you recognize a keyword.
-    - A purchase of goods or services from a merchant/retailer is NEVER self_transfer — use purchase (or bank_charge for issuer fees, charge for taxes/forex). A named merchant (Amazon, a restaurant, a store, a utility provider) or any description of goods/services means purchase, whether or not a "purpose keyword" appears. This is the most common debit type — default to purchase for ordinary spending, not self_transfer.
+    - For a DEBIT representing goods or services from a merchant/retailer, use purchase, not self_transfer; issuer fees and taxes/forex charges use their permitted bank_charge/charge combinations. A named merchant (Amazon, a restaurant, a store, a utility provider) can establish ordinary spending on a debit even without a "purpose keyword".
+    - For a CREDIT from a merchant, purchase is not permitted. Choose a credit subtype and category allowed for the recorded source and supported by the transaction's purpose. A merchant name alone does not prove a refund; if the purpose cannot be established, return unresolved under rule 4. Do not reinterpret the credit as a debit to classify it as a purchase.
     - self_transfer is for movements to an account, a person, a payment handle, or a generic payee — e.g. "Transfer to RANJANA", "NEFT-…", "UPI-payment@…", "Moved to savings", "Sent to John", "To A/c 12345". The destination is not a merchant, so ownership is unresolved: assign self_transfer and category "transfer"; the reviewer confirms whether it is the user's own account.
     - Payment rails (IMPS/NEFT/UPI/RTGS/ACH/SEPA/Wire/Zelle/Pix) are EXAMPLES of fund movements, not the trigger. A movement phrased with no rail word is still self_transfer; a purchase that happens to mention a rail is still a purchase.
     - The "transfer" category is for fund movements only (self_transfer subtype).
 
-Allowed subtype/category pairs (different fields, not interchangeable):
-${TRANSACTION_SUB_TYPES.map(subtype => `- transactionSubType "${subtype}": category ${categoriesFor(subtype).map(category => `"${category.id}"`).join(', ')}`).join('\n')}
-Use a subtype from the left and a category from its allowed list. A category ID is not a substitute for a subtype.
+Allowed source/direction/subtype/category combinations (different fields, not interchangeable):
+${[SourceType.Bank, SourceType.CreditCard].flatMap(source => [TransactionType.Debit, TransactionType.Credit].flatMap(direction =>
+  TRANSACTION_SUB_TYPES.flatMap(subtype => {
+    const categories = categoriesFor(subtype, direction, source);
+    return categories.length ? [`- sourceType "${source}", direction "${direction}", transactionSubType "${subtype}": category ${categories.map(category => `"${category.id}"`).join(', ')}`] : [];
+  })
+)).join('\n')}
+Use each row's recorded sourceType and direction, then a subtype and category from their allowed list. Statement context must not override the row's source. Never change direction to fit a classification. Only an explicitly identified reversal of a bill payment uses adjustment/adjustment in its actual direction; do not invent a reversal to fit the allowed list. A category ID is not a substitute for a subtype. Investment credits can be investment proceeds, lending repayments, or explicit dividends. They are not automatically general income. Do not calculate profit or separate principal and interest without evidence; keep combined proceeds unsplit.
 
 Category guidance:
 ${Object.entries(CATEGORY_GUIDANCE)
@@ -74,7 +76,7 @@ export function buildCategorizationPrompt(
 ): string {
   const statementContext = statementType
     ? statementType === "credit_card"
-      ? `Statement context: These transactions are from a Credit Card statement. Direction is inverted vs a bank account — a DEBIT is a purchase or charge (money spent on the card); a CREDIT is money ONTO the card, NEVER income. On a credit card statement:\n  - A credit with payment keywords ("PAYMENT RECEIVED", "BBPS", "BILL PAYMENT", "AUTO-PAY"/"AUTOPAY", "PAID", or NEFT/UPI/IMPS/RTGS/ACH/SEPA/WIRE routed to the card) is a bill payment → transactionSubType "debt_payment", category "cc_bill_payment".\n  - "cashback"/"valueback"/"reward cash" credit → transactionSubType "rewards".\n  - A merchant credit for a returned/cancelled/reversed purchase → transactionSubType "refund".\n\n`
+      ? `Statement context: These transactions are from a Credit Card statement. Direction is inverted vs a bank account — a DEBIT is a purchase or charge (money spent on the card); a CREDIT is money ONTO the card, NEVER income. On a credit card statement:\n  - A credit with payment keywords ("PAYMENT RECEIVED", "BBPS", "BILL PAYMENT", "AUTO-PAY"/"AUTOPAY", "PAID", or NEFT/UPI/IMPS/RTGS/ACH/SEPA/WIRE routed to the card) is a bill payment → transactionSubType "debt", category "cc_bill_payment".\n  - "cashback"/"valueback"/"reward cash" credit → transactionSubType "rewards".\n  - A merchant credit for a returned/cancelled/reversed purchase → transactionSubType "refund".\n\n`
       : `Statement context: These transactions are from a Bank statement. A credit is money into the account (salary/deposit/refund/interest); a debit is money out.\n\n`
     : "";
 
@@ -83,10 +85,13 @@ export function buildCategorizationPrompt(
       const payload: Record<string, string | number> = {
         id: t.id,
         description: t.description,
-        merchant: (t.merchant && t.merchant.trim()) || normalizeMerchantName(t.description),
         amount: t.amount,
         direction: normalizeTransactionType(t.type) ?? "debit",
       };
+
+      if (t.merchant?.trim()) {
+        payload.merchant = t.merchant.trim();
+      }
 
       if (t.sourceType) {
         payload.sourceType = t.sourceType;
@@ -105,154 +110,15 @@ export function buildCategorizationPrompt(
   ${txnList}
 ]
 
-Return a JSON array with this exact format:
-[{"id": "original-id", "transactionSubType": "<subType>", "category": "category-id", "confidence": <0.0-1.0>}]
+Return a JSON object keyed by every original transaction ID, with this exact format:
+{"original-id": {"classificationStatus": "resolved", "transactionSubType": "<subType>", "category": "category-id", "confidence": <0.0-1.0>}}
+For an unresolved purpose, its value must be {"classificationStatus":"unresolved","reason":"brief explanation of missing or ambiguous evidence"}, without guessed classification fields. Keep the reason within 240 characters. Return exactly one value for every requested ID; do not omit rows or invent IDs.
 
 The confidence above is a placeholder — fill in your own score per rule 3. Do NOT copy a fixed value across transactions; it must reflect each transaction's actual evidence.
 
-Choose the subType before the category. Include transactionSubType on EVERY object — it is required, not optional. self_transfer is for FUND MOVEMENTS (money sent to an account/person) only — a merchant purchase is purchase/charge, never self_transfer, even when no keyword is present.
+For resolved objects, select the source/direction's allowed combinations, then the subType and category. self_transfer is for FUND MOVEMENTS (money sent to an account/person) only — a merchant debit purchase is purchase/charge, never self_transfer. If the purpose is unknown, return unresolved with its reason rather than forcing a subtype.
 
-Important: Return ONLY the JSON array, nothing else.`;
-}
-
-/**
- * Parse the LLM response into structured categorization results.
- */
-export function parseCategorizationResponse(
-  response: string
-): { id: string; category: string; confidence: number; source: CategorizationSource; transactionSubType?: TransactionSubType }[] {
-  // Try direct parse
-  try {
-    const parsed = JSON.parse(response);
-    if (Array.isArray(parsed)) {
-      return toValidResults(parsed);
-    }
-  } catch {
-    // Continue to try extraction
-  }
-
-  // Try extracting JSON from markdown code blocks
-  const codeBlockMatch = response.match(/```(?:json)?\s*([\s\S]*?)```/);
-  if (codeBlockMatch) {
-    try {
-      const parsed = JSON.parse(codeBlockMatch[1].trim());
-      if (Array.isArray(parsed)) {
-        return toValidResults(parsed);
-      }
-    } catch {
-      // Continue to try extraction
-    }
-  }
-
-  // Try extracting the largest JSON array
-  const arrayMatch = response.match(/\[[\s\S]*?\]/);
-  if (arrayMatch) {
-    try {
-      const parsed = JSON.parse(arrayMatch[0]);
-      if (Array.isArray(parsed)) {
-        return toValidResults(parsed);
-      }
-    } catch {
-      // Continue
-    }
-  }
-
-  // Try fixing common issues
-  if (arrayMatch) {
-    let fixed = arrayMatch[0];
-    // Remove trailing commas
-    fixed = fixed.replace(/,\s*([}\]])/g, "$1");
-    try {
-      const parsed = JSON.parse(fixed);
-      if (Array.isArray(parsed)) {
-        return toValidResults(parsed);
-      }
-    } catch {
-      // Give up
-    }
-  }
-
-  return [];
-}
-
-/**
- * Normalize then validate every entry, LOGGING each dropped one. A dropped
- * entry silently became a keyword fallback downstream — invisible in the
- * console before this log existed, which made model-response loss
- * (invalid category, bad confidence, empty id) undiagnosable.
- */
-function toValidResults(
-  parsed: unknown[]
-): { id: string; category: string; confidence: number; source: CategorizationSource; transactionSubType?: TransactionSubType }[] {
-  return parsed.map(normalizeResult).filter((result) => {
-    if (isValidResult(result)) return true;
-    debugLog('Categorizer', '[INVALID ENTRY DROPPED] model returned an entry that failed validation — this row will fall to the keyword fallback', {
-      id: result.id,
-      category: result.category,
-      confidence: result.confidence,
-      source: result.source,
-      hasTransactionSubType: result.transactionSubType !== undefined,
-    });
-    return false;
-  });
-}
-
-/**
- * Normalize a single result object.
- */
-function normalizeResult(
-  result: unknown
-): { id: string; category: string; confidence: number; source: CategorizationSource; transactionSubType?: TransactionSubType } {
-  const obj = result as Record<string, unknown>;
-  const rawCategory = String(obj.category || "other");
-  const rawConfidence = obj.confidence;
-
-  // Parse confidence: must be valid number between 0-1, otherwise low confidence fallback
-  let confidence = 0.2; // Default to low confidence
-  let hasValidAiConfidence = false;
-
-  if (typeof rawConfidence === "number" && rawConfidence >= 0 && rawConfidence <= 1) {
-    confidence = rawConfidence;
-    hasValidAiConfidence = true;
-  } else if (typeof rawConfidence === "string") {
-    const parsedConfidence = Number(rawConfidence.trim());
-    if (!Number.isNaN(parsedConfidence) && parsedConfidence >= 0 && parsedConfidence <= 1) {
-      confidence = parsedConfidence;
-      hasValidAiConfidence = true;
-    }
-  }
-
-  // Classification is the subtype authority. Accept only canonical subtypes; anything else
-  // (a hallucinated string) is dropped so the caller falls back to the transaction's existing
-  // subtype or the failure-path default.
-  const rawSubType = typeof obj.transactionSubType === 'string' ? obj.transactionSubType.toLowerCase() : undefined;
-  const transactionSubType =
-    rawSubType && (TRANSACTION_SUB_TYPES as readonly string[]).includes(rawSubType)
-      ? (rawSubType as TransactionSubType)
-      : undefined;
-
-  return {
-    id: String(obj.id || ""),
-    category: normalizeCategoryId(rawCategory),
-    confidence,
-    source: hasValidAiConfidence ? "ai" : "keyword",
-    transactionSubType,
-  };
-}
-
-/**
- * Validate a categorization result.
- */
-function isValidResult(
-  result: { id: string; category: string; confidence: number; source: CategorizationSource; transactionSubType?: TransactionSubType }
-): boolean {
-  const validCategories = DEFAULT_CATEGORIES.map((c) => c.id);
-  return (
-    result.id.length > 0 &&
-    validCategories.includes(result.category) &&
-    result.confidence >= 0 &&
-    result.confidence <= 1
-  );
+Important: Return ONLY the JSON object, nothing else.`;
 }
 
 /**
@@ -264,7 +130,7 @@ const CATEGORY_ALIASES: Record<string, string> = {
   "bill_payment": "bills",
   "bill-pay": "bills",
   "billpay": "bills",
-  "bill payments": "bills",
+  "bill_payments": "bills",
 
   // CC bill payment variations
   "credit_card_payment": "cc_bill_payment",
@@ -284,17 +150,6 @@ const CATEGORY_ALIASES: Record<string, string> = {
   "personal_loan_emi": "loans",
   "car_loan_emi": "loans",
 
-  // Transfer variations — map to 'other' so they don't auto-assign to Excluded
-  // User must explicitly classify; suspense system handles the review gate
-  "imps_transfer": "other",
-  "neft_transfer": "other",
-  "rtgs_transfer": "other",
-  "bank_transfer": "other",
-  "money_transfer": "other",
-  "fund_transfer": "other",
-  "p2p_transfer": "other",
-  "wire_transfer": "other",
-
   // Insurance variations
   "insurance_payment": "insurance",
   "insurance_premium": "insurance",
@@ -312,55 +167,19 @@ const CATEGORY_ALIASES: Record<string, string> = {
   "bank_interest": "interest",
 
   // Investment variations
-  "dividend": "investment",
+  "dividend": "dividends",
   "stocks": "investment",
   "crypto": "investment",
   "trading": "investment",
 };
 
-/**
- * Normalize a category ID, mapping aliases to canonical IDs.
- */
-export function normalizeCategoryId(categoryId: string): string {
+const categoryIds = new Set(DEFAULT_CATEGORIES.map(category => category.id));
+
+// "other" is a real category. Treating unknown text as Other could silently
+// confirm a purchase the model never actually classified.
+export function normalizeCategoryId(categoryId: string): string | undefined {
   const normalized = categoryId.toLowerCase().trim().replace(/\s+/g, "_");
-
-  // Check if it's a valid category
-  const validCategories = DEFAULT_CATEGORIES.map((c) => c.id);
-  if (validCategories.includes(normalized)) {
-    return normalized;
-  }
-
-  // Check aliases
-  if (CATEGORY_ALIASES[normalized]) {
-    debugLog('categorize', `Mapped alias "${categoryId}" → "${CATEGORY_ALIASES[normalized]}"`);
-    return CATEGORY_ALIASES[normalized];
-  }
-
-  // Unknown category. Deliberately no fuzzy/substring fallback: bidirectional
-  // substring matching misrouted free-form strings because short aliases
-  // ("emi", "stocks", "premium") appear inside unrelated words (e.g. "seminar"
-  // → loans, "livestocks" → investment). Known spellings belong in the alias
-  // table above; anything else is honestly reported as "other".
-  debugLog('categorize', `Unknown category "${categoryId}", using "other"`);
-  return "other";
+  if (categoryIds.has(normalized)) return normalized;
+  return Object.prototype.hasOwnProperty.call(CATEGORY_ALIASES, normalized)
+    ? CATEGORY_ALIASES[normalized] : undefined;
 }
-
-/**
- * Permissive JSON Schema for the categorization response (spec §6). Co-located with the
- * prompt. Root is an array; each item constrains `category` to the registry's exact IDs and
- * `transactionSubType` to the canonical enum, so the decoder cannot emit an invented value.
- */
-export const CATEGORIZATION_SCHEMA: JSONSchema = {
-  type: 'array',
-  items: {
-    type: 'object',
-    properties: {
-      id: { type: 'string' },
-      category: { type: 'string', enum: DEFAULT_CATEGORIES.map((c) => c.id) },
-      transactionSubType: { type: 'string', enum: [...TRANSACTION_SUB_TYPES] },
-      confidence: { type: 'number' },
-    },
-    required: ['id', 'category', 'confidence', 'transactionSubType'],
-    additionalProperties: true,
-  },
-};

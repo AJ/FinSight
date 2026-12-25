@@ -46,7 +46,7 @@ export function formatSubType(subType: string): string {
 }
 
 export interface ClassificationIssue {
-  kind: 'unresolved' | 'omitted' | 'invalid' | 'truncated' | 'failed' | 'oversized';
+  kind: 'unresolved' | 'category-conflict' | 'omitted' | 'invalid' | 'truncated' | 'failed' | 'oversized';
   message: string;
 }
 

@@ -1,24 +1,28 @@
 import { Transaction, CategorizedBy } from "@/types";
 import { Category } from "@/models/Category";
 import { getClient } from "@/lib/llm/index";
-import { LLMError, LLMProvider } from "@/lib/llm/types";
+import { formatSubType } from '@/models/Transaction';
+import { saveTokenBudgetProfile } from '@/lib/llm/client';
+import { ENFORCE_JSON_SCHEMA_ON_WIRE, LLMError, LLMProvider } from "@/lib/llm/types";
 import {
   getContextWindowInfo,
-  calculateMaxOutputTokens,
   calculateMaxItems,
   estimateTokens,
-  fitsSingleShot,
   overflowKind,
+  getBudgetContext,
+  type BudgetContext,
+  estimateRequestBudget,
+  observeRequestUsage,
+  tokenBudgetKey,
 } from "@/lib/llm/contextWindow";
-import { buildCategorizationPrompt, CATEGORIZATION_SYSTEM_PROMPT, CATEGORIZATION_SCHEMA } from "./prompts";
+import { buildCategorizationPrompt, CATEGORIZATION_SYSTEM_PROMPT } from "./prompts";
+import { buildCategorizationSchema, MAX_CLASSIFICATION_REASON_LENGTH } from './batchContract';
 import { findMerchantRuleForTransaction } from "@/lib/services/merchantRuleService";
 import { isValidCombo, defaultSubtype } from "@/lib/classification/subtypeCategories";
-import { addReason, type ReviewReason } from "@/lib/review/reviewReasons";
+import { requiresManualClassification, reviewFlagsAfterClassification } from "@/lib/review/reviewReasons";
 import { debugLog } from "@/lib/utils/debug";
 import type { StatementType } from "@/types/creditCard";
 import {
-  batchTransactions,
-  categorizeByKeywords,
   runCategorizationCore,
   shouldSkipAICategorization,
 } from "./core";
@@ -35,10 +39,18 @@ export type { CategorizationProgress, CategorizationResult } from "./types";
 // calibrate live. INPUT = description + amount + date in the batch prompt; OUTPUT = category
 // + confidence.
 const INPUT_TOKENS_PER_TRANSACTION = 40;
-// A result contains an id, subtype, category, confidence, and JSON syntax. This
-// reserve intentionally exceeds the old 15-token estimate so a packed batch has
-// room for valid output rather than merely enough room to start generating it.
-const OUTPUT_TOKENS_PER_TRANSACTION = 30;
+// Reserve the larger of resolved output and a reason-bearing unresolved output,
+// including status, UUID and JSON syntax.
+// Withdrawal/Cash Withdrawal is the longest valid subtype/category combination.
+// Estimate at call time so calibration changes affect the budget, not just input.
+const OUTPUT_CHARACTERS = () => Math.max(
+  JSON.stringify({ '00000000-0000-0000-0000-000000000000': {
+    classificationStatus: 'resolved', transactionSubType: 'withdrawal', category: 'cash_withdrawal', confidence: 0.99,
+  } }).length,
+  JSON.stringify({ '00000000-0000-0000-0000-000000000000': {
+    classificationStatus: 'unresolved', reason: 'x'.repeat(MAX_CLASSIFICATION_REASON_LENGTH),
+  } }).length,
+);
 const MAX_BATCH_SIZE = 50;
 const MIN_BATCH_SIZE = 5;
 
@@ -48,12 +60,13 @@ const MIN_BATCH_SIZE = 5;
  * category taxonomy + rules, delivered as the system message); the [MIN,MAX] clamp absorbs
  * any undercount.
  */
-export function deriveBatchSize(contextWindowTokens: number): number {
+export function deriveBatchSize(contextWindowTokens: number, context?: BudgetContext): number {
   const raw = calculateMaxItems(
     contextWindowTokens,
     CATEGORIZATION_SYSTEM_PROMPT,
     INPUT_TOKENS_PER_TRANSACTION,
-    OUTPUT_TOKENS_PER_TRANSACTION,
+    estimateTokens('x'.repeat(OUTPUT_CHARACTERS()), context),
+    context,
   );
   if (!raw || raw <= 0) return 1;
   return Math.max(MIN_BATCH_SIZE, Math.min(MAX_BATCH_SIZE, raw));
@@ -63,14 +76,13 @@ function fitsCategorizationBatch(
   contextWindowTokens: number,
   transactions: CategorizationTransactionInput[],
   statementType?: StatementType,
+  context?: BudgetContext,
 ): boolean {
   const prompt = buildCategorizationPrompt(transactions, statementType);
-  return fitsSingleShot(
-    contextWindowTokens,
-    estimateTokens(CATEGORIZATION_SYSTEM_PROMPT),
-    estimateTokens(prompt),
-    transactions.length * OUTPUT_TOKENS_PER_TRANSACTION,
-  );
+  return estimateRequestBudget({ context, contextLimit: contextWindowTokens,
+    messages: [{ role: 'system', content: CATEGORIZATION_SYSTEM_PROMPT }, { role: 'user', content: prompt }],
+    output: { kind: 'records', records: transactions.length, sourceCharacters: prompt.length,
+      recordCharacters: OUTPUT_CHARACTERS(), envelopeCharacters: 2 } }).status !== 'does-not-fit';
 }
 
 /**
@@ -85,22 +97,23 @@ export interface CategorizationOptions {
   signal?: AbortSignal;
 }
 
-function toPromptInput(transaction: Transaction): CategorizationTransactionInput {
-  return toCategorizationInput(transaction);
-}
 
 /**
- * Categorize transactions using learned rules first, then the LLM.
+ * Classify transactions with the LLM, then apply compatible learned categories.
  */
 export async function categorizeTransactions(
   transactions: Transaction[],
   options: CategorizationOptions
 ): Promise<CategorizationResult[]> {
+  const assertActive = () => {
+    if (options.signal?.aborted) throw new LLMError('Categorization cancelled', 'cancelled');
+  };
+  assertActive();
   if (transactions.length === 0) {
     return [];
   }
 
-  const inputs = transactions.map(toPromptInput);
+  const inputs = transactions.map(toCategorizationInput);
   const eligibleInputs = inputs.filter((transaction) => !shouldSkipAICategorization(transaction));
 
   if (eligibleInputs.length === 0) {
@@ -116,62 +129,86 @@ export async function categorizeTransactions(
     provider: options.provider,
     baseUrl: options.baseUrl,
     model: options.model!.trim(),
-  });
+  }, options.signal);
+  const runtime = { provider: options.provider, baseUrl: options.baseUrl, model: options.model.trim() };
+  const budgetContext = getBudgetContext(runtime, 'categorize');
+  assertActive();
 
   const aiResults = await runCategorizationCore(eligibleInputs, {
-    generate: async (prompt) => {
-      // Context-aware output budget on the full input actually sent (system prompt + batch
-      // prompt). On overflow (calculateMaxOutputTokens returns 0), throw an LLMError with a
-      // classified kind — runCategorizationCore catches this per-batch (core.ts) and falls
-      // through to keyword categorization for that batch.
-      const maxOutputTokens = calculateMaxOutputTokens(
-        contextInfo.contextLength,
-        `${CATEGORIZATION_SYSTEM_PROMPT}\n\n${prompt}`,
-      );
-      if (maxOutputTokens === 0) {
+    signal: options.signal,
+    generate: async (prompt, batch) => {
+      const decision = estimateRequestBudget({ context: getBudgetContext(runtime, 'categorize'), contextLimit: contextInfo.contextLength,
+        messages: [{ role: 'system', content: CATEGORIZATION_SYSTEM_PROMPT }, { role: 'user', content: prompt }],
+        output: { kind: 'records', records: batch.length, sourceCharacters: prompt.length,
+          recordCharacters: OUTPUT_CHARACTERS(), envelopeCharacters: 2 } });
+      const maxOutputTokens = decision.maxOutputTokens;
+      if (decision.status === 'does-not-fit') {
         throw new LLMError(
           `Categorization prompt exceeds the model's context window (${contextInfo.contextLength} tokens).`,
           overflowKind(contextInfo.contextLength),
         );
       }
-      return client.generate(options.baseUrl, options.model!.trim(), prompt, {
+      return client.generateWithUsage(options.baseUrl, options.model!.trim(), prompt, {
         stage: 'categorize',
         maxOutputTokens,
         contextWindow: contextInfo.contextLength,
-        responseFormat: 'json',
-        responseSchema: CATEGORIZATION_SCHEMA,
+        ...(ENFORCE_JSON_SCHEMA_ON_WIRE ? {
+          responseFormat: 'json' as const,
+          responseSchema: buildCategorizationSchema(batch),
+        } : { responseFormat: 'text' as const }),
         schemaName: 'categorization',
         systemPrompt: CATEGORIZATION_SYSTEM_PROMPT,
         signal: options.signal,
       });
     },
-    onProgress: options.onProgress
-      ? (progress) =>
-          options.onProgress?.({
-            total: eligibleInputs.length,
-            processed: progress.processed,
-            current: progress.current,
-          })
-      : undefined,
+    onValidatedResponse: (response, batch, sourceCharacters) => {
+      const current = getBudgetContext(runtime, 'categorize');
+      saveTokenBudgetProfile(tokenBudgetKey(current.identity), observeRequestUsage({
+        profile: current.profile, messages: [], usage: response.usage && { ...response.usage, promptTokens: 0 },
+        finished: true, usable: true, records: batch.length, sourceCharacters,
+      }));
+    },
+    onProgress: options.onProgress,
     statementType: options.statementType,
     batchSize: contextInfo.contextLength
-      ? deriveBatchSize(contextInfo.contextLength)
+      ? deriveBatchSize(contextInfo.contextLength, budgetContext)
       : undefined,
     fitsBatch: contextInfo.contextLength
-      ? (batch) => fitsCategorizationBatch(contextInfo.contextLength!, batch, options.statementType)
+      ? (batch) => fitsCategorizationBatch(contextInfo.contextLength!, batch, options.statementType, getBudgetContext(runtime, 'categorize'))
       : undefined,
+  }).catch((error: unknown) => {
+    if (error instanceof LLMError && error.kind === 'cancelled') throw error;
+    if (options.signal?.aborted) throw new LLMError('Categorization cancelled', 'cancelled', { cause: error });
+    throw error;
   });
+  assertActive();
 
-  // Merchant rules apply AFTER classification as an override (user intent wins). The LLM has
-  // already decided subtype+category for every transaction; a matching rule overrides the CATEGORY
-  // only, keeping the LLM subtype. Combo validity is checked once in applyCategorizationResults.
+  // Rules remember categories, not subtypes. A conflicting rule cannot establish a
+  // different transaction purpose; the reviewer must resolve that disagreement.
   const txnsById = new Map(transactions.map((t) => [t.id, t]));
   return aiResults.map((result) => {
+    if (result.classificationStatus === "unresolved") return result;
     const txn = txnsById.get(result.id);
     if (!txn) return result;
     const matchedRule = findMerchantRuleForTransaction(txn);
     if (!matchedRule?.activeCategoryId) return result;
-    debugLog('MerchantRules: applied override', {
+    // A category rule cannot turn a fallback's placeholder subtype into confirmed evidence.
+    if (!result.transactionSubType || result.source === 'keyword') return result;
+    if (!isValidCombo(result.transactionSubType, matchedRule.activeCategoryId, txn.type, txn.sourceType)) {
+      debugLog({ file: 'lib/categorization/aiCategorizer.ts', method: 'categorizeTransactions', sensitive: true }, 'MerchantRules: classification conflict', {
+        id: result.id,
+        modelSubtype: result.transactionSubType,
+        ruleCategory: matchedRule.activeCategoryId,
+      });
+      return {
+        id: result.id,
+        classificationStatus: 'unresolved' as const,
+        source: 'ai' as const,
+        categoryConflict: true,
+        reason: `The saved category ${Category.fromId(matchedRule.activeCategoryId)?.name ?? matchedRule.activeCategoryId} cannot be used with the suggested subtype ${formatSubType(result.transactionSubType)}. Check the subtype and category.`,
+      };
+    }
+    debugLog({ file: 'lib/categorization/aiCategorizer.ts', method: 'categorizeTransactions', sensitive: true }, 'MerchantRules: applied override', {
       merchantKey: matchedRule.merchantKey,
       categoryId: matchedRule.activeCategoryId,
       overLLM: result.category,
@@ -197,8 +234,15 @@ export function applyCategorizationResults(
 
   return transactions.map((transaction) => {
     const result = resultsMap.get(transaction.id);
-    if (!result) {
+    if (!result || requiresManualClassification(transaction.reviewReasons)) {
       return transaction;
+    }
+
+    if (result.classificationStatus === "unresolved") {
+      return transaction.cloneWith({
+        ...reviewFlagsAfterClassification(transaction, { unresolved: true }),
+        classificationIssue: { kind: result.categoryConflict ? 'category-conflict' : 'unresolved', message: result.reason ?? 'The model did not provide a classification reason.' },
+      });
     }
 
     const resolvedCategory = Category.fromId(result.category) ?? transaction.category;
@@ -212,40 +256,29 @@ export function applyCategorizationResults(
     // Classification is the subtype authority. A subtype is "inferred" when CLASSIFICATION did
     // not supply one (result.transactionSubType) — not when the transaction happened to carry
     // one. Pre-classification rows may carry a load-guaranteed default subtype (from fromJSON),
-    // and that must NOT mask the fact that classification actually returned nothing. The
-    // LLM-failure / keyword-fallback rows therefore read wasInferred and get llmConfidence 0 so
-    // the subtype_inferred review reason fires (the durable inferred signal).
-    const wasInferred = !result.transactionSubType;
+    // and that must NOT mask the fact that classification actually returned nothing.
+    // Missing/keyword classifications receive an explicit inferred reason, independently
+    // of the extraction confidence retained on the transaction.
+    const wasInferred = !result.transactionSubType || result.source === 'keyword';
     const resolvedSubType =
       result.transactionSubType ?? transaction.transactionSubType ?? defaultSubtype(transaction.type).transactionSubType;
-
-    // Categorization-side review reasons (spec §6.3). Collect-all: a row can carry both
-    // at once. low_confidence is NOT stamped here — it is owned by the verification stamper.
-    let reasons: ReviewReason[] = [...transaction.reviewReasons];
-    // self_transfer_unresolved is DETERMINISTIC: every self_transfer is ownership-unresolved
-    // by definition (the narration alone cannot confirm own-account movement).
-    if (resolvedSubType === "self_transfer") {
-      reasons = addReason(reasons, "self_transfer_unresolved");
-    }
-    // Single combo-validity check over the final (possibly overridden) category. Skipped when
-    // the subtype is a guess: wasInferred (classification defaulted it) OR the legacy
-    // llmConfidence===0 signal (CSV/XLS rows whose subtype is a direction default). A dummy
-    // subtype vs a real category is the dummy's fault, not a data error.
-    const subtypeIsGuess = wasInferred || transaction.llmConfidence === 0;
-    if (!subtypeIsGuess && !isValidCombo(resolvedSubType, resolvedCategory.id)) {
-      reasons = addReason(reasons, "invalid_subtype_category");
-    }
 
     return Transaction.fromJSON({
       ...transaction.toJSON(),
       category: resolvedCategory.id,
       categoryConfidence: result.confidence,
-      reviewReasons: reasons,
+      ...reviewFlagsAfterClassification(transaction, {
+        inferred: wasInferred,
+        changed: resolvedSubType !== transaction.transactionSubType || resolvedCategory.id !== transaction.category.id,
+        selfTransfer: resolvedSubType === "self_transfer",
+        invalidCombination: !wasInferred && !isValidCombo(
+          resolvedSubType, resolvedCategory.id, transaction.type, transaction.sourceType,
+        ),
+      }),
       categorizedBy,
       transactionSubType: resolvedSubType,
-      llmConfidence: wasInferred ? 0 : transaction.llmConfidence,
+      llmConfidence: transaction.llmConfidence, // Keep extraction confidence; categorization has its own score.
+      classificationIssue: result.classificationIssue,
     });
   });
 }
-
-export { batchTransactions, categorizeByKeywords };

@@ -131,7 +131,7 @@ describe('mergeRecategorizedTransactions', () => {
       const fallback = current.cloneWith({ category: 'other', categorizedBy: CategorizedBy.Keyword,
         categoryConfidence: 0.3, reviewReasons: ['subtype_inferred'],
         classificationIssue: { kind, message: 'No valid response' } });
-      expect(mergeRecategorizedTransactions([current], [fallback], [current.cloneWith({})])[0]).toBe(current);
+      expect(mergeRecategorizedTransactions([current], [fallback], [current.cloneWith({})]).transactions[0]).toBe(current);
     },
   );
 
@@ -139,7 +139,7 @@ describe('mergeRecategorizedTransactions', () => {
     const current = makeTransaction({ transactionSubType: 'purchase', categorizedBy: CategorizedBy.AI });
     const classificationIssue = { kind: 'unresolved' as const, message: 'Purpose is ambiguous' };
     const returned = current.cloneWith({ reviewReasons: ['classification_unresolved'], classificationIssue });
-    const [merged] = mergeRecategorizedTransactions([current], [returned], [current.cloneWith({})]);
+    const [merged] = mergeRecategorizedTransactions([current], [returned], [current.cloneWith({})]).transactions;
     expect(merged.classificationIssue).toEqual(classificationIssue);
     expect(merged.reviewReasons).toContain('classification_unresolved');
     expect(merged.category.id).toBe(current.category.id);
@@ -151,7 +151,7 @@ describe('mergeRecategorizedTransactions', () => {
       classificationIssue: { kind: 'omitted', message: 'Earlier attempt omitted this row' } });
     const returned = current.cloneWith({ category: 'dining', categorizedBy: CategorizedBy.AI,
       classificationIssue: undefined });
-    const [merged] = mergeRecategorizedTransactions([current], [returned], [current.cloneWith({})]);
+    const [merged] = mergeRecategorizedTransactions([current], [returned], [current.cloneWith({})]).transactions;
     expect(merged.category.id).toBe('dining');
     expect(merged.classificationIssue).toBeUndefined();
   });
@@ -160,7 +160,7 @@ describe('mergeRecategorizedTransactions', () => {
     const original = makeTransaction({ id: 't1', description: 'old' });
     const updated = makeTransaction({ id: 't1', description: 'new' });
 
-    const result = mergeRecategorizedTransactions([original], [updated], [original.cloneWith({})]);
+    const result = mergeRecategorizedTransactions([original], [updated], [original.cloneWith({})]).transactions;
 
     expect(result).toHaveLength(1);
     expect(result[0].description).toBe('old');
@@ -171,7 +171,7 @@ describe('mergeRecategorizedTransactions', () => {
     const original2 = makeTransaction({ id: 't2', description: 'keep2' });
     const updated = makeTransaction({ id: 't1', description: 'updated' });
 
-    const result = mergeRecategorizedTransactions([original1, original2], [updated], [original1.cloneWith({})]);
+    const result = mergeRecategorizedTransactions([original1, original2], [updated], [original1.cloneWith({})]).transactions;
 
     expect(result).toHaveLength(2);
     expect(result.find((t) => t.id === 't2')!.description).toBe('keep2');
@@ -181,7 +181,7 @@ describe('mergeRecategorizedTransactions', () => {
     const original = makeTransaction({ id: 't1' });
     const updated = makeTransaction({ id: 't2' });
 
-    const result = mergeRecategorizedTransactions([original], [updated], [original.cloneWith({})]);
+    const result = mergeRecategorizedTransactions([original], [updated], [original.cloneWith({})]).transactions;
 
     expect(result).toHaveLength(1);
     expect(result[0].id).toBe('t1');
@@ -246,7 +246,7 @@ describe('mergeRecategorizedTransactions', () => {
       [original1, original2, original3],
       [updated1, updated2],
       [original1.cloneWith({}), original2.cloneWith({})],
-    );
+    ).transactions;
 
     expect(result).toHaveLength(3);
     expect(result.find((t) => t.id === 't1')!.description).toBe('old1');
@@ -257,10 +257,10 @@ describe('mergeRecategorizedTransactions', () => {
   it('07C refuses responses without a requested baseline and leaves manual rows untouched', () => {
     const row = makeTransaction({ id: 'manual', transactionSubType: 'purchase', categorizedBy: CategorizedBy.Manual });
     const result = row.cloneWith({ category: 'dining', categorizedBy: CategorizedBy.AI });
-    expect(mergeRecategorizedTransactions([row], [result], [row.cloneWith({})])[0]).toBe(row);
+    expect(mergeRecategorizedTransactions([row], [result], [row.cloneWith({})]).transactions[0]).toBe(row);
     const automatic = row.cloneWith({ categorizedBy: CategorizedBy.AI });
-    expect(mergeRecategorizedTransactions([automatic], [result], [])[0]).toBe(automatic);
-    expect(mergeRecategorizedTransactions([], [result], [automatic])).toEqual([]);
+    expect(mergeRecategorizedTransactions([automatic], [result], []).transactions[0]).toBe(automatic);
+    expect(mergeRecategorizedTransactions([], [result], [automatic]).transactions).toEqual([]);
   });
 
   it('07C snapshots are independent of later in-place classification or reason changes', () => {
@@ -269,10 +269,10 @@ describe('mergeRecategorizedTransactions', () => {
     const result = row.cloneWith({ category: 'dining' });
     expect(row.reviewReasons).not.toBe(baseline.reviewReasons);
     row.categoryConfidence = 0.5;
-    expect(mergeRecategorizedTransactions([row], [result], [baseline])[0]).toBe(row);
+    expect(mergeRecategorizedTransactions([row], [result], [baseline]).transactions[0]).toBe(row);
     row.reviewReasons.push('classification_unresolved');
     expect(baseline.reviewReasons).toEqual([]);
-    expect(mergeRecategorizedTransactions([row], [result], [baseline])[0]).toBe(row);
+    expect(mergeRecategorizedTransactions([row], [result], [baseline]).transactions[0]).toBe(row);
   });
 
   it('07C preserves all current non-classification fields while applying a returned subtype', () => {
@@ -286,10 +286,26 @@ describe('mergeRecategorizedTransactions', () => {
       category: 'taxes', transactionSubType: 'charge', merchant: 'Account charge',
       categoryConfidence: 0.96, reviewReasons: ['low_confidence'],
     });
-    const [merged] = mergeRecategorizedTransactions([current], [returned], [baseline]);
+    const [merged] = mergeRecategorizedTransactions([current], [returned], [baseline]).transactions;
     expect(merged.toJSON()).toEqual({
       ...current.toJSON(), category: 'taxes', transactionSubType: 'charge',
       merchant: 'Account charge', categoryConfidence: 0.96, reviewReasons: ['low_confidence'],
     });
   });
+});
+
+it('separates skipped, failed, unresolved and confirmed outcomes without overwriting existing choices', () => {
+  const rows = ['investment','omitted','unknown','good','deleted'].map(id =>
+    makeTransaction({id, sourceType:SourceType.Bank, type:'debit', transactionSubType:'purchase', category:makeCategory('shopping'), categorizedBy:CategorizedBy.AI}));
+  rows[0] = rows[0].cloneWith({transactionSubType:'investment',category:'investment',categorizedBy:CategorizedBy.Rule});
+  const summary = mergeRecategorizedTransactions(rows.slice(0,4), [
+    rows[0], rows[1].cloneWith({category:'other',categorizedBy:CategorizedBy.Keyword, classificationIssue:{kind:'omitted',message:'Missing'}}),
+    rows[2].cloneWith({classificationIssue:{kind:'unresolved',message:'Unknown purpose'},reviewReasons:['classification_unresolved']}),
+    rows[3].cloneWith({category:'dining'}), rows[4],
+  ], rows);
+  expect(summary).toMatchObject({categorized:1, needReview:1, skipped:2, failed:1});
+  expect(summary.transactions[0]).toBe(rows[0]);
+  expect(summary.transactions[1]).toBe(rows[1]);
+  expect(summary.transactions[2].classificationIssue?.kind).toBe('unresolved');
+  expect(summary.transactions[3].category.id).toBe('dining');
 });

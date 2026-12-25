@@ -90,6 +90,10 @@ for (const classification of [
     expect(row.reviewReasons).toContain('classification_unresolved');
     expect(row.categorizedBy).not.toBe('rule');
     expect(row.category).not.toBe('dining');
+    await page.locator('tbody tr').filter({ hasText: 'EXAMPLE SHOP' }).getByRole('cell').last().getByRole('button').nth(-2).click();
+    const dialog = page.getByRole('dialog');
+    await expect(dialog.getByText(classification.transactionSubType ? /Category conflict: .*Dining.*Charge/ : /Model explanation: The purpose is unknown/)).toBeVisible();
+    await page.keyboard.press('Escape');
     await expect(page.getByRole('button', { name: /confirm.*import/i })).toBeDisabled();
   });
 }

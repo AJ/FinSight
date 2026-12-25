@@ -103,7 +103,8 @@ test.describe('Rules Engine — Live LLM', () => {
       const confirm = page.getByRole('button', { name: /confirm.*import/i });
       await expect(confirm).toBeEnabled();
       await confirm.click();
-      await expect(page).toHaveURL(/\/dashboard$/, { timeout: 15000 });
+      await expect(page).toHaveURL(new URL('/', page.url()).href, { timeout: 15000 });
+      await expect(page.getByRole('heading', { name: 'Dashboard', exact: true })).toBeVisible();
       const rules = await getMerchantRules(page);
       const saved = await getTransactionsFromStore(page);
       expect(rules).toHaveLength(count);
