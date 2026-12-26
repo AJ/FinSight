@@ -7,6 +7,7 @@ vi.stubGlobal('fetch', mockFetch);
 
 import { detectStatementType, ManualTypeSelectionError } from '@/lib/parsers/typeDetection';
 import type { LLMRuntimeConfig } from '@/lib/llm/types';
+import { useSettingsStore } from '@/lib/store/settingsStore';
 
 const baseConfig: LLMRuntimeConfig = {
   provider: 'ollama',
@@ -29,6 +30,7 @@ function ollamaResponse(response: string) {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  useSettingsStore.setState({ tokenBudgetProfiles: {} });
 });
 
 describe('detectStatementType', () => {
@@ -98,11 +100,29 @@ describe('detectStatementType', () => {
     expect(result.reason).toBe('mixed signals');
   });
 
-  it('throws ManualTypeSelectionError on a malformed LLM response', async () => {
-    mockFetch.mockResolvedValue(ollamaResponse('not json at all'));
+  it.each([false, true])('reports manual selection and gates the malformed reply (detailed logging: %s)', async (detailed) => {
+    const reply = 'Found account number TEST-1234 in the statement';
+    const origin = '[lib/parsers/typeDetection.ts:detectStatementType]';
+    mockFetch.mockResolvedValueOnce(ollamaResponse(reply));
+    vi.stubEnv('DEBUG_LOGGING', 'false');
+    vi.stubEnv('SENSITIVE_DEBUG_LOGGING', String(detailed));
+    const errorLog = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const detailLog = vi.spyOn(console, 'log').mockImplementation(() => {});
 
-    await expect(detectStatementType('text', baseConfig))
-      .rejects.toBeInstanceOf(ManualTypeSelectionError);
+    try {
+      await expect(detectStatementType('text', baseConfig))
+        .rejects.toBeInstanceOf(ManualTypeSelectionError);
+      expect(errorLog.mock.calls).toEqual([[
+        origin, "Could not read the model's statement-type response; manual selection required.",
+      ]]);
+      expect(detailLog.mock.calls.filter(([source]) => source === origin)).toEqual(detailed ? [[
+        origin, 'Raw statement-type response', reply,
+      ]] : []);
+    } finally {
+      errorLog.mockRestore();
+      detailLog.mockRestore();
+      vi.unstubAllEnvs();
+    }
   });
 
   it('normalizes bankName "unknown" to null', async () => {
@@ -258,12 +278,29 @@ describe('detectStatementType', () => {
     expect(result.confidence).toBe(0);
   });
 
+  it.each(['', '{"type":"bank","confidence":1}'])('requires manual selection when the provider hit its limit with %j', async response => {
+    mockFetch.mockResolvedValue(Response.json({ done: true, done_reason: 'length', response }));
+    await expect(detectStatementType('text', baseConfig)).rejects.toBeInstanceOf(ManualTypeSelectionError);
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('skips generation when only one response token remains', async () => {
+    mockFetch.mockResolvedValue(ollamaResponse('{"type":"bank","confidence":1}'));
+    await detectStatementType('text', baseConfig, undefined, 4096);
+    const available = JSON.parse(mockFetch.mock.calls[0][1].body).options.num_predict;
+    expect(available).toBeGreaterThan(1);
+    useSettingsStore.setState({ tokenBudgetProfiles: {} });
+    mockFetch.mockClear();
+    await expect(detectStatementType('text', baseConfig, undefined, 4096 - available + 1))
+      .rejects.toBeInstanceOf(ManualTypeSelectionError);
+    expect(mockFetch).not.toHaveBeenCalled();
+  });
+
   // ── Context overflow guard ────────────────────────────────────────────────────
 
   it('throws before calling the LLM when the prompt exceeds the context window', async () => {
-    // Tiny context window → calculateMaxOutputTokens returns the 0 overflow sentinel.
-    // System prompt (~121) + input buffer (200) already exceed 100, so overflow is
-    // guaranteed regardless of stage-prompt size. The guard must throw an actionable
+    // The system and stage prompts exceed this cold context window.
+    // The guard must throw an actionable
     // error naming the stage and the context size — NOT pass maxTokens:0 through to
     // the LLM, which would produce an empty response and an opaque "Type detection
     // failed" error.

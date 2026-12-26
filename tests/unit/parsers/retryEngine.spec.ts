@@ -1,11 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
-// The "forwards schema to the wire" test exercises the schema path, disabled by the
-// ENFORCE_JSON_SCHEMA_ON_WIRE kill-switch by default. Force it on for this file.
-vi.mock('@/lib/llm/types', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('@/lib/llm/types')>();
-  return { ...actual, ENFORCE_JSON_SCHEMA_ON_WIRE: true };
-});
+// Exercise the actual production wire policy; do not force internal feature flags.
 
 // Mock fetch — the only external boundary (LLM HTTP calls go through here)
 const mockFetch = vi.fn();
@@ -13,7 +8,11 @@ vi.stubGlobal('fetch', mockFetch);
 
 
 import { runWithRetry, type ValidationResult } from '@/lib/parsers/retryEngine';
-import type { JSONSchema } from '@/lib/llm/types';
+import { createClient } from '@/lib/llm/client';
+import { ENFORCE_JSON_SCHEMA_ON_WIRE, type JSONSchema } from '@/lib/llm/types';
+import { estimateRequestBudget } from '@/lib/llm/contextWindow';
+import { EXTRACTION_SYSTEM_PROMPT } from '@/lib/llm/prompts';
+import { validateTransactions } from '@/lib/verification/validationEngine';
 
 // retryEngine always runs in json mode, which requires a schema. These tests exercise the
 // retry/validation mechanics, not a particular shape, so they share one permissive schema.
@@ -43,6 +42,114 @@ function lmStudioResponse(content: string, finishReason?: 'stop' | 'length') {
 describe('runWithRetry', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+  });
+
+  it.each(['bank_summary', 'cc_summary'])('logs the %s raw reply once with its work ID and attempt', async (stage) => {
+    const reply = '{"key":"summary test reply"}';
+    mockFetch.mockResolvedValueOnce(lmStudioResponse(reply, 'stop'));
+    const validate = (data: unknown): ValidationResult<unknown> =>
+      ({ valid: true, errors: [], warnings: [], data });
+    vi.stubEnv('SENSITIVE_DEBUG_LOGGING', 'true');
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+
+    try {
+      const result = await runWithRetry('{RAW_TEXT}', 'statement text', validate, {
+        maxRetries: 1, stage, responseSchema: RETRY_SCHEMA, schemaName: 'test',
+        llmConfig: { provider: 'lmstudio', baseUrl: 'http://localhost:1234', model: 'summary-logging-test' },
+      });
+
+      expect(result.success).toBe(true);
+      const rawReplyLogs = log.mock.calls.filter(([, , payload]) =>
+        payload === reply || payload?.response === reply);
+      expect(rawReplyLogs).toEqual([[
+        '[lib/parsers/retryEngine.ts:runWithRetry]',
+        `${stage}: raw response`,
+        expect.objectContaining({ workId: expect.stringMatching(new RegExp(`^${stage}-`)), attempt: 1, response: reply }),
+      ]]);
+    } finally {
+      log.mockRestore();
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('logs measured usage once per request with or without an HTTP trace', async () => {
+    const runtime = { provider: 'lmstudio' as const, baseUrl: 'http://localhost:1234', model: 'usage-logging-test' };
+    const stage = 'usage-logging-test';
+    const reply = '{"key":"summary test reply"}';
+    const usage = { promptTokens: 10, completionTokens: 20 };
+    const validate = (data: unknown): ValidationResult<unknown> =>
+      ({ valid: true, errors: [], warnings: [], data });
+    mockFetch
+      .mockResolvedValueOnce(lmStudioResponse(reply, 'stop'))
+      .mockResolvedValueOnce(lmStudioResponse(reply, 'stop'));
+    vi.stubEnv('SENSITIVE_DEBUG_LOGGING', 'true');
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+
+    try {
+      const result = await runWithRetry('{RAW_TEXT}', 'statement text', validate, {
+        maxRetries: 1, stage, responseSchema: RETRY_SCHEMA, schemaName: 'test', llmConfig: runtime,
+      });
+
+      expect(result.success).toBe(true);
+      const httpHeaders = new Headers(mockFetch.mock.calls[0][1].headers);
+      const requestId = decodeURIComponent(httpHeaders.get('X-Request-Id') ?? '');
+      const generationId = decodeURIComponent(httpHeaders.get('X-Extraction-Generation') ?? '');
+      const clientOrigin = '[lib/llm/client.ts:generateWithUsage]';
+      expect(requestId).not.toBe('');
+      expect(log.mock.calls.filter(([, event]) =>
+        event === 'transport response processed' || event === 'generation usage')).toEqual([[
+        clientOrigin, 'transport response processed', expect.objectContaining({
+          provider: 'lmstudio', requestId, generationId, finishReason: 'stop', usage, latencyMilliseconds: expect.any(Number),
+        }),
+      ]]);
+      expect(log.mock.calls.find(([, event]) => event === `${stage}: response received`)?.[2]).toEqual({
+        runId: undefined, workId: expect.stringMatching(/^usage-logging-test-/),
+        attempt: 1, generationId, finishReason: 'stop',
+      });
+
+      log.mockClear();
+      const untraced = await createClient(runtime.provider).generateWithUsage(runtime.baseUrl, runtime.model, 'statement text', {
+        stage, responseFormat: 'text',
+      });
+      expect(untraced.usage).toEqual(usage);
+      expect(log.mock.calls.filter(([, event]) =>
+        event === 'transport response processed' || event === 'generation usage')).toEqual([[
+        clientOrigin, 'generation usage', { provider: 'lmstudio', stage, ...usage, latencyMilliseconds: expect.any(Number) },
+      ]]);
+    } finally {
+      log.mockRestore();
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('sends a compact retry for the same source range when full feedback would overflow', async () => {
+    const source = '1||15/07/2025||SHOP {RAW_TEXT}||518.00';
+    const row = { date: '2025-07-15', description: 'SHOP {RAW_TEXT}', amount: 518, type: 'debit', sourceLine: 1 };
+    const outputDemand = { kind: 'fixed', tokens: 600 } as const;
+    const input = estimateRequestBudget({
+      messages: [{ role: 'system', content: EXTRACTION_SYSTEM_PROMPT }, { role: 'user', content: source }],
+      output: outputDemand,
+    }).inputReserve;
+    const contextWindowTokens = input + 750;
+    mockFetch
+      .mockResolvedValueOnce(lmStudioResponse(JSON.stringify({ transactions: [
+        { ...row, amount: 'invalid' }, { ...row, date: 'invalid-date'.repeat(1000) },
+      ] })))
+      .mockResolvedValueOnce(lmStudioResponse(JSON.stringify({ transactions: [row] })));
+
+    const result = await runWithRetry(source, source, validateTransactions, {
+      maxRetries: 3, stage: 'compact-retry-test', responseSchema: RETRY_SCHEMA, schemaName: 'test',
+      contextWindowTokens, outputDemand, llmConfig: { provider: 'lmstudio', baseUrl: 'http://localhost:1234', model: 'test' },
+    });
+
+    expect(result.success).toBe(true);
+    expect(result.attempts).toBe(2);
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+    const retry = JSON.parse(mockFetch.mock.calls[1][1].body);
+    expect(retry.messages[1].content.startsWith(source)).toBe(true);
+    expect(retry.messages[1].content).toContain('Transaction[0]');
+    expect(retry.messages[1].content).not.toContain('PREVIOUS OUTPUT');
+    expect(retry.max_tokens).toBeGreaterThanOrEqual(600);
   });
 
   it('stops after ONE attempt when the server reports finish_reason "length" (output truncated)', async () => {
@@ -123,7 +230,7 @@ describe('runWithRetry', () => {
     expect(result.data).toEqual({ key: 'value' });
   });
 
-  it('succeeds on retry after JSON parse failure', async () => {
+  it('logs a JSON parse failure with retry information and succeeds on retry', async () => {
     mockFetch
       .mockResolvedValueOnce(lmStudioResponse('not json'))
       .mockResolvedValueOnce(lmStudioResponse('{"key": "value"}'));
@@ -132,15 +239,29 @@ describe('runWithRetry', () => {
       valid: true, errors: [], warnings: [], data: { key: 'value' },
     } as ValidationResult<{ key: string }>);
 
-    const result = await runWithRetry(
-      '{RAW_TEXT}',
-      'text',
-      validateFn,
-      { maxRetries: 3, stage: 'test', responseSchema: RETRY_SCHEMA, schemaName: 'test', llmConfig: { provider: 'lmstudio', baseUrl: 'http://localhost:1234', model: 'test' } },
-    );
+    vi.stubEnv('SENSITIVE_DEBUG_LOGGING', 'true');
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const result = await runWithRetry(
+        '{RAW_TEXT}',
+        'text',
+        validateFn,
+        { maxRetries: 3, stage: 'test', responseSchema: RETRY_SCHEMA, schemaName: 'test', llmConfig: { provider: 'lmstudio', baseUrl: 'http://localhost:1234', model: 'test' } },
+      );
 
-    expect(result.success).toBe(true);
-    expect(result.attempts).toBe(2);
+      expect(result.success).toBe(true);
+      expect(result.attempts).toBe(2);
+      const origin = '[lib/parsers/retryEngine.ts:runWithRetry]';
+      expect(warn).toHaveBeenCalledWith(origin, 'test: could not parse model response as JSON', {
+        runId: undefined, workId: expect.stringMatching(/^test-/), attempt: 1, retryAvailable: true,
+      });
+      expect(warn).toHaveBeenCalledWith(origin, 'test: JSON parsing failed', expect.objectContaining({
+        errors: [expect.stringContaining('Invalid JSON:')],
+      }));
+    } finally {
+      warn.mockRestore();
+      vi.unstubAllEnvs();
+    }
   });
 
   it('includes validation errors in retry prompt', async () => {
@@ -452,7 +573,10 @@ describe('runWithRetry', () => {
       '{RAW_TEXT}',
       'text',
       validateFn,
-      { maxRetries: 1, stage: 'test', contextWindowTokens: 1000, responseSchema: RETRY_SCHEMA, schemaName: 'test', llmConfig: { provider: 'lmstudio', baseUrl: 'http://localhost:1234', model: 'test' } },
+      // A 1K window no longer fits the shared extraction instructions alone.
+      // Exercise the positive-budget branch with a usable window; the overflow
+      // cases below independently require no request when input cannot fit.
+      { maxRetries: 1, stage: 'test', contextWindowTokens: 4096, responseSchema: RETRY_SCHEMA, schemaName: 'test', llmConfig: { provider: 'lmstudio', baseUrl: 'http://localhost:1234', model: 'test' } },
     );
 
     // maxTokens is computed by calculateMaxOutputTokens (context − system − stage − buffers).
@@ -461,7 +585,7 @@ describe('runWithRetry', () => {
     expect(callBody.max_tokens).toBeDefined();
     expect(typeof callBody.max_tokens).toBe('number');
     expect(callBody.max_tokens).toBeGreaterThan(0);
-    expect(callBody.max_tokens).toBeLessThan(1000);
+    expect(callBody.max_tokens).toBeLessThan(4096);
   });
 
   it('omits maxTokens when context window is unknown', async () => {
@@ -503,7 +627,7 @@ describe('runWithRetry', () => {
   });
 
   it('pre-flight guard reports attempts made when bailing early', async () => {
-    // On the very first attempt the guard triggers, so attemptsMade should be 1, not maxRetries.
+    // Preflight blocks dispatch; no model attempt was made.
     const largeText = 'x'.repeat(5000);
     const result = await runWithRetry(
       '{RAW_TEXT}',
@@ -512,7 +636,7 @@ describe('runWithRetry', () => {
       { maxRetries: 3, stage: 'cc_summary', contextWindowTokens: 200, responseSchema: RETRY_SCHEMA, schemaName: 'test', llmConfig: { provider: 'lmstudio', baseUrl: 'http://localhost:1234', model: 'test' } },
     );
 
-    expect(result.attempts).toBe(1);
+    expect(result.attempts).toBe(0);
   });
 
   it('records a server-error as a generic LLM call failure (no context-size string-match)', async () => {
@@ -601,31 +725,33 @@ describe('runWithRetry', () => {
 
   it('re-throws when signal is aborted during LLM call', async () => {
     const controller = new AbortController();
-    // Abort before the fetch even completes
-    controller.abort();
+    const reason = new Error('stop extraction');
+    const validate = vi.fn().mockReturnValue({ valid: true, errors: [], warnings: [], data: null });
 
-    mockFetch.mockImplementation(() => {
-      throw new DOMException('The user aborted a request.', 'AbortError');
+    mockFetch.mockImplementation((_url, options: RequestInit) => {
+      controller.abort(reason);
+      return Promise.reject(options.signal?.reason);
     });
 
     await expect(
       runWithRetry(
         '{RAW_TEXT}',
         'text',
-        vi.fn().mockReturnValue({ valid: true, errors: [], warnings: [], data: null }),
+        validate,
         {
-          maxRetries: 1,
+          maxRetries: 3,
           stage: 'test',
           signal: controller.signal,
           responseSchema: RETRY_SCHEMA, schemaName: 'test',
           llmConfig: { provider: 'lmstudio', baseUrl: 'http://localhost:1234', model: 'test' },
         },
       ),
-    ).rejects.toThrow('aborted');
+    ).rejects.toMatchObject({ kind: 'cancelled', retryable: false, cause: reason });
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+    expect(validate).not.toHaveBeenCalled();
   });
 
-  it('forwards responseSchema + schemaName from RetryConfig to the wire', async () => {
-    // Ollama provider → schema appears as body.format (the adapter maps it directly).
+  it('uses the production wire policy while retaining application validation', async () => {
     mockFetch.mockResolvedValue(Promise.resolve({
       ok: true,
       status: 200,
@@ -652,6 +778,8 @@ describe('runWithRetry', () => {
     );
 
     const body = JSON.parse(mockFetch.mock.calls[0][1].body);
-    expect(body.format).toEqual(schema);
+    expect(ENFORCE_JSON_SCHEMA_ON_WIRE).toBe(false);
+    expect(body.format).toBeUndefined();
+    expect(validateFn).toHaveBeenCalledWith({ ok: true });
   });
 });

@@ -1,223 +1,104 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import {
   getContextWindowInfo,
   calculateMaxOutputTokens,
   calculateMaxInputTokens,
   calculateMaxItems,
-  fitsSingleShot,
+  estimateRequestBudget,
   overflowKind,
   MIN_VIABLE_CONTEXT_TOKENS,
   estimateTokens,
   CHARS_PER_TOKEN,
 } from '@/lib/llm/contextWindow';
-import type { ModelInfo } from '@/lib/llm/types';
+import { useSettingsStore } from '@/lib/store/settingsStore';
+import { setTestContext } from '../helpers/modelTransport';
 
-// Mock settings store. calibrationKey is a pure helper used by the accessors, so pull the
-// real module in and override only useSettingsStore (whose state each test shapes via
-// mockGetState).
-const mockGetState = vi.fn();
-vi.mock('@/lib/store/settingsStore', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('@/lib/store/settingsStore')>();
-  return {
-    ...actual,
-    useSettingsStore: { getState: () => mockGetState() },
-  };
-});
-
-// Mock LLM client
-const mockListModels = vi.fn();
-vi.mock('@/lib/llm/index', () => ({
-  getClient: () => ({ listModels: mockListModels }),
-}));
+const fetchBoundary = vi.fn<typeof fetch>();
 
 describe('getContextWindowInfo', () => {
   beforeEach(() => {
-    vi.clearAllMocks();
+    setTestContext({ provider: 'ollama', modelId: 'llama3' });
+    fetchBoundary.mockReset();
+    vi.stubGlobal('fetch', fetchBoundary);
+  });
+  afterEach(() => vi.unstubAllGlobals());
+
+  function ollamaDiscovery(names: string[], contextLength?: number) {
+    fetchBoundary.mockImplementation(async (input, options) => {
+      const url = new URL(String(input));
+      if (url.pathname === '/api/tags' && !options?.method) return Response.json({ models: names.map(name => ({ name })) });
+      if (url.pathname !== '/api/show' || options?.method !== 'POST') throw new Error('Unexpected model discovery request');
+      expect(JSON.parse(String(options.body))).toEqual({ name: 'llama3' });
+      return Response.json({ model_info: contextLength === undefined ? {} : { 'llama.context_length': contextLength } });
+    });
+  }
+
+  it.each([0, -1, 0.5, Number.MAX_SAFE_INTEGER + 1])('treats invalid discovered capacity %s as unknown', async capacity => {
+    ollamaDiscovery(['llama3'], capacity);
+    expect((await getContextWindowInfo()).contextLength).toBeUndefined();
+    expect(fetchBoundary).toHaveBeenCalledTimes(2);
   });
 
-  it('returns context length from settings store when available', async () => {
-    mockGetState.mockReturnValue({
-      llmProvider: 'lmstudio',
-      llmServerUrl: 'http://localhost:1234',
-      llmModel: 'llama3',
-      llmModelContextLength: 16244,
+  it('returns the cached capacity without contacting the provider', async () => {
+    setTestContext({ provider: 'lmstudio', modelId: 'llama3', contextLength: 16244 });
+    await expect(getContextWindowInfo()).resolves.toEqual({
+      contextLength: 16244, source: 'settings_cache', provider: 'lmstudio', modelId: 'llama3',
     });
-
-    const result = await getContextWindowInfo();
-
-    expect(result).toEqual({
-      contextLength: 16244,
-      source: 'settings_cache',
-      provider: 'lmstudio',
-      modelId: 'llama3',
-    });
-    // Should NOT call listModels when store has a value
-    expect(mockListModels).not.toHaveBeenCalled();
+    expect(fetchBoundary).not.toHaveBeenCalled();
   });
 
-  it('falls back to listModels when store value is null', async () => {
-    mockGetState.mockReturnValue({
-      llmProvider: 'ollama',
-      llmServerUrl: 'http://localhost:11434',
-      llmModel: 'llama3',
-      llmModelContextLength: null,
+  it.each([null, 0])('discovers the selected model from Ollama when cache is %s and does not write the cache', async cached => {
+    useSettingsStore.setState({ llmModelContextLength: cached });
+    ollamaDiscovery(['other-model', 'llama3'], 8192);
+    await expect(getContextWindowInfo()).resolves.toEqual({
+      contextLength: 8192, source: 'listModels_fallback', provider: 'ollama', modelId: 'llama3',
     });
-
-    const modelInfo: ModelInfo = { id: 'llama3', contextLength: 8192 };
-    mockListModels.mockResolvedValue([modelInfo]);
-
-    const result = await getContextWindowInfo();
-
-    expect(result).toEqual({
-      contextLength: 8192,
-      source: 'listModels_fallback',
-      provider: 'ollama',
-      modelId: 'llama3',
-    });
-    expect(mockListModels).toHaveBeenCalledWith('http://localhost:11434', 'llama3');
+    expect(fetchBoundary.mock.calls.map(([url]) => String(url))).toEqual([
+      'http://localhost:11434/api/tags', 'http://localhost:11434/api/show',
+    ]);
+    expect(useSettingsStore.getState().llmModelContextLength).toBe(cached);
   });
 
-  it('returns undefined contextLength when model not found in listModels', async () => {
-    mockGetState.mockReturnValue({
-      llmProvider: 'ollama',
-      llmServerUrl: 'http://localhost:11434',
-      llmModel: 'nonexistent',
-      llmModelContextLength: null,
-    });
-
-    mockListModels.mockResolvedValue([{ id: 'other-model', contextLength: 4096 }]);
-
-    const result = await getContextWindowInfo();
-
-    expect(result.contextLength).toBeUndefined();
-    expect(result.modelId).toBe('nonexistent');
+  it('does not use another model’s context or ask for details about a missing model', async () => {
+    ollamaDiscovery(['other-model'], 4096);
+    await expect(getContextWindowInfo()).resolves.toMatchObject({ contextLength: undefined, modelId: 'llama3' });
+    expect(fetchBoundary).toHaveBeenCalledTimes(1);
   });
 
-  it('returns undefined contextLength when no model configured', async () => {
-    mockGetState.mockReturnValue({
-      llmProvider: 'ollama',
-      llmServerUrl: 'http://localhost:11434',
-      llmModel: null,
-      llmModelContextLength: null,
-    });
-
-    mockListModels.mockResolvedValue([]);
-
-    const result = await getContextWindowInfo();
-
-    expect(result.contextLength).toBeUndefined();
-    expect(result.source).toBe('listModels_fallback');
+  it('returns unknown capacity when no model is configured or listed', async () => {
+    setTestContext({ provider: 'ollama', modelId: null });
+    ollamaDiscovery([]);
+    await expect(getContextWindowInfo()).resolves.toMatchObject({ contextLength: undefined, source: 'listModels_fallback' });
   });
 
-  it('does not write the settings store from the read path', async () => {
-    const mockSetModelContextLength = vi.fn();
-    mockGetState.mockReturnValue({
-      llmProvider: 'ollama',
-      llmServerUrl: 'http://localhost:11434',
-      llmModel: 'llama3',
-      llmModelContextLength: null,
-      setModelContextLength: mockSetModelContextLength,
-    });
-
-    mockListModels.mockResolvedValue([{ id: 'llama3', contextLength: 8192 }]);
-
-    await getContextWindowInfo();
-
-    // Read-only: the cache is written by model selection (settings UI), not by this lookup.
-    expect(mockSetModelContextLength).not.toHaveBeenCalled();
+  it('returns unknown capacity when the provider supplies no context field', async () => {
+    ollamaDiscovery(['llama3']);
+    await expect(getContextWindowInfo()).resolves.toMatchObject({ contextLength: undefined, source: 'listModels_fallback' });
   });
 
-  it('handles listModels failure gracefully', async () => {
-    mockGetState.mockReturnValue({
-      llmProvider: 'ollama',
-      llmServerUrl: 'http://localhost:11434',
-      llmModel: 'llama3',
-      llmModelContextLength: null,
-    });
-
-    mockListModels.mockRejectedValue(new Error('ECONNREFUSED'));
-
-    const result = await getContextWindowInfo();
-
-    expect(result.contextLength).toBeUndefined();
-    expect(result.source).toBe('listModels_fallback');
+  it('returns unknown capacity on a connection failure', async () => {
+    fetchBoundary.mockRejectedValue(new TypeError('ECONNREFUSED'));
+    await expect(getContextWindowInfo()).resolves.toMatchObject({ contextLength: undefined, source: 'listModels_fallback' });
+    expect(fetchBoundary).toHaveBeenCalledTimes(1);
   });
 
-  it('accepts explicit overrides for server-side usage', async () => {
-    mockGetState.mockReturnValue({
-      llmProvider: 'lmstudio',
-      llmServerUrl: 'http://localhost:1234',
-      llmModel: 'llama3',
-      llmModelContextLength: null,
-    });
-
-    mockListModels.mockResolvedValue([{ id: 'llama3', contextLength: 16244 }]);
-
-    const result = await getContextWindowInfo({
-      provider: 'lmstudio',
-      baseUrl: 'http://custom:1234',
-      model: 'llama3',
-    });
-
-    expect(mockListModels).toHaveBeenCalledWith('http://custom:1234', 'llama3');
-    expect(result.contextLength).toBe(16244);
+  it('uses a supplied runtime and ignores the cached capacity of a different provider', async () => {
+    setTestContext({ provider: 'ollama', modelId: 'llama3', contextLength: 8192 });
+    fetchBoundary.mockResolvedValue(Response.json({ models: [{
+      key: 'llama3', loaded_instances: [{ config: { context_length: 16244 } }],
+    }] }));
+    await expect(getContextWindowInfo({ provider: 'lmstudio', baseUrl: 'http://custom:1234', model: 'llama3' }))
+      .resolves.toMatchObject({ contextLength: 16244, source: 'listModels_fallback' });
+    expect(fetchBoundary.mock.calls.map(([url]) => String(url))).toEqual(['http://custom:1234/api/v1/models']);
+    expect(useSettingsStore.getState().llmModelContextLength).toBe(8192);
   });
 
-  it('falls through to listModels when cached value is 0', async () => {
-    mockGetState.mockReturnValue({
-      llmProvider: 'ollama',
-      llmServerUrl: 'http://localhost:11434',
-      llmModel: 'llama3',
-      llmModelContextLength: 0,
-    });
-
-    mockListModels.mockResolvedValue([{ id: 'llama3', contextLength: 8192 }]);
-
-    const result = await getContextWindowInfo();
-
-    // 0 is not a valid context length — should fall through to listModels
-    expect(mockListModels).toHaveBeenCalledWith('http://localhost:11434', 'llama3');
-    expect(result.contextLength).toBe(8192);
-    expect(result.source).toBe('listModels_fallback');
-  });
-
-  it('returns undefined when model found but has no contextLength', async () => {
-    mockGetState.mockReturnValue({
-      llmProvider: 'ollama',
-      llmServerUrl: 'http://localhost:11434',
-      llmModel: 'llama3',
-      llmModelContextLength: null,
-    });
-
-    mockListModels.mockResolvedValue([{ id: 'llama3' }]);
-
-    const result = await getContextWindowInfo();
-
-    expect(result.contextLength).toBeUndefined();
-    expect(result.source).toBe('listModels_fallback');
-  });
-
-  it('re-reads store on each call', async () => {
-    mockGetState
-      .mockReturnValueOnce({
-        llmProvider: 'lmstudio',
-        llmServerUrl: 'http://localhost:1234',
-        llmModel: 'llama3',
-        llmModelContextLength: 8192,
-      })
-      .mockReturnValueOnce({
-        llmProvider: 'lmstudio',
-        llmServerUrl: 'http://localhost:1234',
-        llmModel: 'llama3',
-        llmModelContextLength: 16244,
-      });
-
-    const result1 = await getContextWindowInfo();
-    const result2 = await getContextWindowInfo();
-
-    expect(result1.contextLength).toBe(8192);
-    expect(result2.contextLength).toBe(16244);
-    expect(mockGetState).toHaveBeenCalledTimes(2);
+  it('re-reads the real store on each call', async () => {
+    setTestContext({ contextLength: 8192 });
+    expect((await getContextWindowInfo()).contextLength).toBe(8192);
+    useSettingsStore.setState({ llmModelContextLength: 16244 });
+    expect((await getContextWindowInfo()).contextLength).toBe(16244);
+    expect(fetchBoundary).not.toHaveBeenCalled();
   });
 });
 
@@ -226,14 +107,10 @@ describe('calculateMaxOutputTokens', () => {
     expect(calculateMaxOutputTokens(undefined, 'test prompt')).toBeUndefined();
   });
 
-  it('calculates budget: output is a fraction of the room left after input', () => {
-    // Ratio buffers: output = floor((window − buffered input) / (1 + OUTPUT_BUFFER_RATIO)).
-    // 16000 window, 1000-char stage prompt (~435 tokens) → ~14000 output regardless of the
-    // exact system-prompt size, because the buffer is fractional rather than a flat subtract.
+  it('returns available room after buffered input, without reducing the generation cap again', () => {
     const stagePrompt = 'a'.repeat(1000);
     const result = calculateMaxOutputTokens(16000, stagePrompt);
-    expect(result).toBeGreaterThan(13500);
-    expect(result).toBeLessThan(14500);
+    expect(result).toBe(16000 - Math.ceil(1000 / 2.3 * 1.10));
   });
 
   it('returns 0 (overflow) when the full input meets the window', () => {
@@ -259,14 +136,11 @@ describe('calculateMaxOutputTokens', () => {
     expect(resultShort!).toBeGreaterThan(resultLong!);
   });
 
-  it('output grows slower than the window (ratio buffer, not a flat subtract)', () => {
-    // Same prompt, two windows. A FLAT output buffer subtracts a constant, so output grows
-    // 1:1 with the window (Δout = Δwindow = 8000). A RATIO buffer holds back a fraction of
-    // the room, so output grows slower (Δout = 8000 / 1.1 ≈ 7273).
+  it('additional context becomes available generation room for the same input', () => {
     const prompt = 'a'.repeat(1000);
     const outSmall = calculateMaxOutputTokens(8000, prompt)!;
     const outLarge = calculateMaxOutputTokens(16000, prompt)!;
-    expect(outLarge - outSmall).toBeLessThan(8000);
+    expect(outLarge - outSmall).toBe(8000);
   });
 
   it('never returns a negative number (the output buffer is a fraction of the room)', () => {
@@ -381,21 +255,17 @@ describe('budget stability across context sizes', () => {
   });
 });
 
-describe('fitsSingleShot (Q4)', () => {
-  it('true when buffered overhead + input + output fit the window', () => {
-    // 1000 overhead + 5000 input + 8000 output; buffers 1.1x each →
-    // 1100 + 5500 + 8800 = 15400 ≤ 16384.
-    expect(fitsSingleShot(16384, 1000, 5000, 8000)).toBe(true);
-  });
-
-  it('false when the buffered sum exceeds the window', () => {
-    // 1000 + 5000 + 10000 → 1100 + 5500 + 11000 = 17600 > 16384.
-    expect(fitsSingleShot(16384, 1000, 5000, 10000)).toBe(false);
-  });
-
-  it('boundary: equality passes (≤, not <)', () => {
-    // Buffered sum exactly at the window: 1100 + 5500 + 9784 = 16384.
-    expect(fitsSingleShot(16384, 1000, 5000, 9784 / 1.1)).toBe(true);
+describe('complete request admission', () => {
+  // 13,800 characters at 2.3 chars/token plus 10% need 6,600 tokens.
+  // One estimated 8,000-token response plus 15% needs another 9,200.
+  it.each([15799, 15800, 15801])('checks both message roles and response at %i tokens', contextLimit => {
+    const result = estimateRequestBudget({
+      contextLimit, messages: [{ role: 'system', content: 's'.repeat(2300) }, { role: 'user', content: 'u'.repeat(11500) }],
+      output: { kind: 'records', records: 1, sourceCharacters: 11500, recordCharacters: 18400, envelopeCharacters: 0 },
+    });
+    expect(result.inputReserve).toBe(6600);
+    expect(result.outputReserve).toBe(9200);
+    expect(result.status).toBe(contextLimit < 15800 ? 'does-not-fit' : 'fits');
   });
 });
 

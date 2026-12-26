@@ -1,18 +1,154 @@
 import { describe, it, expect, afterEach } from 'vitest';
 import {
   createTransactionChunkPlan,
+  splitTransactionChunk,
   mergeChunkTransactions,
+  getMergeConflictFields,
+  validateNumberedTransactions,
   getDroppedTransactionCount,
 } from '@/lib/parsers/transactionChunking';
-import { calculateMaxOutputTokens, estimateTokens, getOutputTokensPerInputLine } from '@/lib/llm/contextWindow';
-import { useSettingsStore, calibrationKey } from '@/lib/store/settingsStore';
+import { calculateMaxOutputTokens, estimateRequestBudget, transactionOutputDemand } from '@/lib/llm/contextWindow';
+import { useSettingsStore } from '@/lib/store/settingsStore';
 import { EXTRACTION_SYSTEM_PROMPT } from '@/lib/llm/prompts';
 import { buildTransactionsPrompt } from '@/lib/parsers/extractTransactions';
 import { formatCreditCardTransactionInput } from '@/lib/parsers/lineNumbering';
 import type { StatementTableInfo } from '@/lib/parsers/extraction/extractionTypes';
 import type { ExtractedTransaction } from '@/types/extractedTransaction';
+import { identifyStatementDateOrder } from '@/lib/parsers/dateParser';
+import { createSequentialRowCounter, selectSequentialRequest, sequentialRange } from '@/lib/parsers/sequentialTransactionChunking';
+import type { TransactionChunk } from '@/lib/parsers/transactionChunking';
 
-const CHUNK_OVERLAP_LINE_COUNT = 12;
+const CHUNK_OVERLAP_LINE_COUNT = 5;
+
+describe('sequential candidate', () => {
+  it('counts dated starts outside geometry coverage and deduplicates geometry row indexes', () => {
+    const lines = ['Date||Description', '15/07/2025||SHOP', 'memo dated 16/07/2025', '17/07/2025||SHOP',
+      'Other table', '18/07/2025||OTHER SHOP', '19/07/2025||ANOTHER SHOP', 'Footer'];
+    const count = createSequentialRowCounter(lines, [{ headerLineIndex: 0, dataRowLineIndexes: [1, 3, 3], columns: [] }]);
+    expect(count(0, 7)).toBe(4);
+    expect(count(4, 7)).toBe(2);
+    expect(count(4, 4)).toBe(1);
+  });
+
+  it('keeps headroom, preserves numbered overlap and refuses a non-advancing split', () => {
+    const lines = Array.from({ length: 20 }, (_, i) => `${i + 1}||SHOP`);
+    const prepare = (tokensPerLine: number) => (range: TransactionChunk) => ({
+      budget: estimateRequestBudget({ contextLimit: 1000, messages: [{ role: 'user', content: range.text }],
+        output: { kind: 'fixed', tokens: range.lineCount * tokensPerLine } }),
+    });
+    const first = selectSequentialRequest(lines, sequentialRange(lines, 0, 19, 0), prepare(100));
+    expect(first?.range.endLine).toBe(7);
+    const remaining = sequentialRange(lines, 3, 19, 1);
+    const next = selectSequentialRequest(lines, remaining, prepare(100));
+    expect(next?.range.text.split('\n').slice(0, 5)).toEqual(first?.range.text.split('\n').slice(-5));
+    expect(selectSequentialRequest(lines, remaining, prepare(150))?.preferred).toBe(false);
+    expect(selectSequentialRequest(lines, remaining, prepare(170))).toBeNull();
+  });
+
+  it('uses the largest admitted range only when the experimental fallback is enabled', () => {
+    const lines = Array.from({ length: 20 }, () => 'x');
+    const pending = sequentialRange(lines, 0, 19, 0);
+    const prepare = (range: TransactionChunk) => ({
+      budget: estimateRequestBudget({
+        contextLimit: 1000,
+        messages: [{ role: 'user', content: range.text }],
+        output: { kind: 'fixed', tokens: range.lineCount > 14 ? 1000 : 920 },
+      }),
+    });
+    expect(selectSequentialRequest(lines, pending, prepare)).toMatchObject({
+      range: { endLine: 5 }, selection: 'minimum-progress',
+    });
+    const selected = selectSequentialRequest(lines, pending, prepare, Infinity, true);
+    expect(selected).toMatchObject({
+      range: { endLine: 13 }, selection: 'largest-fitting-fallback',
+      request: { budget: { status: 'fits', outputReserve: 920 } },
+    });
+    const remainder = sequentialRange(lines, 14 - CHUNK_OVERLAP_LINE_COUNT, 19, 1);
+    expect(remainder.startLine).toBe(9);
+    expect(selectSequentialRequest(lines, pending, prepare, 910, true)).toMatchObject({
+      range: { endLine: 5 }, selection: 'minimum-progress',
+    });
+  });
+
+  it('continues looking for a preferred endpoint after a larger range fits without headroom', () => {
+    const lines = Array.from({ length: 20 }, () => 'x');
+    const pending = sequentialRange(lines, 0, 19, 0);
+    const prepare = (range: TransactionChunk) => ({
+      budget: estimateRequestBudget({
+        contextLimit: 1000,
+        messages: [{ role: 'user', content: range.text }],
+        output: { kind: 'fixed', tokens: range.lineCount === 11 ? 800 : 920 },
+      }),
+    });
+    expect(selectSequentialRequest(lines, pending, prepare, Infinity, true)).toMatchObject({
+      range: { endLine: 10 }, selection: 'preferred',
+    });
+  });
+});
+
+it('recovery keeps five numbered lines in both children and retains a wrapped boundary purchase', () => {
+  const lines = Array.from({ length: 77 }, (_, index) => `${index + 1}||`);
+  lines[37] += '15/07/2025||SHOP';
+  lines[38] += 'Continuation';
+  lines[39] += '518.00';
+  const parent = createTransactionChunkPlan(lines.join('\n')).chunks[0];
+  const children = splitTransactionChunk(parent);
+  expect(children?.map(({ startLine, endLine }) => [startLine, endLine])).toEqual([[0, 40], [36, 76]]);
+  expect(children?.map(child => child.text.includes(lines.slice(37, 40).join('\n')))).toEqual([true, true]);
+  expect(splitTransactionChunk(createTransactionChunkPlan(lines.slice(0, 24).join('\n')).chunks[0])).toBeNull();
+});
+
+describe('numbered candidate acceptance', () => {
+  const row: ExtractedTransaction = { sourceLine: 105, date: '2025-07-27', description: 'SPACESHIP.COM* 8GVSOX',
+    amount: 2693.29, type: 'debit', localCurrency: 'INR', originalCurrency: 'USD', originalAmount: 31.08,
+    isInternationalTransaction: true, confidence: 0.5 };
+  const eligible = new Set([101, 102, 103, 104, 105]);
+  it('ignores the empty domestic original-charge placeholder but still reports billed changes', () => {
+    const missing = { ...row, isInternationalTransaction: false, originalCurrency: undefined, originalAmount: undefined };
+    const placeholder = { ...missing, originalCurrency: '', originalAmount: 0 };
+    expect(getMergeConflictFields(missing, placeholder)).toEqual([]);
+    expect(getMergeConflictFields(missing, { ...placeholder, amount: 518 })).toEqual(['amount']);
+  });
+
+  it('reports a currency-backed zero, a nonzero amount or an international-status disagreement', () => {
+    const missing = { ...row, isInternationalTransaction: false, originalCurrency: undefined, originalAmount: undefined };
+    expect(getMergeConflictFields(missing, { ...missing, originalCurrency: 'USD', originalAmount: 0 }))
+      .toEqual(['originalCurrency', 'originalAmount']);
+    expect(getMergeConflictFields(missing, { ...missing, originalAmount: 31.08 })).toEqual(['originalAmount']);
+    expect(getMergeConflictFields(missing, { ...row, originalAmount: 0 }))
+      .toEqual(['isInternationalTransaction', 'originalCurrency', 'originalAmount']);
+  });
+  it.each([undefined, 0, -1, 1.5, NaN, Infinity, 91, 106])('rejects invalid or unsupplied reference %s', sourceLine => {
+    expect(validateNumberedTransactions([{ ...row, sourceLine }], eligible)[0]).toContain('sourceLine must identify');
+  });
+  it('rejects repeated references within one response even if values match', () => {
+    expect(validateNumberedTransactions([row, { ...row }], eligible)[0]).toContain('occurs more than once');
+  });
+  it.each([
+    { amount: 31.08 }, { date: '2025-07-26' }, { type: 'credit' as const }, { description: 'Different purchase' },
+    { localCurrency: 'USD' }, { originalAmount: undefined }, { originalCurrency: undefined },
+    { isInternationalTransaction: false }, { balance: 10 },
+  ])('does not reject a valid reference based on a changed model reading: %j', change => {
+    expect(validateNumberedTransactions([{ ...row, ...change, confidence: 1 }], eligible)).toEqual([]);
+  });
+  it('restores prior same-line collapse while preserving distinct source rows', () => {
+    const same = { ...row, description: ' spaceship.com*   8GVSOX ', localCurrency: 'inr', confidence: 1 };
+    expect(validateNumberedTransactions([same], eligible)).toEqual([]);
+    const other = { ...row, sourceLine: 104 };
+    expect(validateNumberedTransactions([other], eligible)).toEqual([]);
+    const merged = mergeChunkTransactions([row, same, other], 'numbered');
+    expect(merged.transactions).toEqual([same, other]);
+    expect(merged.transactions[0]).toBe(same);
+    expect(merged.duplicatesRemoved).toBe(1);
+    expect(row.confidence).toBe(0.5);
+  });
+  it('still refuses unlinked rows but no longer throws on a model disagreement', () => {
+    expect(() => mergeChunkTransactions([{ ...row, sourceLine: undefined }], 'numbered')).toThrow('valid sourceLine');
+    const changed = { ...row, amount: 31.08, confidence: 1 };
+    // Rollback behavior only: this does not establish that 31.08 is correct.
+    expect(mergeChunkTransactions([row, changed], 'numbered').transactions).toEqual([changed]);
+  });
+});
 
 function makeLines(count: number, lineContent = 'line'): string {
   return Array.from({ length: count }, (_, i) => `${lineContent} ${i}`).join('\n');
@@ -26,6 +162,22 @@ function makeTx(
 }
 
 describe('createTransactionChunkPlan', () => {
+  it.each(['bank', 'credit_card'] as const)('budgets the actual %s statement-wide date guidance', type => {
+    const source = Array.from({ length: 120 }, (_, i) =>
+      `${i === 119 ? '15/07/2025' : '04/07/2025'}||Merchant ${i} with a long description||100.00`).join('\n');
+    const evidence = identifyStatementDateOrder(source);
+    const input = type === 'credit_card' ? formatCreditCardTransactionInput(source) : source;
+    const overhead = `${EXTRACTION_SYSTEM_PROMPT}\n\n${buildTransactionsPrompt('', type, null, evidence)}`;
+    const legacyOverhead = `${EXTRACTION_SYSTEM_PROMPT}\n\n${buildTransactionsPrompt('', type)}`;
+    expect(overhead.length).toBeGreaterThan(legacyOverhead.length);
+    const plan = createTransactionChunkPlan(input, 16384, overhead, 120);
+    expect(plan.chunkingUsed).toBe(true);
+    for (const chunk of plan.chunks) {
+      const prompt = buildTransactionsPrompt(chunk.text, type, null, evidence);
+      expect(prompt).toContain('"15/07/2025" means 2025-07-15');
+      expect(calculateMaxOutputTokens(16384, `${EXTRACTION_SYSTEM_PROMPT}\n\n${prompt}`)).toBeGreaterThan(0);
+    }
+  });
   it('budgets indexed CC cells and an injected indexed header before sending chunks', () => {
     const headers = [['Date', 'Description', 'Amount'], ['Date', '', 'Description', 'Amount']];
     const source = [headers[0].join('||'), ...Array.from({ length: 40 }, (_, i) =>
@@ -39,7 +191,7 @@ describe('createTransactionChunkPlan', () => {
     }));
     const input = formatCreditCardTransactionInput(source, tables);
     const overhead = `${EXTRACTION_SYSTEM_PROMPT}\n\n${buildTransactionsPrompt('', 'credit_card')}`;
-    const plan = createTransactionChunkPlan(input, 8192, overhead, 80);
+    const plan = createTransactionChunkPlan(input, 16384, overhead, 80);
     expect(plan.chunkingUsed).toBe(true);
     expect(plan.normalizedTextLength).toBe(input.length);
     expect(input.length).toBeGreaterThan(source.length);
@@ -47,9 +199,13 @@ describe('createTransactionChunkPlan', () => {
     for (const chunk of plan.chunks) {
       const text = chunk.startLine === 0 ? chunk.text : header + '\n' + chunk.text;
       const request = `${EXTRACTION_SYSTEM_PROMPT}\n\n${buildTransactionsPrompt(text, 'credit_card')}`;
-      expect(calculateMaxOutputTokens(8192, request)).toBeGreaterThan(0);
-      expect(chunk.text).toContain('[3] "Merchant');
+      expect(calculateMaxOutputTokens(16384, request)).toBeGreaterThan(0);
+      // A section may contain only headings; every actual row must retain its
+      // indexed cells. Source coverage is checked independently below.
+      for (const line of chunk.text.split('\n').filter(line => line.includes('Merchant'))) expect(line).toContain('[');
     }
+    const covered = new Set(plan.chunks.flatMap(chunk => Array.from({ length: chunk.lineCount }, (_, index) => chunk.startLine + index)));
+    expect(covered.size).toBe(input.split('\n').length);
   });
 
   it('returns single-shot when below both thresholds', () => {
@@ -113,7 +269,7 @@ describe('createTransactionChunkPlan', () => {
     expect(plan.chunks).toHaveLength(2);
     expect(plan.chunks[0].startLine).toBe(0);
     expect(plan.chunks[0].endLine).toBe(179);
-    expect(plan.chunks[1].startLine).toBe(168);
+    expect(plan.chunks[1].startLine).toBe(175);
     expect(plan.chunks[1].endLine).toBe(299);
   });
 
@@ -140,7 +296,7 @@ describe('createTransactionChunkPlan', () => {
     }
   });
 
-  it('consecutive chunks overlap by 12 lines', () => {
+  it('consecutive chunks overlap by five lines', () => {
     const text = makeLines(400);
     const plan = createTransactionChunkPlan(text);
 
@@ -203,7 +359,7 @@ describe('createTransactionChunkPlan', () => {
   it('produces minimal second chunk for 181 lines with char threshold', () => {
     // 181 lines with long-enough lines to exceed 12000 chars triggers chunking
     // 180 lines = exactly 1 chunk. 181 lines = 2 chunks:
-    // chunk 0: [0..179], chunk 1: [168..180] (12-line overlap + 13 new lines)
+    // chunk 0: [0..179], chunk 1: [175..180] (five shared lines and one new line)
     const text = makeLines(181, 'x'.repeat(80)); // 181 * ~85 chars = ~15385 > 12000
     const plan = createTransactionChunkPlan(text);
 
@@ -211,9 +367,9 @@ describe('createTransactionChunkPlan', () => {
     expect(plan.chunks).toHaveLength(2);
     expect(plan.chunks[0].startLine).toBe(0);
     expect(plan.chunks[0].endLine).toBe(179);
-    expect(plan.chunks[1].startLine).toBe(168);
+    expect(plan.chunks[1].startLine).toBe(175);
     expect(plan.chunks[1].endLine).toBe(180);
-    expect(plan.chunks[1].lineCount).toBe(13); // 181 - 168 = 13
+    expect(plan.chunks[1].lineCount).toBe(6);
   });
 
   it('assigns correct index values to each chunk', () => {
@@ -287,9 +443,10 @@ describe('createTransactionChunkPlan', () => {
         '2026-03-15 AMAZON SELLER SERVICES BANGALORE INR 2,499.00 DR Shopping ##'.padEnd(126, '.');
       const text = Array.from({ length: 600 }, () => longLine).join('\n');
 
-      // Windows large enough to fit the CC prompt overhead (~4.2K tokens); 4096 cannot (see the
-      // model-too-small test below) so it is excluded from the guard-invariant matrix.
-      for (const ctx of [8192, 16384, 32768]) {
+      // This 8K credit-card request can fit the prompt but cannot carry five
+      // shared lines and still advance. Report that separately from a valid plan.
+      expect(createTransactionChunkPlan(text, 8192, overhead('credit_card')).overlapBudgetInsufficient).toBe(true);
+      for (const ctx of [16384, 32768]) {
         for (const type of ['credit_card', 'bank'] as const) {
           const plan = createTransactionChunkPlan(text, ctx, overhead(type));
           // Sanity: text this large must trigger chunking for any finite window.
@@ -303,15 +460,15 @@ describe('createTransactionChunkPlan', () => {
       }
     });
 
-    it('when the window is too small for the CC prompt overhead, the guard rejects even empty input', () => {
-      // CC transactions overhead (~4.2K tokens) exceeds a 4096-token window: this is a genuine
-      // model-too-small failure, NOT a chunker bug — no split can make a 4.2K-template fit a 4K
-      // window. The guard returns 0 on empty raw text, and the plan emits a single best-effort chunk.
-      expect(guardBudget('', 'credit_card', 4096)).toBe(0);
-      const plan = createTransactionChunkPlan('x'.repeat(600), 4096, overhead('credit_card'));
-      expect(plan.chunkingUsed).toBe(false); // maxChars <= 0 → single best-effort chunk
-      // Bank overhead is smaller, so 4096 still leaves room — different pass, different outcome.
-      expect(guardBudget('', 'bank', 4096)).toBeGreaterThan(0);
+    it('rejects empty input when either production prompt alone exceeds a tiny model window', () => {
+      // Both prompts have grown. A historical assumption that Bank fits in 4096
+      // is not a contract; splitting cannot make either template fit 512 tokens.
+      for (const type of ['credit_card', 'bank'] as const) {
+        expect(guardBudget('', type, 512)).toBe(0);
+        const plan = createTransactionChunkPlan('x'.repeat(600), 512, overhead(type));
+        expect(plan.chunkingUsed).toBe(false);
+        expect(plan.chunks.map(chunk => chunk.text)).toEqual(['x'.repeat(600)]);
+      }
     });
 
     it('regression: CC pass at 16K that previously hard-failed now chunks and passes the guard', () => {
@@ -608,21 +765,17 @@ describe('getDroppedTransactionCount', () => {
   });
 });
 
-describe('createTransactionChunkPlan calibrated output budget', () => {
+describe('createTransactionChunkPlan output budget', () => {
   afterEach(() => {
     useSettingsStore.setState({
       llmModel: null,
-      calibrationByModel: {},
     });
   });
 
-  it('reserves output room that covers the calibrated per-line output cost', () => {
+  it('reserves output room for each planned transaction range', () => {
     useSettingsStore.setState({
       llmProvider: 'ollama',
       llmModel: 'qwen3-4b',
-      calibrationByModel: {
-        [calibrationKey('ollama', 'qwen3-4b')!]: { inputCharsPerToken: 2.3, outputTokensPerInputLine: 98 },
-      },
     });
     // Many lines, each short, so chunking actually splits.
     const lines = Array.from({ length: 2000 }, (_, i) => `01 MAR MERCHANT ${i} 100.00 DR`);
@@ -632,59 +785,54 @@ describe('createTransactionChunkPlan calibrated output budget', () => {
     const plan = createTransactionChunkPlan(text, 16384, overhead);
     expect(plan.chunkingUsed).toBe(true);
     expect(plan.chunks.length).toBeGreaterThan(1);
-    // The linear-coupled invariant the chunker honors via calculateMaxItems: each chunk's
-    // input (overhead + chunk text) PLUS its reserved output (lineCount * calibrated
-    // output/line) must fit the window. This is the real guard — not output alone. Under the
-    // old OUTPUT_TOKENS_PER_LINE=5 the chunker would pack ~465 lines/chunk and this sum would
-    // blow past the window (~59K), failing here; the calibrated 98 keeps it under.
-    for (const c of plan.chunks) {
-      const input = estimateTokens(`${overhead}\n${c.text}`);
-      const output = c.lineCount * getOutputTokensPerInputLine();
-      expect(input + output).toBeLessThan(16384);
+    for (const chunk of plan.chunks) {
+      const decision = estimateRequestBudget({ contextLimit: 16384,
+        messages: [{ role: 'user', content: overhead + chunk.text }],
+        output: transactionOutputDemand(chunk.text, chunk.lineCount) });
+      expect(decision.status).toBe('fits');
+      expect(decision.outputReserve).toBeGreaterThan(5 * chunk.lineCount);
+      expect(decision.inputReserve + decision.outputReserve).toBeLessThanOrEqual(16384);
     }
   });
 
-  it('falls back to DEFAULT_OUTPUT_TOKENS_PER_LINE (not 5) when uncached', () => {
-    // With no calibration, output/line is 90, not the old 5 → chunks are far smaller than the
-    // broken path would have produced.
+  it('keeps large statements in manageable ranges without prior measurements', () => {
     const lines = Array.from({ length: 2000 }, (_, i) => `01 MAR MERCHANT ${i} 100.00 DR`);
     const text = lines.join('\n');
     const overhead = 'X'.repeat(16000);
     const plan = createTransactionChunkPlan(text, 16384, overhead);
     expect(plan.chunkingUsed).toBe(true);
-    // The old OUTPUT_TOKENS_PER_LINE=5 would allow ~465 lines/chunk; 90 allows far fewer.
     const maxLinesPerChunk = Math.max(...plan.chunks.map(c => c.lineCount));
     expect(maxLinesPerChunk).toBeLessThan(200);
   });
 
-  it('goes single-shot on a row budget where the per-line reserve would chunk', () => {
+  it('uses compatible record measurements rather than legacy global probe values', () => {
     useSettingsStore.setState({
       llmProvider: 'ollama',
       llmModel: 'qwen3-4b',
-      calibrationByModel: {
-        [calibrationKey('ollama', 'qwen3-4b')!]: { inputCharsPerToken: 2.3, outputTokensPerInputLine: 50 },
-      },
     });
-    // 241 lines × ~45 chars: 39 transaction rows, 201 non-transaction lines.
     const rows = Array.from({ length: 39 }, (_, i) => `01 MAR MERCHANT ${i} 100.00 DR`);
     const prose = Array.from({ length: 201 }, (_, i) => `narration line ${i} with summary context text`);
     const text = ['header line', ...rows, ...prose].join('\n');
-    const overhead = 'X'.repeat(16000); // ~4174 tokens at 2.3 — CC-scale.
-    // Per-line reserve: (45/2.3 × 1.1) + (50 × 1.1) ≈ 76.8/line; budget ≈
-    // (16384 − 4591)/76.8 ≈ 153 lines < 241 → per-line would chunk.
-    // Per-row: 4591 + (241×45/2.3×1.1 ≈ 5185) + (39×50×1.1 = 2145) ≈ 11921 → fits.
-    const plan = createTransactionChunkPlan(text, 16384, overhead, 39);
+    // Only the 39 dated purchases produce records. Header and narration
+    // still consume input space. Compare with the cold estimate below.
+    const overhead = 'X'.repeat(16000);
+    const plan = createTransactionChunkPlan(text, 16384, overhead, 39, (source) => estimateRequestBudget({
+      contextLimit: 16384,
+      context: { identity: { provider: 'ollama', baseUrl: 'http://localhost:11434', model: 'qwen3-4b', task: 'bank_transactions' },
+        profile: { inputs: [{ characters: 2300, tokens: 1000 }], outputs: [{ tokens: 50, records: 1, sourceCharacters: 1000 }] } },
+      messages: [{ role: 'system', content: overhead }, { role: 'user', content: source }],
+      output: transactionOutputDemand(source, source.split('\n').filter(line => line.includes('MERCHANT')).length),
+    }));
     expect(plan.chunkingUsed).toBe(false);
     expect(plan.chunkTriggerReason).toBe('single_shot');
+    expect(estimateRequestBudget({ contextLimit: 16384, messages: [{ role: 'user', content: overhead + text }],
+      output: transactionOutputDemand(text, 39) }).status).toBe('does-not-fit');
   });
 
   it('still chunks when even the row budget overflows', () => {
     useSettingsStore.setState({
       llmProvider: 'ollama',
       llmModel: 'qwen3-4b',
-      calibrationByModel: {
-        [calibrationKey('ollama', 'qwen3-4b')!]: { inputCharsPerToken: 2.3, outputTokensPerInputLine: 50 },
-      },
     });
     const plan = createTransactionChunkPlan(makeLines(241), 16384, 'X'.repeat(16000), 300);
     expect(plan.chunkingUsed).toBe(true);
@@ -695,9 +843,6 @@ describe('createTransactionChunkPlan calibrated output budget', () => {
     useSettingsStore.setState({
       llmProvider: 'ollama',
       llmModel: 'qwen3-4b',
-      calibrationByModel: {
-        [calibrationKey('ollama', 'qwen3-4b')!]: { inputCharsPerToken: 2.3, outputTokensPerInputLine: 50 },
-      },
     });
     const rows = Array.from({ length: 39 }, (_, i) => `01 MAR MERCHANT ${i} 100.00 DR`);
     const prose = Array.from({ length: 201 }, (_, i) => `narration line ${i} with summary context text`);
@@ -774,7 +919,7 @@ describe('createTransactionChunkPlan — header injection reserve', () => {
     // The header injected after sizing is the longest line of the statement (worst
     // case — the injected line always comes from this text). The reserve exists so
     // that chunk + injected line never trips the pre-flight guard.
-    for (const ctx of [8192, 16384, 32768]) {
+    for (const ctx of [16384, 32768]) {
       for (const type of ['credit_card', 'bank'] as const) {
         const plan = createTransactionChunkPlan(text, ctx, overhead(type));
         expect(plan.chunkingUsed, `ctx=${ctx}`).toBe(true);

@@ -1,6 +1,8 @@
 import type { LLMProvider, FailureKind } from './types';
+import type { JSONSchema } from './types';
+import { LLMError } from './types';
 import { getClient } from './index';
-import { useSettingsStore, calibrationKey } from '@/lib/store/settingsStore';
+import { getLlmRuntime, sameLlmRuntime, useSettingsStore } from '@/lib/store/settingsStore';
 
 export interface ContextWindowInfo {
   /**
@@ -33,51 +35,235 @@ export interface ContextWindowOverrides {
 // is a huge pad on a small prompt and a tiny one on a large one. Each buffer is therefore
 // a fraction of what it guards, not a fixed number.
 // Input buffer: a fraction of the input estimate itself.
-const INPUT_BUFFER_RATIO = 0.10;
-// Output buffer: a fraction of the output room left after input. Being a fraction of the
-// room, it can never exceed it — so the returned budget is structurally non-negative.
-const OUTPUT_BUFFER_RATIO = 0.10;
+const INPUT_PERCENT = 110;
+const INPUT_BUFFER_RATIO = (INPUT_PERCENT - 100) / 100;
+// Output buffer: a fraction of the predicted complete answer. Admission compares
+// that reserve with available room; the generation cap may use the remaining room.
+const OUTPUT_PERCENT = 115;
+const OUTPUT_BUFFER_RATIO = (OUTPUT_PERCENT - 100) / 100;
 
-/**
- * Chars-per-token ratio. Measured ~2.36 for bank-statement text against the
- * qwen3-4b tokenizer (calibrated in tests/live/tokenBudget.spec.ts:494-535).
- * 2.3 is slightly conservative (estimates a few more tokens than actual), which
- * is the safe direction — better to underestimate available budget than overestimate.
- * Single source of truth: imported by transactionChunking.ts and browserGenerator.ts.
- * Do not re-implement /4 elsewhere.
- */
-export const CHARS_PER_TOKEN = 2.3;
-
-/**
- * Fallback output cost per input line when no calibration is cached (probe never ran or
- * failed). Empirically measured ~90 for transaction JSON. This MUST be far larger than the
- * old hardcoded 5 — 5 was the truncation bug. Even the uncalibrated path must reserve enough
- * output room for the model to finish.
- */
-export const DEFAULT_OUTPUT_TOKENS_PER_LINE = 90;
-
-/**
- * Calibrated chars-per-token for INPUT text, read from the model's last calibration probe.
- * Falls back to CHARS_PER_TOKEN (2.3) when uncalibrated. Every input-side token estimate
- * (prompt sizing, chunker per-line input) reads this, so calibration is applied uniformly.
- */
-export function getInputCharsPerToken(): number {
-  const s = useSettingsStore.getState();
-  const key = calibrationKey(s.llmProvider, s.llmModel);
-  const cached = key ? s.calibrationByModel?.[key]?.inputCharsPerToken : undefined;
-  return cached !== undefined && cached > 0 ? cached : CHARS_PER_TOKEN;
+export interface BudgetIdentity extends ContextWindowOverrides {
+  readonly task: string;
+  readonly contract?: string;
+  readonly mode?: string;
 }
 
-/**
- * Calibrated output tokens the model emits per input line of statement text, read from the
- * last calibration probe. Folds in both the tokenizer rate and this model's JSON verbosity.
- * Falls back to DEFAULT_OUTPUT_TOKENS_PER_LINE when uncalibrated.
- */
-export function getOutputTokensPerInputLine(): number {
-  const s = useSettingsStore.getState();
-  const key = calibrationKey(s.llmProvider, s.llmModel);
-  const cached = key ? s.calibrationByModel?.[key]?.outputTokensPerInputLine : undefined;
-  return cached !== undefined && cached > 0 ? cached : DEFAULT_OUTPUT_TOKENS_PER_LINE;
+export interface BudgetProfile {
+  readonly inputs: readonly { characters: number; tokens: number }[];
+  readonly outputs: readonly { tokens: number; records: number; sourceCharacters: number }[];
+  readonly session?: { readonly id: string; readonly inputRatio?: number; readonly outputRate?: number; readonly outputDensity?: number };
+}
+
+export interface BudgetContext {
+  readonly identity: BudgetIdentity;
+  readonly profile?: BudgetProfile;
+  readonly sessionId?: string;
+}
+
+export type OutputDemand =
+  | { readonly kind: 'fixed'; readonly tokens: number }
+  | { readonly kind: 'schema'; readonly characters: number }
+  | { readonly kind: 'records'; readonly records: number; readonly sourceCharacters: number;
+      readonly recordCharacters: number; readonly envelopeCharacters: number };
+
+export interface BudgetRequest {
+  readonly context?: BudgetContext;
+  readonly contextLimit?: number;
+  readonly providerOutputLimit?: number;
+  readonly taskOutputCap?: number;
+  readonly messages: readonly TokenBudgetMessage[];
+  readonly output: OutputDemand;
+}
+
+export type BudgetDecision = {
+  readonly status: 'fits' | 'does-not-fit' | 'capacity-unknown';
+  readonly inputReserve: number;
+  readonly outputReserve: number;
+  readonly maxOutputTokens?: number;
+  readonly confidence: 'measured' | 'fallback';
+};
+
+const MAX_BUDGET_SAMPLES = 32;
+const positive = (value: number) => Number.isFinite(value) && value > 0;
+const nonnegative = (value: number) => Number.isFinite(value) && value >= 0;
+
+export function tokenBudgetKey(identity: BudgetIdentity): string {
+  return JSON.stringify([identity.provider, identity.baseUrl.trim().replace(/\/+$/, ''), identity.model,
+    identity.task, identity.contract ?? 'budget-v1', identity.mode ?? '[0,null]']);
+}
+
+/** Persistence boundary only. Pure budget operations take this snapshot explicitly. */
+export function getBudgetContext(runtime: ContextWindowOverrides, task: string, temperature = 0, topP?: number, sessionId?: string): BudgetContext {
+  const identity: BudgetIdentity = { ...runtime, task, mode: JSON.stringify([temperature, topP ?? null]) };
+  return { identity, profile: useSettingsStore.getState().tokenBudgetProfiles?.[tokenBudgetKey(identity)], sessionId };
+}
+
+function usableInputs(profile?: BudgetProfile): BudgetProfile['inputs'] {
+  return Array.isArray(profile?.inputs) ? profile.inputs.filter(sample => sample && Number.isSafeInteger(sample.characters) && positive(sample.characters) && Number.isSafeInteger(sample.tokens) && positive(sample.tokens)) : [];
+}
+
+function usableOutputs(profile?: BudgetProfile): BudgetProfile['outputs'] {
+  return Array.isArray(profile?.outputs) ? profile.outputs.filter(sample => sample && Number.isSafeInteger(sample.tokens) && positive(sample.tokens)
+    && Number.isSafeInteger(sample.records) && sample.records > 0 && Number.isSafeInteger(sample.sourceCharacters) && nonnegative(sample.sourceCharacters)) : [];
+}
+
+/** Pure observation: callers persist the returned numerical profile, never source text. */
+export function observeRequestUsage(input: {
+  readonly profile?: BudgetProfile;
+  readonly messages: readonly TokenBudgetMessage[];
+  readonly usage?: { promptTokens: number; completionTokens: number };
+  readonly finished: boolean;
+  readonly usable: boolean;
+  readonly records?: number;
+  readonly sourceCharacters?: number;
+  readonly sessionId?: string;
+}): BudgetProfile {
+  const inputs = [...usableInputs(input.profile)];
+  const outputs = [...usableOutputs(input.profile)];
+  const ratio = input.usage && measureInputCharsPerToken(input.messages, input.usage.promptTokens);
+  const previousSession = input.profile?.session;
+  let session = input.sessionId ? { ...(previousSession?.id === input.sessionId ? previousSession : {}), id: input.sessionId } : undefined;
+  if (session && ratio) session = { ...session, inputRatio: Math.min(ratio, session.inputRatio && positive(session.inputRatio) ? session.inputRatio : Infinity) };
+  if (ratio && input.usage) inputs.push({ characters: input.messages.reduce((sum, message) => sum + message.content.length, 0), tokens: input.usage.promptTokens });
+  if (input.finished && input.usable && input.usage && Number.isSafeInteger(input.usage.completionTokens)
+    && input.usage.completionTokens > 0 && input.records !== undefined && Number.isSafeInteger(input.records)
+    && input.records > 0 && input.sourceCharacters !== undefined && Number.isSafeInteger(input.sourceCharacters) && nonnegative(input.sourceCharacters)) {
+    outputs.push({ tokens: input.usage.completionTokens, records: input.records, sourceCharacters: input.sourceCharacters });
+    if (session) session = { ...session,
+      outputRate: Math.max(input.usage.completionTokens / input.records, session.outputRate && positive(session.outputRate) ? session.outputRate : 0),
+      outputDensity: Math.max(input.sourceCharacters > 0 ? input.usage.completionTokens / input.sourceCharacters : 0,
+        session.outputDensity && positive(session.outputDensity) ? session.outputDensity : 0) };
+  }
+  return { inputs: inputs.slice(-MAX_BUDGET_SAMPLES), outputs: outputs.slice(-MAX_BUDGET_SAMPLES), ...(session ? { session } : {}) };
+}
+
+/** Source content is used only for sizing, without assigning financial column roles. */
+export function transactionOutputDemand(source: string, records: number): OutputDemand {
+  const longest = source.split('\n').reduce((max, line) => line.split('||').reduce((length, cell) => Math.max(length, JSON.stringify(cell).length - 2), max), 0);
+  const record = { date: 'x'.repeat(10), sourceDateText: 'x'.repeat(160), description: 'x'.repeat(longest),
+    merchant: 'x'.repeat(longest), amount: 0, reasoning: 'x'.repeat(256), type: 'credit', localCurrency: 'XXX',
+    isInternationalTransaction: false, originalCurrency: 'XXX', originalAmount: 0, confidence: 0,
+    sourceLine: 0, balance: 0 };
+  return { kind: 'records', records, sourceCharacters: source.length,
+    recordCharacters: JSON.stringify(record).length + 5 * 23,
+    envelopeCharacters: JSON.stringify({ transactions: [], tableHeader: 'x'.repeat(longest), _debug: { totalCount: 0, droppedTransactions: [] } }).length };
+}
+
+/** A non-record extraction response still reserves its schema's names and values. */
+export function schemaOutputDemand(schema: JSONSchema): OutputDemand {
+  const shapeLength = (value: unknown, depth: number): number => {
+    if (!value || typeof value !== 'object' || Array.isArray(value) || depth > 8) return 4;
+    const entry = value as Record<string, unknown>;
+    if (Array.isArray(entry.enum) && entry.enum.length) return Math.max(...entry.enum.map(item => JSON.stringify(item)?.length ?? 4));
+    const type = Array.isArray(entry.type) ? entry.type.find(item => item !== 'null') : entry.type;
+    if (type === 'object' && entry.properties && typeof entry.properties === 'object' && !Array.isArray(entry.properties)) {
+      return 2 + Object.entries(entry.properties).reduce((sum, [key, child]) => sum + JSON.stringify(key).length + 2 + shapeLength(child, depth + 1), 0);
+    }
+    if (type === 'array') return 2 + shapeLength(entry.items, depth + 1);
+    if (type === 'string') return 2 + (typeof entry.maxLength === 'number' && nonnegative(entry.maxLength) ? entry.maxLength : 256);
+    if (type === 'boolean') return 5;
+    if (type === 'number' || type === 'integer') return 24;
+    return 4;
+  };
+  return { kind: 'schema', characters: shapeLength(schema, 0) };
+}
+
+function outputReserve(demand: OutputDemand, context?: BudgetContext): number {
+  if (demand.kind === 'fixed') {
+    if (!nonnegative(demand.tokens)) throw new RangeError('Invalid fixed output requirement');
+    return Math.ceil(demand.tokens);
+  }
+  if (demand.kind === 'schema') {
+    if (!nonnegative(demand.characters)) throw new RangeError('Invalid response size');
+    // A summary describes the statement once, regardless of the number of lines.
+    // The session's per-character density is only meaningful for repeated rows.
+    const totals = usableOutputs(context?.profile).filter(sample => sample.records === 1).map(sample => sample.tokens);
+    const session = context?.profile?.session;
+    if (context?.sessionId && session?.id === context.sessionId && session.outputRate && positive(session.outputRate)) {
+      totals.push(session.outputRate);
+    }
+    return totals.length ? paddedOutput(Math.max(...totals)) : reserveCharacters(demand.characters, OUTPUT_PERCENT);
+  }
+  if (!Number.isSafeInteger(demand.records) || demand.records < 0 || !nonnegative(demand.sourceCharacters)
+    || !nonnegative(demand.recordCharacters) || !nonnegative(demand.envelopeCharacters)) throw new RangeError('Invalid record output requirement');
+  const observations = usableOutputs(context?.profile);
+  const currentWidth = demand.sourceCharacters / Math.max(1, demand.records);
+  const rates = observations.map(sample => sample.tokens / sample.records
+    * Math.max(1, currentWidth / Math.max(1, sample.sourceCharacters / sample.records)));
+  const session = context?.profile?.session;
+  if (context?.sessionId && session?.id === context.sessionId && session.outputRate && positive(session.outputRate)) rates.push(session.outputRate);
+  if (context?.sessionId && session?.id === context.sessionId && session.outputDensity && positive(session.outputDensity)) rates.push(currentWidth * session.outputDensity);
+  return demand.records > 0 && rates.length
+    ? paddedOutput(demand.records * Math.max(...rates))
+    : reserveCharacters(demand.recordCharacters * demand.records + demand.envelopeCharacters, OUTPUT_PERCENT);
+}
+
+// Applying a ratio before rounding up can turn an exact integer into n + epsilon.
+function reserveCharacters(characters: number, percent: number, ratio = CHARS_PER_TOKEN): number {
+  // Scale the one-decimal fallback to tenths. Dividing by 2.3 first can
+  // push an exact integer just above its boundary before the ceiling.
+  return Math.ceil(characters * (percent / 10) / (ratio * 10));
+}
+
+function paddedOutput(tokens: number): number {
+  return Math.ceil(tokens * OUTPUT_PERCENT / 100);
+}
+
+/** All admission and generation-cap arithmetic is shared by planners and dispatch. */
+export function estimateRequestBudget(request: BudgetRequest): BudgetDecision {
+  const characters = request.messages.reduce((sum, message) => sum + message.content.length, 0);
+  const ratio = getInputCharsPerToken(request.context, characters);
+  const inputReserve = reserveCharacters(characters, INPUT_PERCENT, ratio);
+  const reserve = outputReserve(request.output, request.context);
+  if (!Number.isSafeInteger(inputReserve) || !Number.isSafeInteger(reserve)) throw new RangeError('Invalid token estimate');
+  for (const limit of [request.contextLimit, request.providerOutputLimit, request.taskOutputCap]) {
+    if (limit !== undefined && (!Number.isSafeInteger(limit) || limit <= 0)) throw new RangeError('Invalid model/task token limit');
+  }
+  const confidence = usableInputs(request.context?.profile).length ? 'measured' : 'fallback';
+  if (request.contextLimit === undefined) {
+    const maxOutputTokens = request.taskOutputCap === undefined ? request.providerOutputLimit
+      : Math.min(request.taskOutputCap, request.providerOutputLimit ?? Infinity);
+    return { status: maxOutputTokens !== undefined && maxOutputTokens < reserve ? 'does-not-fit' : 'capacity-unknown',
+      inputReserve, outputReserve: reserve, maxOutputTokens, confidence };
+  }
+  const available = Math.max(0, Math.floor(Math.min(request.contextLimit - inputReserve,
+    request.providerOutputLimit ?? Infinity, request.taskOutputCap ?? Infinity)));
+  return { status: available >= reserve && available > 0 ? 'fits' : 'does-not-fit', inputReserve,
+    outputReserve: reserve, maxOutputTokens: available, confidence };
+}
+
+// Starting estimate only. Dense numeric text may consume more tokens.
+export const CHARS_PER_TOKEN = 2.3;
+
+export interface TokenBudgetMessage {
+  readonly role: string;
+  readonly content: string;
+}
+
+/** Measure the same complete message content whose usage the provider reports.
+ * Framing is represented in the reported token count, not invented as extra text.
+ * Missing/cached-zero or invalid usage must not become a usable measurement. */
+export function measureInputCharsPerToken(
+  messages: readonly TokenBudgetMessage[], promptTokens: number,
+): number | null {
+  if (!Number.isSafeInteger(promptTokens) || promptTokens <= 0) return null;
+  const characters = messages.reduce((total, message) => total + message.content.length, 0);
+  if (!Number.isSafeInteger(characters) || characters <= 0) return null;
+  const ratio = characters / promptTokens;
+  return Number.isFinite(ratio) && ratio > 0 ? ratio : null;
+}
+
+// Under the same task contract the fixed instructions are shared. A longer
+// request adds variable data whose token cost a short example cannot predict.
+// Require two observations covering that size before relaxing the fallback.
+// Higher measured cost always applies, including the current session floor.
+function getInputCharsPerToken(context: BudgetContext | undefined, characters: number): number {
+  const samples = usableInputs(context?.profile);
+  const ratios = samples.map(sample => sample.characters / sample.tokens);
+  const session = context?.profile?.session;
+  if (context?.sessionId && session?.id === context.sessionId && session.inputRatio && positive(session.inputRatio)) ratios.push(session.inputRatio);
+  if (samples.filter(sample => sample.characters >= characters).length < 2) ratios.push(CHARS_PER_TOKEN);
+  return Math.min(...ratios);
 }
 
 /**
@@ -85,8 +271,8 @@ export function getOutputTokensPerInputLine(): number {
  * Heuristic — not a real tokenizer. Shared across all token-budget code so the ratio
  * lives in one place.
  */
-export function estimateTokens(text: string): number {
-  return Math.ceil(text.length / getInputCharsPerToken());
+export function estimateTokens(text: string, context?: BudgetContext): number {
+  return Math.ceil(text.length / getInputCharsPerToken(context, text.length));
 }
 
 // Fundamental rule (spec §6): i + o ≤ C. The three functions below are the closed-form
@@ -97,20 +283,17 @@ export function estimateTokens(text: string): number {
 
 /**
  * Q1 — overflow guard. Given the FULL input text (system prompt + user prompt), returns the
- * output room `C − i − buffers`. Generalized: no hardcoded system-prompt add — the caller
+ * output room after the input reserve. No hardcoded system-prompt add — the caller
  * passes the real full input (system prompt is caller-supplied, spec §10). Never negative
- * (output buffer is a fraction of the room — bug 6 fixed structurally).
+ * (the expected-answer safety allowance belongs to admission, not this cap).
  */
 export function calculateMaxOutputTokens(
   contextWindow: number | undefined,
   inputText: string,
+  context?: BudgetContext,
 ): number | undefined {
-  if (!contextWindow) return undefined;
-
-  const totalInput = Math.round(estimateTokens(inputText) * (1 + INPUT_BUFFER_RATIO));
-  if (totalInput >= contextWindow) return 0; // overflow — caller must not call
-
-  return Math.max(0, Math.floor((contextWindow - totalInput) / (1 + OUTPUT_BUFFER_RATIO)));
+  return estimateRequestBudget({ context, contextLimit: contextWindow,
+    messages: [{ role: 'user', content: inputText }], output: { kind: 'fixed', tokens: 0 } }).maxOutputTokens;
 }
 
 /**
@@ -122,11 +305,12 @@ export function calculateMaxInputTokens(
   contextWindow: number | undefined,
   fixedInput: string | number,
   outputCapTokens: number,
+  context?: BudgetContext,
 ): number | undefined {
   if (!contextWindow) return undefined;
 
-  const totalFixed = Math.round(fixedInputTokens(fixedInput) * (1 + INPUT_BUFFER_RATIO));
-  const totalOutput = Math.round(outputCapTokens * (1 + OUTPUT_BUFFER_RATIO));
+  const totalFixed = Math.ceil(fixedInputTokens(fixedInput, context) * (1 + INPUT_BUFFER_RATIO));
+  const totalOutput = Math.ceil(outputCapTokens);
   if (totalFixed + totalOutput >= contextWindow) return 0;
 
   return Math.max(0, Math.floor((contextWindow - totalFixed - totalOutput) / (1 + INPUT_BUFFER_RATIO)));
@@ -137,8 +321,8 @@ export function calculateMaxInputTokens(
  * (estimated here); callers with a pre-measured overhead (e.g. chunking's transactions-prompt
  * overhead) pass a token count directly, avoiding re-estimation of a known value.
  */
-function fixedInputTokens(fixedInput: string | number): number {
-  return typeof fixedInput === 'number' ? fixedInput : estimateTokens(fixedInput);
+function fixedInputTokens(fixedInput: string | number, context?: BudgetContext): number {
+  return typeof fixedInput === 'number' ? fixedInput : estimateTokens(fixedInput, context);
 }
 
 /**
@@ -152,34 +336,16 @@ export function calculateMaxItems(
   fixedInput: string | number,
   inputTokensPerItem: number,
   outputTokensPerItem: number,
+  context?: BudgetContext,
 ): number | undefined {
   if (!contextWindow) return undefined;
 
-  const totalFixed = Math.round(fixedInputTokens(fixedInput) * (1 + INPUT_BUFFER_RATIO));
+  const totalFixed = Math.ceil(fixedInputTokens(fixedInput, context) * (1 + INPUT_BUFFER_RATIO));
   const perItem =
     inputTokensPerItem * (1 + INPUT_BUFFER_RATIO) + outputTokensPerItem * (1 + OUTPUT_BUFFER_RATIO);
   if (perItem <= 0) return 0;
 
   return Math.max(0, Math.floor((contextWindow - totalFixed) / perItem));
-}
-
-/**
- * Q4 — single-shot row-budget test. Does the fixed prompt overhead plus the
- * WHOLE variable input plus the output (sized per transaction row, not per
- * input line) fit the window? Buffers fold in as ×(1+ratio) terms, same as
- * Q1–Q3. The caller decides chunking; safety is unchanged — the Q1 guard
- * still gates every actual call.
- */
-export function fitsSingleShot(
-  contextWindow: number,
-  overheadTokens: number,
-  inputTokens: number,
-  outputTokens: number,
-): boolean {
-  const totalFixed = Math.round(overheadTokens * (1 + INPUT_BUFFER_RATIO));
-  const totalInput = Math.round(inputTokens * (1 + INPUT_BUFFER_RATIO));
-  const totalOutput = Math.round(outputTokens * (1 + OUTPUT_BUFFER_RATIO));
-  return totalFixed + totalInput + totalOutput <= contextWindow;
 }
 
 // Below this floor, preflight overflow is classified `model-too-small` (the model is
@@ -199,14 +365,17 @@ export function overflowKind(contextWindow: number | undefined): FailureKind {
 
 export async function getContextWindowInfo(
   overrides?: ContextWindowOverrides,
+  signal?: AbortSignal,
 ): Promise<ContextWindowInfo> {
+  if (signal?.aborted) throw new LLMError('Model discovery cancelled', 'cancelled');
   const settings = useSettingsStore.getState();
   const provider = overrides?.provider ?? settings.llmProvider;
   const baseUrl = overrides?.baseUrl ?? settings.llmServerUrl;
   const modelId = overrides?.model ?? settings.llmModel;
   const cached = settings.llmModelContextLength;
 
-  if (cached !== null && cached > 0) {
+  if (modelId && cached !== null && Number.isSafeInteger(cached) && cached > 0
+    && sameLlmRuntime({ provider, baseUrl, model: modelId }, getLlmRuntime(settings))) {
     return {
       contextLength: cached,
       source: 'settings_cache',
@@ -217,12 +386,14 @@ export async function getContextWindowInfo(
 
   try {
     const client = getClient(provider);
-    const models = await client.listModels(baseUrl, modelId ?? undefined);
+    const models = signal ? await client.listModels(baseUrl, modelId ?? undefined, signal)
+      : await client.listModels(baseUrl, modelId ?? undefined);
     const match = modelId
       ? models.find((m) => m.id === modelId)
       : models[0];
 
-    const contextLength = match?.contextLength;
+    const capacity = match?.contextLength;
+    const contextLength = capacity !== undefined && Number.isSafeInteger(capacity) && capacity > 0 ? capacity : undefined;
     // Read-only: do not write the settings store. The cache is owned by model
     // selection (onboarding/settings UI), not by this lookup.
 
@@ -233,6 +404,7 @@ export async function getContextWindowInfo(
       modelId,
     };
   } catch {
+    if (signal?.aborted) throw new LLMError('Model discovery cancelled', 'cancelled');
     return {
       contextLength: undefined,
       source: 'listModels_fallback',

@@ -9,11 +9,21 @@ import { parseLLMJsonResponse } from '@/lib/utils/llm-response-parser';
 import { getClient } from '@/lib/llm/index';
 import { LLMError } from '@/lib/llm/types';
 import type { LLMRuntimeConfig, JSONSchema } from '@/lib/llm/types';
-import { calculateMaxOutputTokens, overflowKind, getInputCharsPerToken } from '@/lib/llm/contextWindow';
+import { getBudgetContext, observeRequestUsage,
+  tokenBudgetKey, schemaOutputDemand, overflowKind, type OutputDemand } from '@/lib/llm/contextWindow';
+import { prepareExtractionRequest } from '@/lib/llm/requestPreparation';
+import { saveTokenBudgetProfile } from '@/lib/llm/client';
 import { EXTRACTION_SYSTEM_PROMPT } from '@/lib/llm/prompts';
-import { debugLog } from '@/lib/utils/debug';
+import { debugLog, debugWarn, debugSensitive } from '@/lib/utils/debug';
+import { describeValidationMessages } from './extractionDiagnostics';
+import { logCurrencyEvidence, type CurrencyTrace } from './currencyEvidence';
+import { readTransactionOmissions, type ReportedTransactionOmission } from './transactionOmissions';
 
 export interface RetryConfig {
+  /** Only a parsed final reply can be repaired. The same validator must accept the replacement. */
+  finalValidationFallback?: (parsed: unknown) => { data: unknown; warning: string } | undefined;
+  diagnosticRunId?: string;
+  currencyTrace?: CurrencyTrace;
   maxRetries: number;
   stage: string;
   contextWindowTokens?: number;
@@ -24,6 +34,7 @@ export interface RetryConfig {
   onValidationFailure?: (parsed: unknown, errors: string[]) => void;
   signal?: AbortSignal;
   llmConfig: LLMRuntimeConfig;
+  outputDemand?: OutputDemand;
 }
 
 export interface RetryResult<T> {
@@ -33,11 +44,12 @@ export interface RetryResult<T> {
   warnings: string[];
   attempts: number;
   debugInfo?: unknown;
+  reportedOmissions?: ReportedTransactionOmission[];
   /**
    * True when the pre-flight guard detected that the prompt (system + stage + input
    * buffer) already meets/exceeds the model's context window. Callers use this to
    * distinguish overflow (doomed call, no point retrying) from validation failures.
-   * Set by the retry loop when calculateMaxOutputTokens returns 0 before a call is attempted.
+   * Set when the common decision leaves no generation room before dispatch.
    */
   contextOverflow?: boolean;
   /**
@@ -48,6 +60,8 @@ export interface RetryResult<T> {
    * or fail loudly. Set on the first truncated response; the loop stops there.
    */
   outputTruncated?: boolean;
+  /** Planning could not reserve the expected complete answer; no generation was sent. */
+  needsSmallerRequest?: boolean;
 }
 
 export interface ValidationResult<T> {
@@ -55,89 +69,6 @@ export interface ValidationResult<T> {
   errors: string[];
   warnings: string[];
   data: T | null;
-}
-
-// Reserve this fraction of the context window for output when sizing the retry prompt. The
-// retry must PASS the pre-flight guard (which needs output room), so the prompt is capped to
-// leave (1 - PROMPT_WINDOW_FRACTION) of the window free for generation.
-const PROMPT_WINDOW_FRACTION = 0.75;
-
-export function buildRetryPrompt(
-  basePrompt: string,
-  previousOutput: string,
-  errors: string[],
-  attempt: number,
-  opts: { contextWindowTokens?: number; systemPrompt: string },
-): string {
-  let strictnessInstruction = '';
-  if (attempt === 2) {
-    strictnessInstruction = 'Fix ALL errors listed above. Return ONLY valid JSON.';
-  } else if (attempt >= 3) {
-    strictnessInstruction = 'Return ONLY the minimal valid JSON structure. No extra fields. No text outside JSON.';
-  } else {
-    strictnessInstruction = 'Fix all errors and return valid JSON.';
-  }
-
-  const errorsBlock = errors.map(e => `- ${e}`).join('\n');
-  // Split the framing into the part before the previousOutput slice and the part after, so the
-  // slice budget can account for the REAL after-part length (errorsBlock + strictnessInstruction
-  // + tail). The concatenated string is identical to the old single-template version.
-  const tail = '\nDo not include explanations or markdown fences.';
-  const beforePrev = '\n\n---\nPREVIOUS OUTPUT (INVALID):\n';
-  const afterPrev = `\n\n---\nVALIDATION ERRORS TO FIX:\n${errorsBlock}\n\n---\nINSTRUCTIONS:\n${strictnessInstruction}${tail}`;
-  const framing = (prevSlice: string) => `${beforePrev}${prevSlice}${afterPrev}`;
-
-  // Decide how much of previousOutput can be included without blowing the prompt budget. The
-  // framing length (before + after) is passed in so the budget accounts for the real errorsBlock
-  // and strictness text — not a fixed placeholder that silently under-counts them.
-  const prevSlice = allowedPreviousSlice(basePrompt, previousOutput, opts, beforePrev.length + afterPrev.length);
-
-  return `${basePrompt}${framing(prevSlice)}`;
-}
-
-/**
- * Return the slice of previousOutput that fits the prompt budget, or '' if even a minimal
- * inclusion leaves too little output room. When contextWindow is unknown (guard skipped),
- * include the whole thing (the guard cannot trip). Tail-truncate because JSON errors cluster
- * at the end (trailing fields, fence artifacts).
- */
-function allowedPreviousSlice(
-  basePrompt: string,
-  previousOutput: string,
-  opts: { contextWindowTokens?: number; systemPrompt: string },
-  framingChars: number,
-): string {
-  const { contextWindowTokens, systemPrompt } = opts;
-  const inputRatio = getInputCharsPerToken();
-  // Budget in prompt chars: leave (1 - PROMPT_WINDOW_FRACTION) of the window for output.
-  const maxPromptChars = contextWindowTokens
-    ? contextWindowTokens * PROMPT_WINDOW_FRACTION * inputRatio
-    : Infinity;
-
-  // Length of everything in the prompt EXCEPT the previousOutput slice: system + base, the
-  // real framing (errorsBlock + strictnessInstruction + tail, passed in via framingChars), and a
-  // truncation marker allowance. This is a faithful lower bound — every component is measured,
-  // none are a fixed placeholder.
-  const marker = '\n[…truncated…]';
-  const overhead = `${systemPrompt}\n\n${basePrompt}`.length + framingChars + marker.length;
-
-  if (overhead >= maxPromptChars) {
-    // No room for any previousOutput — retry on the error list alone. The base prompt alone
-    // fit on attempt 1, so this is always recoverable.
-    return '';
-  }
-
-  const budget = maxPromptChars - overhead;
-  // If the usable slice is shorter than the truncation marker itself, keeping it would add the
-  // marker plus a few stray chars of noise — pointless. Retry on the error list alone instead.
-  if (budget < marker.length) {
-    return '';
-  }
-  if (previousOutput.length <= budget) {
-    return previousOutput;
-  }
-  // Tail-truncate: keep the final `budget` chars (where JSON breakage usually is).
-  return `${marker}\n` + previousOutput.slice(-Math.floor(budget));
 }
 
 export async function runWithRetry<T>(
@@ -154,23 +85,29 @@ export async function runWithRetry<T>(
   let contextOverflow = false;
   let outputTruncated = false;
   let attemptsMade = 0;
+  let needsSmallerRequest = false;
+  const reportedOmissions: ReportedTransactionOmission[] = [];
+  const omissionWarnings = new Set<string>();
+  const trace = { runId: config.diagnosticRunId, ...config.currencyTrace,
+    workId: config.currencyTrace?.workId ?? `${config.stage}-${crypto.randomUUID()}` };
+  let cause = trace.cause ?? 'initial';
 
   const client = getClient(config.llmConfig.provider);
+  const sourcePrompt = basePrompt === '{RAW_TEXT}' ? normalizedText : basePrompt;
+  const demand = config.outputDemand ?? schemaOutputDemand(config.responseSchema);
 
   for (let attempt = 1; attempt <= config.maxRetries; attempt++) {
-    attemptsMade = attempt;
     try {
-      const prompt = attempt === 1
-        ? basePrompt.replace('{RAW_TEXT}', normalizedText)
-        : buildRetryPrompt(basePrompt, lastRawOutput!, errors, attempt, {
-            contextWindowTokens: config.contextWindowTokens,
-            systemPrompt: EXTRACTION_SYSTEM_PROMPT,
-          });
+      config.signal?.throwIfAborted();
+      const budgetContext = getBudgetContext(config.llmConfig, config.stage, 0, undefined, config.currencyTrace?.runId);
+      const prepared = prepareExtractionRequest({
+        systemPrompt: EXTRACTION_SYSTEM_PROMPT, prompt: sourcePrompt,
+        context: budgetContext, contextLimit: config.contextWindowTokens, output: demand,
+        feedback: lastRawOutput === null ? undefined : { errors, previousOutput: lastRawOutput, attempt },
+      });
 
       if (attempt === 1 && (config.stage === 'cc_transactions' || config.stage === 'bank_transactions')) {
-        debugLog(config.stage, 'Normalized text sent to LLM for transaction extraction:');
-        debugLog(config.stage, normalizedText);
-        debugLog(config.stage, '--- END NORMALIZED TEXT ---');
+        debugLog({ file: 'lib/parsers/retryEngine.ts', method: 'runWithRetry', sensitive: true }, `${config.stage}: prepared source input`, trace, normalizedText);
       }
 
       // Context-aware output budget on the FULL input actually sent (system prompt +
@@ -179,31 +116,39 @@ export async function runWithRetry<T>(
       //   undefined → context unknown, skip guard, omit maxOutputTokens
       //   0         → full input already ≥ context window → OVERFLOW, bail
       //   > 0       → output budget to pass as maxOutputTokens
-      const maxOutputTokens = calculateMaxOutputTokens(
-        config.contextWindowTokens,
-        `${EXTRACTION_SYSTEM_PROMPT}\n\n${prompt}`,
-      );
-      if (maxOutputTokens === 0) {
+      const { budget: decision, prompt, systemPrompt } = prepared;
+      const maxOutputTokens = decision.maxOutputTokens;
+      const requestLog = { ...trace, attempt, generationId: `${trace.workId}:attempt-${attempt}`,
+        feedbackCharacters: prompt.length - sourcePrompt.length, ...decision };
+      if (decision.status === 'does-not-fit') {
         // Pre-flight overflow: the prompt does not fit the context window. Retrying
         // with an even larger prompt cannot help — record a classified LLMError and bail.
-        contextOverflow = true;
+        needsSmallerRequest = maxOutputTokens !== undefined && maxOutputTokens > 0;
+        contextOverflow = !needsSmallerRequest;
         const overflow = new LLMError(
-          `Input text exceeds the model's context window (${config.contextWindowTokens} tokens).`,
+          needsSmallerRequest ? `Expected complete extraction exceeds the available output budget (${config.contextWindowTokens} token context).`
+            : `Input text exceeds the model's context window (${config.contextWindowTokens} tokens).`,
           overflowKind(config.contextWindowTokens),
         );
         errors.length = 0;
         errors.push(overflow.message);
-        debugLog(`[Retry Engine ${config.stage}] Pre-flight overflow guard triggered on attempt ${attempt}`);
+        debugWarn({ file: 'lib/parsers/retryEngine.ts', method: 'runWithRetry' }, `${config.stage}: pre-flight rejected`, { ...requestLog, generationSent: false, generationAttempts: attemptsMade });
         break;
       }
 
-      const { text: rawResponse, finishReason } = await client.generateWithUsage(
+      attemptsMade = attempt;
+      debugLog({ file: 'lib/parsers/retryEngine.ts', method: 'runWithRetry' }, `${config.stage}: request budget`, requestLog);
+      debugLog({ file: 'lib/parsers/retryEngine.ts', method: 'runWithRetry' }, `${config.stage}: generation started`, { ...trace, attempt, generationId: requestLog.generationId });
+      const { text: rawResponse, finishReason, usage } = await client.generateWithUsage(
         config.llmConfig.baseUrl,
         config.llmConfig.model,
         prompt,
-        { stage: config.stage, maxOutputTokens, contextWindow: config.contextWindowTokens, responseFormat: 'json', responseSchema: config.responseSchema, schemaName: config.schemaName, systemPrompt: EXTRACTION_SYSTEM_PROMPT, signal: config.signal },
+        { stage: config.stage, diagnostics: { ...trace, stage: config.stage, attempt, cause, generationId: requestLog.generationId }, budgetSessionId: config.currencyTrace?.runId, maxOutputTokens, contextWindow: config.contextWindowTokens, responseFormat: 'json', responseSchema: config.responseSchema, schemaName: config.schemaName, systemPrompt, signal: config.signal },
       );
+      config.signal?.throwIfAborted();
       lastRawOutput = rawResponse;
+      debugLog({ file: 'lib/parsers/retryEngine.ts', method: 'runWithRetry' }, `${config.stage}: response received`, { ...trace, attempt, generationId: requestLog.generationId, finishReason });
+      debugSensitive({ file: 'lib/parsers/retryEngine.ts', method: 'runWithRetry', sensitive: true }, `${config.stage}: raw response`, { ...trace, attempt, response: rawResponse });
 
       // Output truncation (finish_reason "length"): the generation was cut at
       // the cap. Retry-same-size is doomed, and a repaired JSON prefix must
@@ -213,7 +158,7 @@ export async function runWithRetry<T>(
         outputTruncated = true;
         errors.length = 0;
         errors.push('Output truncated: the model hit its output-token cap before finishing the JSON');
-        debugLog(`[Retry Engine ${config.stage}] Output truncated at the token cap on attempt ${attempt} — stopping (retry-same-size is doomed)`);
+        debugWarn({ file: 'lib/parsers/retryEngine.ts', method: 'runWithRetry' }, `${config.stage}: output truncated`, { ...trace, attempt, willRetrySameRange: false });
         break;
       }
 
@@ -223,46 +168,78 @@ export async function runWithRetry<T>(
         lastParsedData = parsed;
 
         if (config.stage === 'cc_transactions' || config.stage === 'bank_transactions') {
+          const rows = Array.isArray(parsed) ? parsed : parsed && typeof parsed === 'object' && 'transactions' in parsed
+            ? parsed.transactions : undefined;
+          if (Array.isArray(rows)) logCurrencyEvidence(`${config.stage}: parsed`, rows, { ...trace, attempt });
           const anyParsed = parsed as Record<string, unknown> & { _debug?: unknown };
-          debugLog(config.stage, 'Parsed transaction response keys:', Object.keys(anyParsed));
+          debugLog({ file: 'lib/parsers/retryEngine.ts', method: 'runWithRetry', sensitive: true }, config.stage, 'Parsed transaction response keys:', Object.keys(anyParsed));
           if (anyParsed._debug) {
-            debugLog(config.stage, 'Transaction extraction debug:', anyParsed._debug);
+          debugLog({ file: 'lib/parsers/retryEngine.ts', method: 'runWithRetry', sensitive: true }, `${config.stage}: transaction extraction debug`, anyParsed._debug);
             lastDebugInfo = anyParsed._debug;
             delete anyParsed._debug;
           } else {
-            debugLog(config.stage, 'No _debug field in response');
             lastDebugInfo = undefined;
           }
-        }
-
-        if (config.stage === 'cc_summary' || config.stage === 'bank_summary') {
-          debugLog(config.stage, 'Raw LLM response:', rawResponse);
+          const omissionInfo = readTransactionOmissions(anyParsed._debug ?? lastDebugInfo);
+          reportedOmissions.push(...omissionInfo.omissions);
+          omissionInfo.warnings.forEach(warning => omissionWarnings.add(warning));
         }
       } catch (parseErr: unknown) {
+        cause = 'json-retry';
+        debugWarn({ file: 'lib/parsers/retryEngine.ts', method: 'runWithRetry' }, `${config.stage}: could not parse model response as JSON`,
+          { ...trace, attempt, retryAvailable: attempt < config.maxRetries });
         // Truncation with finish_reason reported is caught above before parsing
         // reaches here; this branch is a plain malformed-response retry.
         errors.length = 0;
         errors.push(`Invalid JSON: ${parseErr instanceof Error ? parseErr.message : 'Unknown error'}`);
+        debugWarn({ file: 'lib/parsers/retryEngine.ts', method: 'runWithRetry', sensitive: true }, `${config.stage}: JSON parsing failed`, { ...trace, attempt, retryAvailable: attempt < config.maxRetries, errors });
         continue;
       }
 
-      const validationResult = validateFn(parsed);
+      let validationResult = validateFn(parsed);
+      if (!validationResult.valid && attempt === config.maxRetries) {
+        const fallback = config.finalValidationFallback?.(parsed);
+        if (fallback) {
+          const checked = validateFn(fallback.data);
+          if (checked.valid) {
+            validationResult = { ...checked, warnings: [...checked.warnings, fallback.warning] };
+          }
+        }
+      }
 
       if (validationResult.valid) {
-        debugLog(config.stage, `Success on attempt ${attempt}`);
+        const data = validationResult.data;
+        const rows: unknown = data && typeof data === 'object' && 'transactions' in data ? data.transactions : undefined;
+        const profile = getBudgetContext(config.llmConfig, config.stage, 0, undefined, config.currencyTrace?.runId);
+        const hasOmissions = reportedOmissions.length > 0;
+        saveTokenBudgetProfile(tokenBudgetKey(profile.identity), observeRequestUsage({
+          profile: profile.profile, messages: [], usage: usage ? { promptTokens: 0, completionTokens: usage.completionTokens } : undefined,
+          finished: finishReason === 'stop', usable: !hasOmissions,
+          records: Array.isArray(rows) ? rows.length : 1, sourceCharacters: normalizedText.length, sessionId: config.currencyTrace?.runId,
+        }));
+        if (config.stage === 'cc_transactions' || config.stage === 'bank_transactions') {
+          const data = validationResult.data;
+          const rows = Array.isArray(data) ? data : data && typeof data === 'object' && 'transactions' in data
+            ? data.transactions : undefined;
+          if (Array.isArray(rows)) logCurrencyEvidence(`${config.stage}: validated`, rows, { ...trace, attempt });
+        }
+        debugLog({ file: 'lib/parsers/retryEngine.ts', method: 'runWithRetry' }, `${config.stage}: work completed`, { ...trace, success: true, generationAttempts: attempt, retryAttempts: Math.max(0, attempt - 1) });
+        if (validationResult.warnings.length) debugWarn({ file: 'lib/parsers/retryEngine.ts', method: 'runWithRetry', sensitive: true }, `${config.stage}: validation warnings`, { ...trace, attempt,
+          warnings: describeValidationMessages(validationResult.warnings, parsed) });
         if (config.stage === 'cc_summary' || config.stage === 'bank_summary') {
-          debugLog(config.stage, 'Extracted summary:', validationResult.data);
+          debugLog({ file: 'lib/parsers/retryEngine.ts', method: 'runWithRetry', sensitive: true }, `${config.stage}: extracted summary`, validationResult.data);
         }
         if (config.stage === 'cc_transactions' || config.stage === 'bank_transactions') {
-          debugLog(config.stage, 'Extracted transactions:', validationResult.data);
+          debugLog({ file: 'lib/parsers/retryEngine.ts', method: 'runWithRetry', sensitive: true }, `${config.stage}: extracted transactions`, validationResult.data);
         }
         return {
           success: true,
           data: validationResult.data,
           errors: [],
-          warnings: validationResult.warnings,
+          warnings: [...validationResult.warnings, ...omissionWarnings],
           attempts: attempt,
           debugInfo: lastDebugInfo,
+          reportedOmissions,
         };
       }
 
@@ -271,30 +248,43 @@ export async function runWithRetry<T>(
       errors.length = 0;
       errors.push(...validationResult.errors);
       lastValidationWarnings = validationResult.warnings;
+      cause = 'validation-retry';
+      debugWarn({ file: 'lib/parsers/retryEngine.ts', method: 'runWithRetry' }, 'validation rejected response',
+        { ...trace, attempt, errorCount: validationResult.errors.length, retryAvailable: attempt < config.maxRetries });
 
-      debugLog(`[Retry Engine ${config.stage}] Attempt ${attempt} failed, retrying with failure context...`);
-      debugLog(`[Retry Engine ${config.stage}] Errors:`, validationResult.errors);
+      debugWarn({ file: 'lib/parsers/retryEngine.ts', method: 'runWithRetry', sensitive: true }, `${config.stage}: validation failed`, { ...trace, attempt, retryAvailable: attempt < config.maxRetries,
+        errors: describeValidationMessages(validationResult.errors, parsed) });
     } catch (extractErr: unknown) {
-      if (config.signal?.aborted) {
+      if (config.signal?.aborted || (extractErr instanceof LLMError && extractErr.kind === 'cancelled')
+        || (extractErr !== null && typeof extractErr === 'object' && 'name' in extractErr && extractErr.name === 'AbortError')) {
+        debugLog({ file: 'lib/parsers/retryEngine.ts', method: 'runWithRetry' }, `${config.stage}: work cancelled`, { ...trace, generationAttempts: attemptsMade });
         throw extractErr;
       }
-      // An LLMError already carries a classified kind (assigned by the adapter/surface);
-      // overflow is handled by the pre-flight guard above, not by string-matching the
-      // message (spec §7). Record the message and let the retry policy decide.
+      // The client already owns transport retries. Once it throws, do not start
+      // another request or build validation feedback from absent/stale output.
+      // JSON/validation failures with actual output are handled above instead.
       errors.length = 0;
       const msg = extractErr instanceof Error ? extractErr.message : 'Unknown error';
       errors.push(`LLM call failed: ${msg}`);
+      debugWarn({ file: 'lib/parsers/retryEngine.ts', method: 'runWithRetry' }, 'generation failed',
+        { ...trace, attempt, retryAvailable: false, kind: extractErr instanceof LLMError ? extractErr.kind : 'unknown' });
+      debugWarn({ file: 'lib/parsers/retryEngine.ts', method: 'runWithRetry', sensitive: true }, `${config.stage}: generation failed`, { ...trace, attempt, retryAvailable: false, errors });
+      break;
     }
   }
 
+  debugLog({ file: 'lib/parsers/retryEngine.ts', method: 'runWithRetry' }, `${config.stage}: work completed`, { ...trace, success: false, generationAttempts: attemptsMade,
+    retryAttempts: Math.max(0, attemptsMade - 1), preflightRejected: contextOverflow || needsSmallerRequest, outputTruncated });
   return {
     success: false,
     data: lastParsedData,
     errors,
-    warnings: lastValidationWarnings,
+    warnings: [...lastValidationWarnings, ...omissionWarnings],
     attempts: attemptsMade,
     debugInfo: lastDebugInfo,
+    reportedOmissions,
     contextOverflow,
     outputTruncated,
+    needsSmallerRequest,
   };
 }

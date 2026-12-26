@@ -1,3 +1,5 @@
+
+import { debugError, debugSensitive } from '@/lib/utils/debug';
 /**
  * Statement type detection.
  *
@@ -5,10 +7,12 @@
  * Returns type + confidence score.
  */
 
+import { OutputLimitError } from '@/lib/llm/client';
 import { getClient } from '@/lib/llm/index';
 import { LLMError } from '@/lib/llm/types';
 import type { LLMRuntimeConfig } from '@/lib/llm/types';
-import { calculateMaxOutputTokens, overflowKind } from '@/lib/llm/contextWindow';
+import { overflowKind, getBudgetContext } from '@/lib/llm/contextWindow';
+import { prepareExtractionRequest } from '@/lib/llm/requestPreparation';
 import { EXTRACTION_SYSTEM_PROMPT } from '@/lib/llm/prompts';
 import { parseLLMJsonResponse } from '@/lib/utils/llm-response-parser';
 import { TYPE_DETECTION_PROMPT, TYPE_DETECTION_SCHEMA } from './prompts';
@@ -72,13 +76,17 @@ export async function detectStatementType(
     ? `${normalizedText.slice(0, 500)}\n\n... [document truncated for brevity] ...\n\n${normalizedText.slice(-500)}`
     : normalizedText;
 
-  const prompt = TYPE_DETECTION_PROMPT.replace('{RAW_TEXT}', contextSlice);
-  // Budget on the full input actually sent (system prompt + stage prompt) — consistency rule, spec §6.
-  const maxOutputTokens = calculateMaxOutputTokens(contextWindowTokens, `${EXTRACTION_SYSTEM_PROMPT}\n\n${prompt}`);
+  const prepared = prepareExtractionRequest({
+    systemPrompt: EXTRACTION_SYSTEM_PROMPT,
+    prompt: TYPE_DETECTION_PROMPT.replace('{RAW_TEXT}', () => contextSlice),
+    contextLimit: contextWindowTokens,
+    context: getBudgetContext(llmConfig, 'type_detection'),
+    // Leave room for type, confidence, issuer and a short explanation.
+    output: { kind: 'fixed', tokens: 96 },
+  });
+  const { maxOutputTokens } = prepared.budget;
 
-  // Preflight overflow: the budget guard returns 0 when the full input already fills the
-  // window. Bail with a classified LLMError (spec §7) before the doomed call — this is the
-  // pipeline entry point; if it can't run, nothing downstream can.
+  // An input that cannot fit at all still needs the model capacity error.
   if (maxOutputTokens === 0) {
     throw new LLMError(
       `Type detection prompt exceeds the model's context window (${contextWindowTokens} tokens).`,
@@ -86,13 +94,22 @@ export async function detectStatementType(
     );
   }
 
+  const incomplete = () => new ManualTypeSelectionError(
+    'There was not enough room for a complete answer. Please select the statement type manually.',
+  );
+  if (prepared.budget.status === 'does-not-fit') throw incomplete();
+
   const client = getClient(llmConfig.provider);
-  const rawResponse = await client.generate(
+  const { text: rawResponse, finishReason } = await client.generateWithUsage(
     llmConfig.baseUrl,
     llmConfig.model,
-    prompt,
-    { stage: 'type_detection', maxOutputTokens, contextWindow: contextWindowTokens, responseFormat: 'json', responseSchema: TYPE_DETECTION_SCHEMA, schemaName: 'statement_type', systemPrompt: EXTRACTION_SYSTEM_PROMPT, signal },
-  );
+    prepared.prompt,
+    { stage: 'type_detection', maxOutputTokens, contextWindow: contextWindowTokens, responseFormat: 'json', responseSchema: TYPE_DETECTION_SCHEMA, schemaName: 'statement_type', systemPrompt: prepared.systemPrompt, signal },
+  ).catch(error => {
+    if (error instanceof OutputLimitError) throw incomplete();
+    throw error;
+  });
+  if (finishReason === 'length') throw incomplete();
 
   try {
     const parsed = parseLLMJsonResponse<{ type: string; confidence: number; reason?: string; bankName?: string }>(rawResponse);
@@ -125,9 +142,10 @@ export async function detectStatementType(
       bankName,
     };
   } catch {
-    // parseLLMJsonResponse failed — the response was not valid JSON. Treat as a
-    // detection failure so the caller falls back to manual type selection.
-    console.error('[Type Detection] Failed to parse LLM response:', rawResponse);
+    // The reply could not be interpreted. The upload flow asks the user to select the type.
+    const origin = { file: 'lib/parsers/typeDetection.ts', method: 'detectStatementType' };
+    debugError(origin, "Could not read the model's statement-type response; manual selection required.");
+    debugSensitive(origin, 'Raw statement-type response', rawResponse);
     throw new ManualTypeSelectionError(
       "Type detection could not read the model's response. Please select the statement type manually.",
     );
