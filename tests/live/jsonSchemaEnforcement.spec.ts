@@ -1,20 +1,5 @@
-/**
- * Live regression test for JSON Schema enforcement (spec §9.6 / plan Task 15).
- *
- * This is the test that actually proves the wire fix. The original bug: the OpenAI adapter
- * emitted `response_format: { type: 'json_object' }`, which LM Studio rejected. The fix sends
- * a permissive `json_schema` (OpenAI) / `format: <schema>` (Ollama). To exercise the wire
- * format, this test MUST go through the REAL adapter (`createClient`), not the raw `callLLM`
- * helper — a raw-call test would pass even if the adapter still emitted `json_object`, because
- * it never touches the adapter.
- *
- * Gated on LIVE_LLM_URL (see tests/live/helpers.ts). Provider is derived from the URL:
- * port 11434 → Ollama adapter, otherwise → OpenAI adapter (LM Studio). Run once per provider:
- *
- *   LIVE_LLM_URL=http://localhost:1234 LIVE_LLM_MODEL=<model> npm run test:live      # LM Studio
- *   LIVE_LLM_URL=http://localhost:11434 LIVE_LLM_MODEL=<model> npm run test:live     # Ollama
- */
-import { describe, it, expect, beforeAll } from 'vitest';
+/** Live compatibility check of the actual schema-OFF production policy; not proof of decoder enforcement. */
+import { describe, it, expect, beforeAll, afterEach, vi } from 'vitest';
 import {
   isLiveLLMAvailable,
   getLiveLLMUrl,
@@ -22,6 +7,7 @@ import {
   loadGoldenFixture,
 } from './helpers';
 import { createClient } from '@/lib/llm/client';
+import { ENFORCE_JSON_SCHEMA_ON_WIRE } from '@/lib/llm/types';
 import type { LLMProvider } from '@/lib/llm/types';
 import {
   TYPE_DETECTION_PROMPT,
@@ -40,23 +26,22 @@ function providerForUrl(url: string): LLMProvider {
   return url.includes('11434') ? 'ollama' : 'lmstudio';
 }
 
-describeLive('JSON Schema enforcement against a live LLM', () => {
+describeLive('Production schema-off wire compatibility against a live LLM', () => {
   let url: string;
   let model: string;
   let provider: LLMProvider;
 
+  afterEach(() => vi.restoreAllMocks());
   beforeAll(() => {
     url = getLiveLLMUrl();
     model = getLiveLLMModel();
     provider = providerForUrl(url);
   });
 
-  // Regression for the original bug: LM Studio rejected json_object. If the adapter still
-  // emitted json_object (or the schema envelope is malformed), generate() throws and this
-  // test fails. A pass means the provider accepted our schema and returned schema-valid JSON.
-  it('type detection returns schema-valid JSON through the real adapter', async () => {
+  it('type detection returns valid data without sending a schema', async () => {
     const text = loadGoldenFixture('bankStatement.txt').slice(0, 1000);
     const prompt = TYPE_DETECTION_PROMPT.replace('{RAW_TEXT}', text);
+    const wire = vi.spyOn(globalThis, 'fetch');
     const client = createClient(provider);
 
     const raw = await client.generate(url, model, prompt, {
@@ -68,16 +53,25 @@ describeLive('JSON Schema enforcement against a live LLM', () => {
       systemPrompt: EXTRACTION_SYSTEM_PROMPT,
     });
 
+    expect(ENFORCE_JSON_SCHEMA_ON_WIRE).toBe(false);
+    const requests = wire.mock.calls.filter(([, init]) => typeof init?.body === 'string').map(([, init]) => JSON.parse(String(init!.body)));
+    expect(requests.length).toBeGreaterThan(0);
+    for (const request of requests) {
+      expect(request).not.toHaveProperty('response_format');
+      expect(request).not.toHaveProperty('format');
+    }
     const parsed = parseLLMJsonResponse<{ type: string; confidence: number }>(raw);
     expect(['bank', 'credit_card', 'unknown']).toContain(parsed.type);
-    expect(typeof parsed.confidence).toBe('number');
+    expect(Number.isFinite(parsed.confidence)).toBe(true);
+    expect(parsed.confidence).toBeGreaterThanOrEqual(0);
+    expect(parsed.confidence).toBeLessThanOrEqual(1);
   }, 120_000);
 
-  // Verifies the wire schema actually constrains output: the transaction `type` enum
-  // (debit|credit) must be honored by the decoder, and amounts must be numeric.
-  it('cc transaction extraction returns schema-valid JSON with constrained types', async () => {
+  // Checks usable model output while explicitly proving no schema was sent.
+  it('cc extraction returns transaction fields without a schema on the wire', async () => {
     const normalized = normalizeStatementText(loadGoldenFixture('ccStatement.txt'));
     const prompt = buildTransactionsPrompt(normalized.slice(0, 6000), 'credit_card', null);
+    const wire = vi.spyOn(globalThis, 'fetch');
     const client = createClient(provider);
 
     const raw = await client.generate(url, model, prompt, {
@@ -89,12 +83,21 @@ describeLive('JSON Schema enforcement against a live LLM', () => {
       systemPrompt: EXTRACTION_SYSTEM_PROMPT,
     });
 
-    const parsed = parseLLMJsonResponse<{ transactions: Array<{ type: string; amount: number }> }>(raw);
+    expect(ENFORCE_JSON_SCHEMA_ON_WIRE).toBe(false);
+    const requests = wire.mock.calls.filter(([, init]) => typeof init?.body === 'string').map(([, init]) => JSON.parse(String(init!.body)));
+    expect(requests.length).toBeGreaterThan(0);
+    for (const request of requests) {
+      expect(request).not.toHaveProperty('response_format');
+      expect(request).not.toHaveProperty('format');
+    }
+    const parsed = parseLLMJsonResponse<{ transactions: Array<{ type: string; amount: number; description: string; date: string }> }>(raw);
     expect(Array.isArray(parsed.transactions)).toBe(true);
     expect(parsed.transactions.length).toBeGreaterThan(0);
     for (const t of parsed.transactions) {
       expect(['debit', 'credit']).toContain(t.type);
-      expect(typeof t.amount).toBe('number');
+      expect(Number.isFinite(t.amount)).toBe(true);
+      expect(t.description).toMatch(/\S/);
+      expect(t.date).toMatch(/^\d{4}-\d{2}-\d{2}$/);
     }
   }, 600_000);
 });

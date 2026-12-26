@@ -1,10 +1,12 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, expectTypeOf } from 'vitest';
 import {
   LLMError,
   PROVIDERS,
   isLLMError,
   RETRYABLE_KINDS,
   type LLMProvider,
+  type LLMClient,
+  type LLMAdapter,
   type FailureKind,
 } from '@/lib/llm/types';
 
@@ -35,6 +37,7 @@ describe('LLMError', () => {
       expect(new LLMError('x', kind).retryable).toBe(true);
     }
     const fatalKinds: readonly FailureKind[] = [
+      'server-output-error',
       'model-missing',
       'model-too-small',
       'request-rejected',
@@ -110,4 +113,10 @@ describe('PROVIDERS', () => {
       expect(typeof PROVIDERS[key].name).toBe('string');
     }
   });
+});
+
+it('allows structured generation and restricts both streaming interfaces to text', () => {
+  expectTypeOf<Parameters<LLMClient['generate']>[3]['responseFormat']>().toEqualTypeOf<'json' | 'text'>();
+  expectTypeOf<Parameters<LLMClient['chatStream']>[3]['responseFormat']>().toEqualTypeOf<'text'>();
+  expectTypeOf<Parameters<LLMAdapter['chatStream']>[3]['responseFormat']>().toEqualTypeOf<'text'>();
 });

@@ -1,15 +1,8 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
-// Exercise the on-wire schema path (disabled by the ENFORCE_JSON_SCHEMA_ON_WIRE
-// kill-switch by default). Force it on so the schema-sending code stays covered.
-vi.mock('@/lib/llm/types', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('@/lib/llm/types')>();
-  return { ...actual, ENFORCE_JSON_SCHEMA_ON_WIRE: true };
-});
-
-import { createOpenAIAdapter } from '@/lib/llm/openaiAdapter';
+import { createOpenAIAdapter, openAIResponseFormat } from '@/lib/llm/openaiAdapter';
 import { isLLMError } from '@/lib/llm/types';
-import type { AdapterOptions, JSONSchema } from '@/lib/llm/types';
+import type { AdapterOptions, LLMAdapter, JSONSchema } from '@/lib/llm/types';
 
 const SAMPLE_SCHEMA: JSONSchema = {
   type: 'object',
@@ -40,10 +33,12 @@ function sseResponse(chunks: string[]): Response {
   return new Response(stream, { status: 200 });
 }
 
+function defaultOptions(overrides?: Pick<Partial<AdapterOptions>, 'temperature' | 'signal'>): Parameters<LLMAdapter['chatStream']>[3];
+function defaultOptions(overrides: Partial<AdapterOptions>): AdapterOptions;
 function defaultOptions(overrides?: Partial<AdapterOptions>): AdapterOptions {
   return {
     temperature: 0,
-    responseFormat: 'text',
+    responseFormat: 'text' as const,
     signal: new AbortController().signal,
     ...overrides,
   };
@@ -53,8 +48,48 @@ function defaultOptions(overrides?: Partial<AdapterOptions>): AdapterOptions {
 
 const mockFetch = vi.fn();
 
+describe('engine output-format failures', () => {
+  const message = 'Engine protocol predict stream returned an error: {"code":500,"message":"The model produced output that does not match the expected peg-native format","type":"server_error"}';
+  it.each(['generate', 'chatStream', 'stream-event'] as const)('classifies %s without treating it as a malformed request', async surface => {
+    const adapter = createOpenAIAdapter({ providerName: 'LM Studio' });
+    mockFetch.mockResolvedValueOnce(surface === 'stream-event' ? sseResponse([`data: ${JSON.stringify({ error: message })}\n\n`]) : errorResponse(400, JSON.stringify({ error: message })));
+    const consume = async () => {
+      if (surface === 'generate') await adapter.generate('http://localhost:1234', 'model', 'question', defaultOptions());
+      else for await (const chunk of adapter.chatStream('http://localhost:1234', 'model', [], defaultOptions())) void chunk;
+    };
+    await expect(consume()).rejects.toMatchObject({ kind: 'server-output-error', retryable: false });
+  });
+  it('leaves unrelated HTTP 400 failures as request-rejected', async () => {
+    mockFetch.mockResolvedValueOnce(errorResponse(400, JSON.stringify({ error: 'Invalid max_tokens' })));
+    await expect(createOpenAIAdapter({ providerName: 'LM Studio' }).generate('http://localhost:1234', 'model', 'question', defaultOptions()))
+      .rejects.toMatchObject({ kind: 'request-rejected', retryable: false });
+  });
+});
+
+describe('stream completion contract for Chat', () => {
+  it.each(['stop', 'length', null])('preserves %s, usage and a trailing record split across transport chunks', async reason => {
+    const wire = `data:${JSON.stringify({ choices: [{ delta: { content: 'A' } }] })}\n\ndata: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: reason }], usage: { prompt_tokens: 12, completion_tokens: 3 } })}\n\ndata:[DONE]`;
+    mockFetch.mockResolvedValueOnce(sseResponse([wire.slice(0, 17), wire.slice(17)]));
+    const chunks = [];
+    for await (const chunk of createOpenAIAdapter({ providerName: 'LM Studio' }).chatStream('http://localhost:1234', 'model', [], defaultOptions())) chunks.push(chunk);
+    expect(chunks.map(c => c.delta).join('')).toBe('A');
+    expect(chunks.at(-1)).toMatchObject({ done: true, finishReason: reason, usage: { promptTokens: 12, completionTokens: 3 } });
+  });
+  it('does not guess stop for a disconnected stream, and processes its last text record', async () => {
+    mockFetch.mockResolvedValueOnce(sseResponse(['data:{"choices":[{"delta":{"content":"tail"}}]}']));
+    const chunks = [];
+    for await (const chunk of createOpenAIAdapter({ providerName: 'LM Studio' }).chatStream('http://localhost:1234', 'model', [], defaultOptions())) chunks.push(chunk);
+    expect(chunks.map(c => c.delta).join('')).toBe('tail'); expect(chunks.at(-1)?.finishReason).toBeNull();
+  });
+  it('surfaces an in-stream provider error instead of a successful terminal chunk', async () => {
+    mockFetch.mockResolvedValueOnce(sseResponse(['data:{"error":{"message":"model unloaded"}}']));
+    const consume = async () => { for await (const chunk of createOpenAIAdapter({ providerName: 'LM Studio' }).chatStream('http://localhost:1234', 'model', [], defaultOptions())) void chunk; };
+    await expect(consume()).rejects.toMatchObject({ kind: 'model-missing' });
+  });
+});
+
 beforeEach(() => {
-  vi.clearAllMocks();
+  mockFetch.mockReset();
   vi.stubGlobal('fetch', mockFetch);
 });
 
@@ -116,25 +151,22 @@ describe('createOpenAIAdapter', () => {
       expect(absent.finishReason).toBeNull();
     });
 
-    it('emits response_format json_schema envelope with strict:false when json', async () => {
-      mockFetch.mockResolvedValue(okResponse({
-        choices: [{ message: { content: '{}' } }],
-      }));
-
-      await adapter.generate(BASE, 'llama3', 'prompt', defaultOptions({
+    it('builds the non-strict JSON schema envelope only for enabled JSON mode', () => {
+      const options = {
         responseFormat: 'json',
         responseSchema: SAMPLE_SCHEMA,
         schemaName: 'statement_type',
-      }));
+      } as const;
 
-      const body = JSON.parse(mockFetch.mock.calls[0][1].body);
-      expect(body.response_format).toEqual({
+      expect(openAIResponseFormat(options, true)).toEqual({
         type: 'json_schema',
         json_schema: { name: 'statement_type', strict: false, schema: SAMPLE_SCHEMA },
       });
+      expect(openAIResponseFormat(options, false)).toBeUndefined();
+      expect(openAIResponseFormat({ responseFormat: 'text' }, true)).toBeUndefined();
     });
 
-    it('never emits json_object on the wire', async () => {
+    it('omits response_format on the wire with schema enforcement disabled', async () => {
       mockFetch.mockResolvedValue(okResponse({
         choices: [{ message: { content: '{}' } }],
       }));
@@ -145,8 +177,8 @@ describe('createOpenAIAdapter', () => {
         schemaName: 'x',
       }));
 
-      const serialized = String(mockFetch.mock.calls[0][1].body);
-      expect(serialized).not.toContain('json_object');
+      const body: unknown = JSON.parse(mockFetch.mock.calls[0][1].body);
+      expect(body).not.toHaveProperty('response_format');
     });
 
     it('throws when json mode has no responseSchema', async () => {
@@ -221,18 +253,16 @@ describe('createOpenAIAdapter', () => {
       expect(result.usage).toBeUndefined();
     });
 
-    it('returns empty string when choices is empty', async () => {
+    it('rejects an empty choices array as an invalid provider response', async () => {
       mockFetch.mockResolvedValue(okResponse({ choices: [] }));
-
-      const result = await adapter.generate(BASE, 'llama3', 'prompt', defaultOptions());
-      expect(result.text).toBe('');
+      await expect(adapter.generate(BASE, 'llama3', 'prompt', defaultOptions()))
+        .rejects.toMatchObject({ kind: 'invalid-response', retryable: false });
     });
 
-    it('returns empty string when choices is undefined', async () => {
+    it('rejects missing choices as an invalid provider response', async () => {
       mockFetch.mockResolvedValue(okResponse({}));
-
-      const result = await adapter.generate(BASE, 'llama3', 'prompt', defaultOptions());
-      expect(result.text).toBe('');
+      await expect(adapter.generate(BASE, 'llama3', 'prompt', defaultOptions()))
+        .rejects.toMatchObject({ kind: 'invalid-response', retryable: false });
     });
 
     it('throws LLMError with kind server-error on a 500', async () => {
@@ -383,16 +413,28 @@ describe('createOpenAIAdapter', () => {
 
     it('passes signal through to fetch', async () => {
       const controller = new AbortController();
+      mockFetch.mockImplementationOnce((_url, init: RequestInit) => new Promise<Response>((_, reject) => {
+        init.signal?.addEventListener('abort', () => reject(init.signal?.reason));
+      }));
+      const pending = adapter.generate(BASE, 'llama3', 'prompt', defaultOptions({ signal: controller.signal }));
+      expect(mockFetch.mock.calls[0][1].signal).toBe(controller.signal);
       controller.abort();
-      const opts = defaultOptions({ signal: controller.signal });
-
-      await expect(adapter.generate(BASE, 'llama3', 'prompt', opts)).rejects.toThrow();
+      await expect(pending).rejects.toBe(controller.signal.reason);
     });
   });
 
   // ── chatStream ─────────────────────────────────────────────────────────
 
   describe('chatStream', () => {
+    it('omits response_format from a text stream', async () => {
+      mockFetch.mockResolvedValueOnce(sseResponse(['data: [DONE]\n\n']));
+      const stream = adapter.chatStream(BASE, 'llama3', [], defaultOptions());
+      for await (const chunk of stream) void chunk;
+
+      const body: unknown = JSON.parse(mockFetch.mock.calls[0][1].body);
+      expect(body).not.toHaveProperty('response_format');
+    });
+
     it('sends POST to /v1/chat/completions with stream:true', async () => {
       const sseData = [
         'data: {"choices":[{"delta":{"content":"hi"}}]}\n\n',
@@ -526,26 +568,22 @@ describe('createOpenAIAdapter', () => {
       expect(deltas).toEqual(['ok']);
     });
 
-    it('skips malformed JSON in SSE data', async () => {
-      const sseData = [
-        'data: {broken json\n\n',
-        'data: {"choices":[{"delta":{"content":"good"}}]}\n\n',
-        'data: [DONE]\n\n',
-      ];
-      mockFetch.mockResolvedValue(sseResponse(sseData));
-
-      const deltas: string[] = [];
-      for await (const chunk of adapter.chatStream(BASE, 'llama3', [], defaultOptions())) {
-        if (chunk.delta) deltas.push(chunk.delta);
-      }
-
-      expect(deltas).toEqual(['good']);
+    it('stops at a broken event even when valid data follows', async () => {
+      mockFetch.mockResolvedValue(sseResponse(['data: {broken json\n\n',
+        'data: {"choices":[{"delta":{"content":"good"}}]}\n\ndata: [DONE]\n\n']));
+      const reader = adapter.chatStream(BASE, 'llama3', [], defaultOptions())[Symbol.asyncIterator]();
+      await expect(reader.next()).rejects.toMatchObject({ kind: 'invalid-response' });
     });
   });
 
   // ── listModels ─────────────────────────────────────────────────────────
 
   describe('listModels', () => {
+    it('does not reintroduce embeddings through the fallback endpoint', async () => {
+      mockFetch.mockResolvedValueOnce(okResponse({ models: [{ key: 'vectors', type: 'embedding' }] }));
+      await expect(adapter.listModels(BASE, new AbortController().signal)).resolves.toEqual([]);
+      expect(mockFetch).toHaveBeenCalledOnce();
+    });
     it('parses model IDs from native LM Studio API with context_length', async () => {
       mockFetch.mockResolvedValue(okResponse({
         models: [
@@ -632,9 +670,8 @@ describe('createOpenAIAdapter', () => {
 
   describe('checkStatus', () => {
     it('returns connected with models from native API', async () => {
-      // Connectivity check, then listModels (native endpoint succeeds)
       mockFetch
-        .mockResolvedValueOnce(okResponse({})) // connectivity check
+        .mockResolvedValueOnce(okResponse({ data: [{ id: 'llama3' }, { id: 'mistral' }] }))
         .mockResolvedValueOnce(okResponse({
           models: [
             { key: 'llama3', loaded_instances: [{ config: { context_length: 8192 } }] },
@@ -649,6 +686,22 @@ describe('createOpenAIAdapter', () => {
         { id: 'mistral', contextLength: undefined },
       ]);
       expect(result.selectedModel).toBe('llama3');
+      expect(mockFetch.mock.calls.map(([url]) => url)).toEqual([`${BASE}/v1/models`, `${BASE}/api/v1/models`]);
+    });
+
+    it('keeps the parsed compatibility catalog if native discovery fails', async () => {
+      mockFetch.mockResolvedValueOnce(okResponse({ data: [{ id: 'compat-model' }] }));
+      mockFetch.mockRejectedValueOnce(new Error('native discovery unavailable'));
+      const result = await adapter.checkStatus(BASE, new AbortController().signal);
+      expect(result).toEqual({ connected: true, models: [{ id: 'compat-model', contextLength: undefined }], selectedModel: 'compat-model' });
+      expect(mockFetch.mock.calls.map(([url]) => url)).toEqual([`${BASE}/v1/models`, `${BASE}/api/v1/models`]);
+    });
+
+    it('does not call a malformed compatibility catalog connected', async () => {
+      mockFetch.mockResolvedValueOnce(okResponse({ data: 'unreadable' }));
+      await expect(adapter.checkStatus(BASE, new AbortController().signal))
+        .resolves.toEqual({ connected: false, models: [], selectedModel: null });
+      expect(mockFetch).toHaveBeenCalledTimes(1);
     });
 
     it('returns null selectedModel when no models available', async () => {

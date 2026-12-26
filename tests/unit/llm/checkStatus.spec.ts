@@ -1,18 +1,18 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 import { checkLLMStatus } from '@/lib/llm/checkStatus';
 import { useSettingsStore } from '@/lib/store/settingsStore';
 
 // Mock fetch — the only external boundary (LLM HTTP calls go through here)
 const mockFetch = vi.fn();
-vi.stubGlobal('fetch', mockFetch);
+afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
 
 // ── Helpers ────────────────────────────────────────────────────────────────────
 
 function ollamaConnectedSequence(models: Array<{ name: string }> = []) {
-  // checkStatus hits /api/tags for connectivity, then listModels hits /api/tags again.
+  // The catalog reply supplies both connectivity and model names.
   const tags = { ok: true, status: 200, json: () => Promise.resolve({ models }) };
-  mockFetch.mockResolvedValueOnce(tags).mockResolvedValueOnce(tags);
+  mockFetch.mockResolvedValueOnce(tags).mockResolvedValueOnce(new Response(null, { status: 404 }));
 }
 
 function lmstudioConnectedSequence(models: Array<{ id: string }> = []) {
@@ -20,13 +20,14 @@ function lmstudioConnectedSequence(models: Array<{ id: string }> = []) {
     ok: true,
     status: 200,
     json: () => Promise.resolve({ data: models }),
-  }); // /v1/models
+  }).mockResolvedValueOnce(new Response(null, { status: 404 })); // native details unavailable
 }
 
 // ── Setup ──────────────────────────────────────────────────────────────────────
 
 beforeEach(() => {
-  vi.clearAllMocks();
+  vi.stubGlobal('fetch', mockFetch);
+  mockFetch.mockReset();
   localStorage.clear();
   useSettingsStore.setState({
     llmProvider: 'ollama',
@@ -107,4 +108,30 @@ describe('checkLLMStatus', () => {
     expect(result.models).toEqual([]);
     expect(result.selectedModel).toBeNull();
   });
+});
+
+describe.each(['lmstudio','ollama'] as const)('%s discovery timeout', provider => {
+  it.each([true, false])('retains a model list only if already received (%s)', async received => {
+    vi.useFakeTimers();
+    if (received) mockFetch.mockResolvedValueOnce(Response.json(provider === 'lmstudio'
+      ? { data: [{ id: 'alpha' }] } : { models: [{ name: 'alpha' }] }));
+    mockFetch.mockImplementationOnce((_url, { signal }: { signal: AbortSignal }) =>
+      new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason))));
+    const pending = checkLLMStatus('http://localhost:1234', provider, 'alpha');
+    await vi.advanceTimersByTimeAsync(5001);
+    expect(await pending).toEqual({ connected: received, models: received ? [{ id: 'alpha' }] : [],
+      selectedModel: received ? 'alpha' : null });
+    expect(mockFetch).toHaveBeenCalledTimes(received ? 2 : 1);
+  });
+});
+
+it.each([true, false])('keeps the native embedding exclusion even with other candidates (%s)', async mixed => {
+  const models = [{ key: 'vectors', type: 'embedding' },
+    ...(mixed ? [{ key: 'generic' }, { key: 'chat', type: 'llm' }] : [])];
+  mockFetch.mockResolvedValueOnce(Response.json({ data: models.map(m => ({ id: m.key })) }))
+    .mockResolvedValueOnce(Response.json({ models }));
+  const result = await checkLLMStatus('http://localhost:1234', 'lmstudio');
+  expect(result.connected).toBe(true);
+  expect(result.models.map(m => m.id)).toEqual(mixed ? ['generic', 'chat'] : []);
+  expect(result.selectedModel).toBe(mixed ? 'generic' : null);
 });

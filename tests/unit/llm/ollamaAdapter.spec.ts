@@ -1,18 +1,30 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
-// These tests exercise the on-wire schema path, which is currently disabled by the
-// ENFORCE_JSON_SCHEMA_ON_WIRE kill-switch (text mode by default). Force it on here so the
-// schema-sending code stays covered while the feature is dormant.
-vi.mock('@/lib/llm/types', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('@/lib/llm/types')>();
-  return { ...actual, ENFORCE_JSON_SCHEMA_ON_WIRE: true };
-});
-
-import { ollamaAdapter } from '@/lib/llm/ollamaAdapter';
+import { ollamaAdapter, ollamaResponseFormat } from '@/lib/llm/ollamaAdapter';
 import { isLLMError } from '@/lib/llm/types';
 import type { JSONSchema } from '@/lib/llm/types';
 
 const mockFetch = vi.fn();
+
+describe('stream completion contract for Chat', () => {
+  it.each(['stop', 'length'])('preserves %s and parses the final record without a newline', async reason => {
+    const wire = `${JSON.stringify({ message: { content: 'A' }, done: false })}\n${JSON.stringify({ message: { content: 'B' }, done: true, done_reason: reason, prompt_eval_count: 12, eval_count: 3 })}`;
+    mockFetch.mockResolvedValueOnce(new Response(new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode(wire.slice(0, 11))); c.enqueue(new TextEncoder().encode(wire.slice(11))); c.close(); } })));
+    const chunks = [];
+    for await (const chunk of ollamaAdapter.chatStream('http://localhost:11434', 'model', [], defaultOptions())) chunks.push(chunk);
+    expect(chunks.map(c => c.delta).join('')).toBe('AB');
+    expect(chunks.at(-1)).toMatchObject({ finishReason: reason, usage: { promptTokens: 12, completionTokens: 3 } });
+  });
+  it('labels synthetic EOF unknown and surfaces provider error frames', async () => {
+    mockFetch.mockResolvedValueOnce(new Response(new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode('{"message":{"content":"tail"}}')); c.close(); } })));
+    const chunks = [];
+    for await (const chunk of ollamaAdapter.chatStream('http://localhost:11434', 'model', [], defaultOptions())) chunks.push(chunk);
+    expect(chunks.at(-1)?.finishReason).toBeNull(); expect(chunks.map(c => c.delta).join('')).toBe('tail');
+    mockFetch.mockResolvedValueOnce(okResponse({}, ndjsonStream(['{"error":"engine failure"}'])));
+    const consume = async () => { for await (const chunk of ollamaAdapter.chatStream('http://localhost:11434', 'model', [], defaultOptions())) void chunk; };
+    await expect(consume()).rejects.toMatchObject({ kind: 'server-error' });
+  });
+});
 
 const SAMPLE_SCHEMA: JSONSchema = {
   type: 'object',
@@ -144,19 +156,15 @@ describe('ollamaAdapter.generate', () => {
     expect(noReason.finishReason).toBe('stop');
   });
 
-  it('emits format: <schema object> when responseFormat is json', async () => {
-    mockFetch.mockResolvedValueOnce(okResponse({ response: 'ok' }));
-
-    await ollamaAdapter.generate(baseUrl, model, 'prompt', {
-      ...defaultOptions(),
+  it('returns the schema object only for enabled JSON mode', () => {
+    const options = {
       responseFormat: 'json',
       responseSchema: SAMPLE_SCHEMA,
-      schemaName: 'statement_type',
-    });
+    } as const;
 
-    const body = JSON.parse(mockFetch.mock.calls[0][1].body);
-    expect(body.format).toEqual(SAMPLE_SCHEMA);
-    expect(body.format).not.toBe('json');
+    expect(ollamaResponseFormat(options, true)).toEqual(SAMPLE_SCHEMA);
+    expect(ollamaResponseFormat(options, false)).toBeUndefined();
+    expect(ollamaResponseFormat({ responseFormat: 'text' }, true)).toBeUndefined();
   });
 
   it('omits format when responseFormat is text', async () => {
@@ -244,12 +252,10 @@ describe('ollamaAdapter.generate', () => {
     expect(result.usage).toBeUndefined();
   });
 
-  it('returns empty string when response field missing', async () => {
+  it('rejects a missing response field as an invalid provider response', async () => {
     mockFetch.mockResolvedValueOnce(okResponse({}));
-
-    const result = await ollamaAdapter.generate(baseUrl, model, 'prompt', defaultOptions());
-
-    expect(result.text).toBe('');
+    await expect(ollamaAdapter.generate(baseUrl, model, 'prompt', defaultOptions()))
+      .rejects.toMatchObject({ kind: 'invalid-response', retryable: false });
   });
 
   it('throws LLMError with kind server-error on a 500', async () => {
@@ -356,7 +362,7 @@ describe('ollamaAdapter.generate — structured output', () => {
     expect(mockFetch).not.toHaveBeenCalled();
   });
 
-  it('never emits json_object on the wire', async () => {
+  it('omits format on the wire with schema enforcement disabled', async () => {
     mockFetch.mockResolvedValueOnce(okResponse({ response: '{}' }));
 
     await ollamaAdapter.generate(baseUrl, model, 'p', {
@@ -366,8 +372,8 @@ describe('ollamaAdapter.generate — structured output', () => {
       schemaName: 'x',
     });
 
-    const serialized = String(mockFetch.mock.calls[0][1].body);
-    expect(serialized).not.toContain('json_object');
+    const body: unknown = JSON.parse(mockFetch.mock.calls[0][1].body);
+    expect(body).not.toHaveProperty('format');
   });
 });
 
@@ -457,21 +463,15 @@ describe('ollamaAdapter.chatStream', () => {
     );
   });
 
-  it('skips malformed JSON lines', async () => {
-    const chunks: string[] = [];
+  it('stops at a malformed record between two valid records', async () => {
     mockFetch.mockResolvedValueOnce(okResponse({}, ndjsonStream([
-      'not-json-at-all',
       JSON.stringify({ message: { content: 'valid' }, done: false }),
       '{broken json',
-      JSON.stringify({ message: { content: '' }, done: true }),
+      JSON.stringify({ message: { content: 'later' }, done: true }),
     ])));
-
-    for await (const chunk of ollamaAdapter.chatStream(baseUrl, model, messages, defaultOptions())) {
-      chunks.push(chunk.delta);
-    }
-
-    // malformed lines are silently skipped; only valid JSON yields
-    expect(chunks).toEqual(['valid', '']);
+    const reader = ollamaAdapter.chatStream(baseUrl, model, messages, defaultOptions())[Symbol.asyncIterator]();
+    expect((await reader.next()).value.delta).toBe('valid');
+    await expect(reader.next()).rejects.toMatchObject({ kind: 'invalid-response' });
   });
 
   it('handles JSON split across chunks', async () => {
@@ -696,9 +696,6 @@ describe('ollamaAdapter.checkStatus', () => {
   const baseUrl = 'http://localhost:11434';
 
   it('returns connected with models on success', async () => {
-    // checkStatus hits /api/tags for connectivity …
-    mockFetch.mockResolvedValueOnce(okResponse({ models: [{ name: 'llama3' }] }));
-    // … then listModels fetches /api/tags again (no selectedModel → no enrichment).
     mockFetch.mockResolvedValueOnce(okResponse({ models: [{ name: 'llama3' }] }));
 
     const result = await ollamaAdapter.checkStatus(baseUrl, new AbortController().signal);
@@ -706,6 +703,8 @@ describe('ollamaAdapter.checkStatus', () => {
     expect(result.connected).toBe(true);
     expect(result.models).toEqual([{ id: 'llama3' }]);
     expect(result.selectedModel).toBe('llama3');
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+    expect(mockFetch.mock.calls[0][0]).toBe(`${baseUrl}/api/tags`);
   });
 
   it('returns disconnected on failure', async () => {
@@ -725,8 +724,6 @@ describe('ollamaAdapter.checkStatus', () => {
   });
 
   it('returns null selectedModel when no models', async () => {
-    // checkStatus /api/tags (ok, but we pass an empty list via the second fetch).
-    mockFetch.mockResolvedValueOnce(okResponse({ models: [] }));
     mockFetch.mockResolvedValueOnce(okResponse({ models: [] }));
 
     const result = await ollamaAdapter.checkStatus(baseUrl, new AbortController().signal);
@@ -734,5 +731,21 @@ describe('ollamaAdapter.checkStatus', () => {
     expect(result.connected).toBe(true);
     expect(result.models).toEqual([]);
     expect(result.selectedModel).toBeNull();
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the parsed catalog when selected-model metadata fails', async () => {
+    mockFetch.mockResolvedValueOnce(okResponse({ models: [{ name: 'selected' }] }));
+    mockFetch.mockRejectedValueOnce(new Error('show unavailable'));
+    const result = await ollamaAdapter.checkStatus(baseUrl, new AbortController().signal, 'selected');
+    expect(result).toMatchObject({ connected: true, models: [{ id: 'selected' }] });
+    expect(mockFetch.mock.calls.map(([url]) => url)).toEqual([`${baseUrl}/api/tags`, `${baseUrl}/api/show`]);
+  });
+
+  it('does not call a malformed catalog a valid empty catalog', async () => {
+    mockFetch.mockResolvedValueOnce(okResponse({ models: 'unreadable' }));
+    await expect(ollamaAdapter.checkStatus(baseUrl, new AbortController().signal))
+      .resolves.toEqual({ connected: false, models: [], selectedModel: null });
+    expect(mockFetch).toHaveBeenCalledTimes(1);
   });
 });

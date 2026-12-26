@@ -2,6 +2,8 @@
  * Shared types for LLM clients.
  */
 
+import type { RequestTrace, TransportTrace } from './requestDiagnostics';
+
 export type LLMProvider = 'ollama' | 'lmstudio';
 
 export interface LLMRuntimeConfig {
@@ -22,6 +24,7 @@ export interface ModelInfo {
 export type FailureKind =
   | 'server-unreachable' // network TypeError / DNS / connection refused     (transport retry)
   | 'server-error' // the server responded with a 5xx (transient)            (transport retry)
+  | 'server-output-error' // server could not parse the model's native output (manual retry)
   | 'timeout' // call exceeded its time budget; HTTP 408/504                 (transport retry)
   | 'model-missing' // 404 / model not loaded on the server (don't retry)
   | 'model-too-small' // window < MIN_VIABLE_CONTEXT_TOKENS (preflight, budgeting layer)
@@ -51,8 +54,9 @@ export class LLMError extends Error {
   constructor(
     message: string,
     public readonly kind: FailureKind,
+    options?: ErrorOptions,
   ) {
-    super(message);
+    super(message, options);
     this.name = 'LLMError';
   }
 
@@ -81,9 +85,15 @@ export interface JSONSchema {
   enum?: unknown[];
   additionalProperties?: boolean;
   description?: string;
+  anyOf?: JSONSchema[];
+  minimum?: number;
+  maximum?: number;
+  minLength?: number;
+  maxLength?: number;
 }
 
 export interface AdapterOptions {
+  diagnostics?: TransportTrace;
   temperature: number;
   responseFormat: 'json' | 'text';
   responseSchema?: JSONSchema;
@@ -95,6 +105,14 @@ export interface AdapterOptions {
   signal: AbortSignal;
 }
 
+// Chat delivers prose progressively. Structured responses use generateWithUsage.
+type TextStream<T> = Omit<T, 'responseFormat' | 'responseSchema' | 'schemaName'> & {
+  responseFormat: 'text';
+  responseSchema?: never;
+  schemaName?: never;
+};
+export type ChatStreamOptions = TextStream<LLMCallOptions>;
+
 export interface TokenUsage {
   promptTokens: number;
   completionTokens: number;
@@ -104,10 +122,13 @@ export interface ChatChunk {
   delta: string;
   usage?: TokenUsage;
   done: boolean;
+  /** Terminal provider reason; null means completion was not confirmed. */
+  finishReason?: FinishReason;
 }
 
 export interface StatusResult {
   connected: boolean;
+  embeddingsOnly?: boolean;
   models: ModelInfo[];
   selectedModel: string | null;
 }
@@ -130,7 +151,7 @@ export interface LLMAdapter {
     baseUrl: string,
     model: string,
     messages: { role: string; content: string }[],
-    options: AdapterOptions,
+    options: TextStream<AdapterOptions>,
   ): AsyncIterable<ChatChunk>;
   listModels(baseUrl: string, signal: AbortSignal, selectedModel?: string): Promise<ModelInfo[]>;
   checkStatus(baseUrl: string, signal: AbortSignal, selectedModel?: string): Promise<StatusResult>;
@@ -179,6 +200,11 @@ export const ENFORCE_JSON_SCHEMA_ON_WIRE = false;
 // ── Client Options ───────────────────────────────────────────────────────────
 
 export interface LLMCallOptions {
+  diagnostics?: RequestTrace;
+  /** Defaults to two transport attempts. Diagnostics can require a single request. */
+  maxAttempts?: 1 | 2;
+  /** Numerical-estimate lifetime only; never sent to the provider. */
+  budgetSessionId?: string;
   temperature?: number;
   topP?: number;
   maxOutputTokens?: number;
@@ -197,7 +223,7 @@ export interface LLMCallOptions {
 export interface LLMClient {
   generate(baseUrl: string, model: string, prompt: string, options: LLMCallOptions): Promise<string>;
   generateWithUsage(baseUrl: string, model: string, prompt: string, options: LLMCallOptions): Promise<{ text: string; usage?: TokenUsage; finishReason: FinishReason }>;
-  chatStream(baseUrl: string, model: string, messages: { role: string; content: string }[], options: LLMCallOptions): AsyncIterable<ChatChunk>;
-  listModels(baseUrl: string, selectedModel?: string): Promise<ModelInfo[]>;
+  chatStream(baseUrl: string, model: string, messages: { role: string; content: string }[], options: ChatStreamOptions): AsyncIterable<ChatChunk>;
+  listModels(baseUrl: string, selectedModel?: string, signal?: AbortSignal): Promise<ModelInfo[]>;
   checkStatus(baseUrl: string, selectedModel?: string): Promise<StatusResult>;
 }

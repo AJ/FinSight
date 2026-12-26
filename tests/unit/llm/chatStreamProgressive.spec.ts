@@ -1,71 +1,47 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { createClient } from '@/lib/llm/client';
+import { useSettingsStore } from '@/lib/store/settingsStore';
 
-/**
- * Gap-filler for chat streaming coverage.
- *
- * The live e2e (chatStreamProgressiveLive.spec.ts) verifies Layer 1 — the real LLM streams
- * multiple chunks over the wire. The retired DOM-sampling e2e tried to verify Layer 4 (the
- * screen paints progressively) but was racy. This test covers Layer 3 — the app's OWN stream
- * processing — deterministically: given a stream that emits chunks one at a time, chatStream
- * must yield each chunk separately (not buffer/coalesce them into one). Combined with the
- * Layer-1 e2e and ChatPanel's per-chunk append (for-await → updateMessage), this proves
- * progressive rendering end-to-end without racy screen sampling.
- */
-// Build a mocked SSE Response that emits the given content deltas one per chunk (with a small
-// delay between each, mimicking real token streaming), then the [DONE] sentinel.
-function mockSSEStream(deltas: string[], delayMs = 15): Response {
-  const encoder = new TextEncoder();
-  const stream = new ReadableStream<Uint8Array>({
-    async start(controller) {
-      for (const delta of deltas) {
-        controller.enqueue(
-          encoder.encode(`data: ${JSON.stringify({ choices: [{ delta: { content: delta } }] })}\n\n`),
-        );
-        await new Promise((r) => setTimeout(r, delayMs));
-      }
-      controller.enqueue(encoder.encode('data: [DONE]\n\n'));
-      controller.close();
-    },
-  });
-  return new Response(stream, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+const boundary = vi.fn<typeof fetch>();
+const encoder = new TextEncoder();
+beforeEach(() => {
+  boundary.mockReset();
+  vi.stubGlobal('fetch', boundary);
+  useSettingsStore.setState({ tokenBudgetProfiles: {} });
+});
+afterEach(() => { vi.unstubAllGlobals(); });
+
+function stream() {
+  return createClient('lmstudio').chatStream('http://localhost:1234', 'model',
+    [{ role: 'user', content: 'a'.repeat(1200) }], { responseFormat: 'text', stage: 'chat' });
 }
 
-describe('client.chatStream — progressive (per-chunk) yielding', () => {
-  let originalFetch: typeof globalThis.fetch;
-  beforeEach(() => {
-    originalFetch = globalThis.fetch;
-  });
-  afterEach(() => {
-    globalThis.fetch = originalFetch;
-    vi.restoreAllMocks();
-  });
+it('delivers each word before the next is sent, including a split UTF-8 character', async () => {
+  let send!: (bytes: Uint8Array) => void;
+  boundary.mockResolvedValueOnce(new Response(new ReadableStream<Uint8Array>({
+    start(controller) { send = bytes => controller.enqueue(bytes); },
+  })));
+  const iterator = stream()[Symbol.asyncIterator]();
+  for (const content of ['Hello', ' world', '₹']) {
+    const bytes = encoder.encode('data: ' + JSON.stringify({ choices: [{ delta: { content } }] }) + '\n\n');
+    for (const b of bytes) send(Uint8Array.of(b));
+    expect((await iterator.next()).value).toMatchObject({ delta: content, done: false });
+  }
+  send(encoder.encode('data: [DONE]\n\n'));
+  expect((await iterator.next()).value.done).toBe(true);
+  await iterator.return?.();
+});
 
-  it('yields each streamed chunk separately, not buffered into one', async () => {
-    const deltas = ['Hello', ' world', '!'];
-    globalThis.fetch = vi
-      .fn()
-      .mockResolvedValue(mockSSEStream(deltas)) as unknown as typeof globalThis.fetch;
-
-    const client = createClient('lmstudio');
-    const collected: string[] = [];
-    const timestamps: number[] = [];
-    for await (const chunk of client.chatStream('http://x', 'm', [{ role: 'user', content: 'hi' }], {
-      temperature: 0,
-      responseFormat: 'text',
-      signal: new AbortController().signal,
-    })) {
-      if (chunk.delta) {
-        collected.push(chunk.delta);
-        timestamps.push(Date.now());
-      }
-    }
-
-    // Per-chunk yielding: each stream delta surfaces as its own chunk (no coalescing/buffering).
-    expect(collected).toEqual(deltas);
-    // Progressive timing: chunks arrived spread over time, not all in one tick. The mock emits
-    // them ~delayMs apart; a buffering bug would yield them all at the end (~0 spread).
-    expect(timestamps).toHaveLength(deltas.length);
-    expect(timestamps[timestamps.length - 1] - timestamps[0], 'chunks should not all arrive in the same tick').toBeGreaterThan(0);
-  });
+it.each([300, -1, 2.4, 'invalid'])('records at most one usable input measurement for %s tokens', async count => {
+  const usage = { prompt_tokens: count, completion_tokens: 2 };
+  const events = [{ choices: [{ delta: { role: 'assistant' } }] },
+    { choices: [{ delta: { content: 'Hello' }, finish_reason: 'stop' }] },
+    { choices: [], usage }, { choices: [], usage }];
+  boundary.mockResolvedValueOnce(new Response(events.map(e => 'data: ' + JSON.stringify(e) + '\n\n').join('') + 'data: [DONE]'));
+  const chunks = [];
+  for await (const chunk of stream()) chunks.push(chunk);
+  expect(chunks.map(c => c.delta).join('')).toBe('Hello');
+  expect(chunks.filter(c => c.usage)).toHaveLength(count === 300 ? 1 : 0);
+  expect(Object.values(useSettingsStore.getState().tokenBudgetProfiles).flatMap(p => p.inputs))
+    .toEqual(count === 300 ? [{ characters: 1200, tokens: 300 }] : []);
 });

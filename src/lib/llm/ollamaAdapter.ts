@@ -1,41 +1,22 @@
 import type {
+  AdapterOptions,
   ModelInfo,
   TokenUsage,
-  ChatChunk,
   LLMAdapter,
-  FinishReason,
 } from './types';
-import { LLMError, type FailureKind } from './types';
+import { LLMError } from './types';
+import { assertStructuredOptions, statusToKind } from './adapterRequestValidation';
 import { ENFORCE_JSON_SCHEMA_ON_WIRE } from './types';
-import { debugWarn, debugError } from '@/lib/utils/debug';
+import { debugWarn, debugError, debugLog } from '@/lib/utils/debug';
+import { diagnosticHeaders } from './requestDiagnostics';
+import { generationFinish, streamRecord, streamUsage, optionalTokenCount, readSuccessfulJson, requireResponseObject, requireResponseText } from './responseValidation';
+import { readStreamLines } from './streamReaderCleanup';
 
-function statusToKind(status: number): FailureKind {
-  if (status === 404) return 'model-missing';
-  if (status === 408 || status === 504) return 'timeout';
-  if (status >= 500) return 'server-error';
-  return 'request-rejected';
-}
-
-/**
- * Enforce the structured-output option pairing at the adapter boundary (spec §7). A plain
- * Error (not LLMError): these are programmer mistakes, not provider outcomes. The single
- * choke point both providers pass through catches a forgotten schema before it reaches the
- * network.
- */
-function assertStructuredOptions(options: {
-  responseFormat: 'json' | 'text';
-  responseSchema?: unknown;
-  schemaName?: string;
-}): void {
-  if (options.responseFormat === 'json' && !options.responseSchema) {
-    throw new Error('responseFormat "json" requires responseSchema');
-  }
-  if (options.responseFormat === 'json' && !options.schemaName) {
-    throw new Error('responseFormat "json" requires schemaName');
-  }
-  if (options.responseFormat === 'text' && options.responseSchema) {
-    throw new Error('responseFormat "text" must not include responseSchema');
-  }
+export function ollamaResponseFormat(
+  options: Pick<AdapterOptions, 'responseFormat' | 'responseSchema'>,
+  enforceSchema: boolean,
+) {
+  return enforceSchema && options.responseFormat === 'json' ? options.responseSchema : undefined;
 }
 
 function parseNumCtx(parameters: string | undefined): number | undefined {
@@ -61,6 +42,7 @@ async function fetchModelContextLength(
   signal: AbortSignal,
 ): Promise<number | undefined> {
   try {
+    signal.throwIfAborted();
     const res = await fetch(`${baseUrl}/api/show`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -72,9 +54,36 @@ async function fetchModelContextLength(
     return (
       parseNumCtx(data.parameters) ?? parseArchContextLength(data.model_info)
     );
-  } catch {
+  } catch (error) {
+    if (signal.aborted) throw error;
     return undefined;
   }
+}
+
+function parseOllamaCatalog(value: unknown): ModelInfo[] | null {
+  if (!value || typeof value !== 'object' || !('models' in value) || !Array.isArray(value.models)) return null;
+  const models: ModelInfo[] = [];
+  for (const entry of value.models) {
+    if (!entry || typeof entry !== 'object' || !('name' in entry) || typeof entry.name !== 'string' || !entry.name) return null;
+    models.push({ id: entry.name });
+  }
+  return models;
+}
+
+async function fetchOllamaCatalog(baseUrl: string, signal: AbortSignal): Promise<ModelInfo[] | null> {
+  const res = await fetch(`${baseUrl}/api/tags`, { signal, cache: 'no-store' });
+  if (!res.ok) return null;
+  return parseOllamaCatalog(await res.json());
+}
+
+async function enrichSelectedOllamaModel(baseUrl: string, signal: AbortSignal,
+  models: ModelInfo[], selectedModel?: string): Promise<ModelInfo[]> {
+  if (!selectedModel) return models;
+  const index = models.findIndex(model => model.id === selectedModel);
+  if (index < 0) return models;
+  const contextLength = await fetchModelContextLength(baseUrl, selectedModel, signal);
+  if (contextLength !== undefined) models[index] = { id: selectedModel, contextLength };
+  return models;
 }
 
 export const ollamaAdapter: LLMAdapter = {
@@ -100,18 +109,17 @@ export const ollamaAdapter: LLMAdapter = {
       keep_alive: '10m',
       options: ollamaOptions,
     };
-    if (ENFORCE_JSON_SCHEMA_ON_WIRE && options.responseFormat === 'json') {
-      body.format = options.responseSchema;
-    }
+    body.format = ollamaResponseFormat(options, ENFORCE_JSON_SCHEMA_ON_WIRE);
     // System prompt delivered as a real system message (Ollama `system` field), not
     // concatenated into the user prompt (spec §8, bug 17).
     if (options.systemPrompt) {
       body.system = options.systemPrompt;
     }
 
+    if (options.diagnostics) debugLog({ file: 'lib/llm/ollamaAdapter.ts', method: 'generate' }, 'HTTP dispatch', options.diagnostics);
     const res = await fetch(`${baseUrl}/api/generate`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...diagnosticHeaders(options.diagnostics) },
       signal: options.signal,
       body: JSON.stringify(body),
     });
@@ -121,26 +129,22 @@ export const ollamaAdapter: LLMAdapter = {
       throw new LLMError(`Ollama generate error: ${text}`, statusToKind(res.status));
     }
 
-    const data = await res.json();
-    const text = data.response ?? '';
+    const data = requireResponseObject(await readSuccessfulJson(res, 'Ollama'), 'Ollama', 'body');
+    const text = requireResponseText(data.response, 'Ollama', 'response');
 
     if (!text || text.trim().length === 0) {
-      debugError('OllamaAdapter.generate', `Empty response from Ollama:\nModel: ${model},\nDone: ${data.done},\nEval Count: ${data.eval_count ?? 'none'},\nPrompt Eval Count: ${data.prompt_eval_count ?? 'none'},\nTotal Duration: ${data.total_duration ?? 'none'},\nLoad Duration: ${data.load_duration ?? 'none'},\nContext Length: ${data.context?.length ?? 'none'},\nResponse Keys: ${Object.keys(data).join(', ')}`);
+      debugError({ file: 'lib/llm/ollamaAdapter.ts', method: 'generate', sensitive: true }, 'OllamaAdapter.generate', `Empty response from Ollama:\nModel: ${model},\nDone: ${data.done},\nEval Count: ${data.eval_count ?? 'none'},\nPrompt Eval Count: ${data.prompt_eval_count ?? 'none'},\nTotal Duration: ${data.total_duration ?? 'none'},\nLoad Duration: ${data.load_duration ?? 'none'},\nResponse Keys: ${Object.keys(data).join(', ')}`);
     }
 
     const usage: TokenUsage | undefined =
       data.prompt_eval_count != null
         ? {
-            promptTokens: data.prompt_eval_count,
-            completionTokens: data.eval_count ?? 0,
+            promptTokens: optionalTokenCount(data.prompt_eval_count, 'Ollama', 'prompt_eval_count'),
+            completionTokens: optionalTokenCount(data.eval_count, 'Ollama', 'eval_count'),
           }
         : undefined;
 
-    // done_reason 'length' = the model hit its num_predict cap mid-generation —
-    // the response is truncated by definition, even if a prefix could be salvaged.
-    const finishReason: FinishReason =
-      data.done_reason === 'length' ? 'length' : data.done ? 'stop' : null;
-
+    const finishReason = generationFinish('Ollama', data.done_reason, data.done);
     return { text, usage, finishReason };
   },
 
@@ -178,98 +182,44 @@ export const ollamaAdapter: LLMAdapter = {
     }
     if (!res.body) throw new Error('No response body from Ollama');
 
-    const reader = res.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = '';
-    let lastUsage: TokenUsage | undefined;
-    let sawDone = false;
-
-    try {
-      while (true) {
-        const { done: readDone, value } = await reader.read();
-        if (readDone) break;
-
-        buffer += decoder.decode(value, { stream: true });
-        const lines = buffer.split('\n');
-        buffer = lines.pop() ?? '';
-
-        for (const line of lines) {
-          const trimmed = line.trim();
-          if (!trimmed) continue;
-          try {
-            const parsed = JSON.parse(trimmed);
-            const delta = parsed.message?.content ?? '';
-            const isDone = parsed.done === true;
-            if (isDone && parsed.eval_count != null) {
-              lastUsage = {
-                promptTokens: parsed.prompt_eval_count ?? 0,
-                completionTokens: parsed.eval_count ?? 0,
-              };
-            }
-            yield { delta, done: isDone, usage: isDone ? lastUsage : undefined } as ChatChunk;
-            if (isDone) {
-              sawDone = true;
-              return;
-            }
-          } catch {
-            // Skip malformed lines
-          }
-        }
+    for await (const line of readStreamLines(res.body)) {
+      const parsed = streamRecord(line, 'Ollama');
+      if (parsed.error) throw new LLMError(`Ollama chat error: ${String(parsed.error)}`, 'server-error');
+      const done = parsed.done === true;
+      if ((parsed.done !== undefined && typeof parsed.done !== 'boolean') || (!done && parsed.done_reason != null)) {
+        throw new LLMError('Invalid Ollama stream completion.', 'invalid-response');
       }
-      // Stream ended without an explicit done frame — emit a synthetic terminal
-      // chunk so consumers always see a `done: true` (bug 10).
-      if (!sawDone) yield { delta: '', done: true, usage: lastUsage } as ChatChunk;
-    } finally {
-      reader.releaseLock();
+      const message = done && parsed.message == null ? {} : requireResponseObject(parsed.message, 'Ollama', 'message');
+      const delta = message.content == null ? '' : requireResponseText(message.content, 'Ollama', 'content');
+      if (done) {
+        yield { delta, done, finishReason: generationFinish('Ollama', parsed.done_reason, true),
+          usage: streamUsage(parsed.prompt_eval_count, parsed.eval_count) };
+        return;
+      }
+      yield { delta, done };
     }
+    yield { delta: '', done: true, finishReason: null };
   },
 
   async listModels(baseUrl, signal, selectedModel) {
     try {
-      const res = await fetch(`${baseUrl}/api/tags`, {
-        signal,
-        cache: 'no-store',
-      });
-      if (!res.ok) return [];
-      const data = await res.json();
-      const names: string[] = (data.models || []).map(
-        (m: { name: string }) => m.name,
-      );
-
-      const results: ModelInfo[] = names.map((name) => ({ id: name }));
-
-      // Enrich only the selected model on demand (one /api/show call), not the
-      // whole list. Fixes the first-5-only coverage cliff.
-      if (selectedModel) {
-        const idx = results.findIndex((m) => m.id === selectedModel);
-        if (idx >= 0) {
-          const contextLength = await fetchModelContextLength(
-            baseUrl,
-            selectedModel,
-            signal,
-          );
-          if (contextLength !== undefined)
-            results[idx] = { id: selectedModel, contextLength };
-        }
-      }
-      return results;
+      signal.throwIfAborted();
+      const models = await fetchOllamaCatalog(baseUrl, signal);
+      return models ? enrichSelectedOllamaModel(baseUrl, signal, models, selectedModel) : [];
     } catch (error) {
-      debugWarn('OllamaAdapter', 'listModels failed:', error);
+      if (signal.aborted) throw error;
+      debugWarn({ file: 'lib/llm/ollamaAdapter.ts', method: 'listModels', sensitive: true }, 'OllamaAdapter', 'listModels failed:', error);
       return [];
     }
   },
 
   async checkStatus(baseUrl, signal, selectedModel) {
-    // Hit /api/tags (the model API), not the bare baseUrl — a 200 here genuinely
-    // means the model API is reachable.
     try {
-      const res = await fetch(`${baseUrl}/api/tags`, {
-        signal,
-        cache: 'no-store',
-      });
-      if (!res.ok)
-        return { connected: false, models: [], selectedModel: null };
-      const models = await this.listModels(baseUrl, signal, selectedModel);
+      const catalog = await fetchOllamaCatalog(baseUrl, signal);
+      if (!catalog) return { connected: false, models: [], selectedModel: null };
+      // The tags endpoint already established connectivity. A slow /api/show
+      // only leaves capacity unknown. listModels still honours caller cancellation.
+      const models = await enrichSelectedOllamaModel(baseUrl, signal, catalog, selectedModel).catch(() => catalog);
       return {
         connected: true,
         models,

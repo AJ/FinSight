@@ -1,35 +1,25 @@
-import type { TokenUsage, ChatChunk, LLMAdapter, FinishReason } from './types';
+import type { AdapterOptions, TokenUsage, LLMAdapter, FinishReason, ModelInfo } from './types';
 import { LLMError, type FailureKind } from './types';
+import { assertStructuredOptions, statusToKind } from './adapterRequestValidation';
 import { ENFORCE_JSON_SCHEMA_ON_WIRE } from './types';
-import { debugWarn, debugError } from '@/lib/utils/debug';
+import { debugWarn, debugError, debugLog } from '@/lib/utils/debug';
+import { diagnosticHeaders } from './requestDiagnostics';
+import { generationFinish, streamRecord, streamUsage, optionalTokenCount, readSuccessfulJson, requireResponseObject, requireResponseText } from './responseValidation';
+import { readStreamLines } from './streamReaderCleanup';
 
-function statusToKind(status: number): FailureKind {
-  if (status === 404) return 'model-missing';
-  if (status === 408 || status === 504) return 'timeout';
-  if (status >= 500) return 'server-error';
-  return 'request-rejected';
-}
-
-/**
- * Enforce the structured-output option pairing at the adapter boundary (spec §7). A plain
- * Error (not LLMError): these are programmer mistakes, not provider outcomes. The single
- * choke point both providers pass through catches a forgotten schema before it reaches the
- * network.
- */
-function assertStructuredOptions(options: {
-  responseFormat: 'json' | 'text';
-  responseSchema?: unknown;
-  schemaName?: string;
-}): void {
-  if (options.responseFormat === 'json' && !options.responseSchema) {
-    throw new Error('responseFormat "json" requires responseSchema');
-  }
-  if (options.responseFormat === 'json' && !options.schemaName) {
-    throw new Error('responseFormat "json" requires schemaName');
-  }
-  if (options.responseFormat === 'text' && options.responseSchema) {
-    throw new Error('responseFormat "text" must not include responseSchema');
-  }
+export function openAIResponseFormat(
+  options: Pick<AdapterOptions, 'responseFormat' | 'responseSchema' | 'schemaName'>,
+  enforceSchema: boolean,
+) {
+  if (!enforceSchema || options.responseFormat !== 'json') return undefined;
+  return {
+    type: 'json_schema',
+    json_schema: {
+      name: options.schemaName,
+      strict: false,
+      schema: options.responseSchema,
+    },
+  };
 }
 
 /**
@@ -40,6 +30,11 @@ function assertStructuredOptions(options: {
 function classifyProviderError(responseText: string, status: number): FailureKind {
   let kind = statusToKind(status);
   const lower = responseText.toLowerCase();
+  // Some engines wrap generation/parser failures in HTTP 400. This is not a
+  // malformed application request, nor a reason to repeat it automatically.
+  if (lower.includes('model produced output that does not match the expected peg-native format')) {
+    return 'server-output-error';
+  }
   if (lower.includes('not found') || lower.includes('failed to load') || lower.includes('unloaded')) {
     kind = 'model-missing';
   }
@@ -82,15 +77,39 @@ export interface OpenAIAdapterConfig {
   providerName: string;
 }
 
-interface OpenAIModelEntry {
-  id: string;
-  loaded_instances?: { config?: { context_length?: number } }[];
+interface Catalog {
+  models: ModelInfo[];
+  embeddingsOnly: boolean;
 }
 
-interface NativeLMStudioModelEntry {
-  key?: string;
-  id?: string;
-  loaded_instances?: { config?: { context_length?: number } }[];
+function parseModelCatalog(value: unknown, field: 'models' | 'data'): Catalog | null {
+  if (!value || typeof value !== 'object') return null;
+  const entries = (value as Record<string, unknown>)[field];
+  if (!Array.isArray(entries)) return null;
+  const models: ModelInfo[] = [];
+  for (const entry of entries) {
+    if (!entry || typeof entry !== 'object') return null;
+    if ('type' in entry && entry.type === 'embedding') continue;
+    const id = field === 'models'
+      ? ('key' in entry && typeof entry.key === 'string' && entry.key) || ('id' in entry && entry.id)
+      : 'id' in entry && entry.id;
+    if (typeof id !== 'string' || !id) return null;
+    const instances = 'loaded_instances' in entry && Array.isArray(entry.loaded_instances) ? entry.loaded_instances : [];
+    const instance = instances[0];
+    const config = instance && typeof instance === 'object' && 'config' in instance ? instance.config : undefined;
+    const candidate = config && typeof config === 'object' && 'context_length' in config ? config.context_length : undefined;
+    const contextLength = typeof candidate === 'number' && Number.isFinite(candidate) && candidate > 0 ? candidate : undefined;
+    models.push({ id, contextLength });
+  }
+  return { models, embeddingsOnly: entries.length > 0 && models.length === 0 };
+}
+
+async function fetchModelCatalog(baseUrl: string, signal: AbortSignal,
+  endpoint: '/api/v1/models' | '/v1/models'): Promise<Catalog | null> {
+  const res = await fetch(`${baseUrl}${endpoint}`, { signal, cache: 'no-store' });
+  if (!res.ok) return null;
+  const value: unknown = await res.json();
+  return parseModelCatalog(value, endpoint === '/api/v1/models' ? 'models' : 'data');
 }
 
 export function createOpenAIAdapter(config: OpenAIAdapterConfig): LLMAdapter {
@@ -117,20 +136,12 @@ export function createOpenAIAdapter(config: OpenAIAdapterConfig): LLMAdapter {
       if (options.topP != null) {
         body.top_p = options.topP;
       }
-      if (ENFORCE_JSON_SCHEMA_ON_WIRE && options.responseFormat === 'json') {
-        body.response_format = {
-          type: 'json_schema',
-          json_schema: {
-            name: options.schemaName,
-            strict: false,
-            schema: options.responseSchema,
-          },
-        };
-      }
+      body.response_format = openAIResponseFormat(options, ENFORCE_JSON_SCHEMA_ON_WIRE);
 
+      if (options.diagnostics) debugLog({ file: 'lib/llm/openaiAdapter.ts', method: 'generate' }, 'HTTP dispatch', options.diagnostics);
       const res = await fetch(`${baseUrl}/v1/chat/completions`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...diagnosticHeaders(options.diagnostics) },
         signal: options.signal,
         body: JSON.stringify(body),
       });
@@ -143,21 +154,23 @@ export function createOpenAIAdapter(config: OpenAIAdapterConfig): LLMAdapter {
         );
       }
 
-      const data = await res.json();
-      const text = data.choices?.[0]?.message?.content ?? '';
-      // 'length' means the model hit its output-token cap mid-generation — the
-      // response is truncated by definition, even if a prefix could be salvaged.
-      const rawFinish = data.choices?.[0]?.finish_reason;
-      const finishReason: FinishReason =
-        rawFinish === 'length' ? 'length' : rawFinish === 'stop' ? 'stop' : null;
+      const data = requireResponseObject(await readSuccessfulJson(res, config.providerName), config.providerName, 'body');
+      if (!Array.isArray(data.choices) || data.choices.length === 0) {
+        throw new LLMError(`${config.providerName} returned an invalid response: choices must contain a result.`, 'invalid-response');
+      }
+      const choice = requireResponseObject(data.choices[0], config.providerName, 'choices[0]');
+      const message = requireResponseObject(choice.message, config.providerName, 'choices[0].message');
+      const text = requireResponseText(message.content, config.providerName, 'choices[0].message.content');
+      const finishReason = generationFinish(config.providerName, choice.finish_reason);
 
       if (!text || text.trim().length === 0) {
-        const choice = data.choices?.[0];
-        debugError('OpenAIAdapter.generate', `Empty response from ${config.providerName}:\nModel: ${model},\nHTTP Status: ${res.status},\nRequest Messages: ${JSON.stringify((body.messages as { role: string; content: string }[] | undefined)?.map(m => ({ role: m.role, contentLength: m.content?.length ?? 0 })))},\nRequest Temperature: ${body.temperature},\nRequest Max Tokens: ${body.max_tokens ?? 'unset'},\nChoices Count: ${data.choices?.length ?? 0},\nFirst Choice Keys: ${choice ? Object.keys(choice).join(', ') : 'none'},\nMessage Keys: ${choice?.message ? Object.keys(choice.message).join(', ') : 'none'},\nContent Null: ${choice?.message?.content == null},\nFinish Reason: ${choice?.finish_reason ?? 'none'},\nUsage: ${data.usage ? `${data.usage.prompt_tokens}+${data.usage.completion_tokens}` : 'none'}`);
+        debugError({ file: 'lib/llm/openaiAdapter.ts', method: 'generate', sensitive: true }, 'OpenAIAdapter.generate', `Empty response from ${config.providerName}:\nModel: ${model},\nHTTP Status: ${res.status},\nRequest Messages: ${JSON.stringify((body.messages as { role: string; content: string }[] | undefined)?.map(m => ({ role: m.role, contentLength: m.content?.length ?? 0 })))},\nRequest Temperature: ${body.temperature},\nRequest Max Tokens: ${body.max_tokens ?? 'unset'},\nChoices Count: ${data.choices.length},\nFirst Choice Keys: ${Object.keys(choice).join(', ')},\nMessage Keys: ${Object.keys(message).join(', ')},\nContent Null: ${message.content == null},\nFinish Reason: ${choice.finish_reason ?? 'none'}`);
       }
 
-      const usage: TokenUsage | undefined = data.usage
-        ? { promptTokens: data.usage.prompt_tokens ?? 0, completionTokens: data.usage.completion_tokens ?? 0 }
+      const usageRecord = data.usage == null ? undefined : requireResponseObject(data.usage, config.providerName, 'usage');
+      const usage: TokenUsage | undefined = usageRecord
+        ? { promptTokens: optionalTokenCount(usageRecord.prompt_tokens, config.providerName, 'usage.prompt_tokens'),
+            completionTokens: optionalTokenCount(usageRecord.completion_tokens, config.providerName, 'usage.completion_tokens') }
         : undefined;
 
       return { text, usage, finishReason };
@@ -177,16 +190,6 @@ export function createOpenAIAdapter(config: OpenAIAdapterConfig): LLMAdapter {
       if (options.topP != null) {
         body.top_p = options.topP;
       }
-      if (ENFORCE_JSON_SCHEMA_ON_WIRE && options.responseFormat === 'json') {
-        body.response_format = {
-          type: 'json_schema',
-          json_schema: {
-            name: options.schemaName,
-            strict: false,
-            schema: options.responseSchema,
-          },
-        };
-      }
 
       const res = await fetch(`${baseUrl}/v1/chat/completions`, {
         method: 'POST',
@@ -204,99 +207,70 @@ export function createOpenAIAdapter(config: OpenAIAdapterConfig): LLMAdapter {
       }
       if (!res.body) throw new Error(`No response body from ${config.providerName}`);
 
-      const reader = res.body.getReader();
-      const decoder = new TextDecoder();
-      let buffer = '';
-      let lastUsage: TokenUsage | undefined;
-      let sawDone = false;
-
-      try {
-        while (true) {
-          const { done: readDone, value } = await reader.read();
-          if (readDone) break;
-
-          buffer += decoder.decode(value, { stream: true });
-          const lines = buffer.split('\n');
-          buffer = lines.pop() ?? '';
-
-          for (const line of lines) {
-            const trimmed = line.trim();
-            if (!trimmed || !trimmed.startsWith('data: ')) continue;
-
-            const data = trimmed.slice(6);
-            if (data === '[DONE]') {
-              // Attach the last-seen usage (bug 12) so a consumer reading the
-              // terminal chunk still gets token counts.
-              sawDone = true;
-              yield { delta: '', done: true, usage: lastUsage } as ChatChunk;
-              return;
-            }
-
-            try {
-              const parsed = JSON.parse(data);
-              const delta = parsed.choices?.[0]?.delta?.content ?? '';
-              if (parsed.usage) {
-                lastUsage = {
-                  promptTokens: parsed.usage.prompt_tokens ?? 0,
-                  completionTokens: parsed.usage.completion_tokens ?? 0,
-                };
-              }
-              yield { delta, done: false, usage: lastUsage } as ChatChunk;
-            } catch {
-              // Skip malformed lines
-            }
-          }
+      let usage: TokenUsage | undefined;
+      let finishReason: FinishReason = null;
+      for await (const line of readStreamLines(res.body)) {
+        // Comments and event metadata are not response data.
+        if (!line.startsWith('data:')) continue;
+        const data = line.slice(5).trim();
+        if (data === '[DONE]') break;
+        const parsed = streamRecord(data, config.providerName);
+        if (parsed.error) throw new LLMError(parseProviderError(data, config.providerName), classifyProviderError(data, 500));
+        if (parsed.usage && typeof parsed.usage === 'object') {
+          const counts = parsed.usage as Record<string, unknown>;
+          usage = streamUsage(counts.prompt_tokens, counts.completion_tokens) ?? usage;
         }
-        // Stream ended without an explicit [DONE] (e.g. mid-stream disconnect on an
-        // OpenAI-compatible server) — emit a synthetic terminal chunk (spec §8, bug 10).
-        if (!sawDone) yield { delta: '', done: true, usage: lastUsage } as ChatChunk;
-      } finally {
-        reader.releaseLock();
+        if (parsed.choices == null && parsed.usage != null) continue;
+        if (!Array.isArray(parsed.choices)) throw new LLMError('Invalid stream choices.', 'invalid-response');
+        if (!parsed.choices.length) continue;
+        const choice = requireResponseObject(parsed.choices[0], config.providerName, 'choice');
+        if (choice.finish_reason != null) finishReason = generationFinish(config.providerName, choice.finish_reason);
+        if (choice.delta == null && choice.finish_reason != null) continue;
+        const delta = requireResponseObject(choice.delta, config.providerName, 'delta');
+        yield { delta: delta.content == null ? '' : requireResponseText(delta.content, config.providerName, 'content'), done: false };
       }
+      // Providers can send counters more than once. Report them only at the end.
+      yield { delta: '', done: true, usage, finishReason };
     },
 
     async listModels(baseUrl, signal) {
+      signal.throwIfAborted();
       // LM Studio's endpoints already return context_length natively, so the
       // selectedModel hint (3rd param on the interface) is not needed here and is
       // omitted — a narrower signature still satisfies LLMAdapter.listModels.
       // Try native LM Studio API for richer model info (context_length)
       try {
-        const res = await fetch(`${baseUrl}/api/v1/models`, { signal, cache: 'no-store' });
-        if (res.ok) {
-          const data = await res.json();
-          const models = data.models || [];
-          if (models.length > 0) {
-            return models.map((m: NativeLMStudioModelEntry) => ({
-              id: m.key || m.id,
-              contextLength: m.loaded_instances?.[0]?.config?.context_length,
-            }));
-          }
-        }
-      } catch {
+        const native = await fetchModelCatalog(baseUrl, signal, '/api/v1/models');
+        if (native && (native.models.length || native.embeddingsOnly)) return native.models;
+      } catch (error) {
+        if (signal.aborted) throw error;
         // Fall through to OpenAI-compatible endpoint
       }
 
       // Fallback: OpenAI-compatible endpoint (model IDs only, no context_length)
       try {
-        const res = await fetch(`${baseUrl}/v1/models`, { signal, cache: 'no-store' });
-        if (!res.ok) return [];
-        const data = await res.json();
-        return (data.data || []).map((m: OpenAIModelEntry) => ({
-          id: m.id,
-          contextLength: m.loaded_instances?.[0]?.config?.context_length,
-        }));
+        signal.throwIfAborted();
+        return (await fetchModelCatalog(baseUrl, signal, '/v1/models'))?.models ?? [];
       } catch (error) {
-        debugWarn(config.providerName, 'listModels failed:', error);
+        if (signal.aborted) throw error;
+        debugWarn({ file: 'lib/llm/openaiAdapter.ts', method: 'listModels', sensitive: true }, config.providerName, 'listModels failed:', error);
         return [];
       }
     },
 
     async checkStatus(baseUrl, signal) {
       try {
-        const res = await fetch(`${baseUrl}/v1/models`, { signal, cache: 'no-store' });
-        if (!res.ok) return { connected: false, models: [], selectedModel: null };
-
-        const models = await this.listModels(baseUrl, signal);
+        const compatible = await fetchModelCatalog(baseUrl, signal, '/v1/models');
+        if (!compatible) return { connected: false, models: [], selectedModel: null };
+        let native: Catalog | null = null;
+        try {
+          native = await fetchModelCatalog(baseUrl, signal, '/api/v1/models');
+        } catch {
+          // checkStatus owns a timeout. Optional details cannot invalidate a successful probe.
+        }
+        const catalog = native && (native.models.length || native.embeddingsOnly) ? native : compatible;
+        const { models } = catalog;
+        if (catalog.embeddingsOnly) return { connected: true, models, selectedModel: null, embeddingsOnly: true };
         return { connected: true, models, selectedModel: models[0]?.id ?? null };
       } catch {
         return { connected: false, models: [], selectedModel: null };

@@ -4,6 +4,7 @@ import type {
   LLMClient,
   LLMProvider,
   ChatChunk,
+  ChatStreamOptions,
   ModelInfo,
   StatusResult,
   TokenUsage,
@@ -224,7 +225,7 @@ export function createClient(provider: LLMProvider): LLMClient {
       return (await this.generateWithUsage(baseUrl, model, prompt, options)).text;
     },
 
-    async *chatStream(baseUrl, model, messages, options: LLMCallOptions): AsyncIterable<ChatChunk> {
+    async *chatStream(baseUrl, model, messages, options: ChatStreamOptions): AsyncIterable<ChatChunk> {
       // Frozen (spec §12): chat temperature default 0.7; chat always passes 0.05.
       const temperature = options.temperature ?? 0.7;
       const request = createAbortSignal(
