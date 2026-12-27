@@ -160,6 +160,9 @@ for (const failure of ['offline', 'empty']) {
     await refresh.click();
     const message = failure === 'offline' ? /Cannot reach LM Studio/ : /no models are available/i;
     await expect(page.getByText(message)).toBeVisible();
+    await expect(page.getByText('Disconnected', { exact: true })).toHaveCount(failure === 'offline' ? 1 : 0);
+    await expect(page.getByText('Quick Start', { exact: true })).toHaveCount(failure === 'offline' ? 1 : 0);
+    await expect(page.getByText(/Connect to LM Studio first/)).toHaveCount(0);
     await expect(page.locator('#model-select')).toHaveCount(0);
     const upload = await openUpload(page);
     await expect(upload.getByText(message)).toBeVisible();
@@ -253,3 +256,41 @@ for (const height of [720, 768]) {
     await expect(upload).toHaveCount(0);
   });
 }
+
+test('Settings keeps a manually chosen model and its capacity without generating a calibration request', async ({ page, context }) => {
+  await setupTestContext(context);
+  const posts: string[] = [];
+  await page.route(saved + '/**', route => {
+    const request = route.request();
+    if (request.method() === 'POST') posts.push(request.url());
+    const models = ['first', 'second'].map((key, i) => ({
+      key, type: 'llm', loaded_instances: [{ config: { context_length: i ? 16384 : 8192 } }],
+    }));
+    return route.fulfill({ json: request.url().includes('/api/v1/models')
+      ? { models } : { data: models.map(({ key }) => ({ id: key })) } });
+  });
+  await page.goto('/settings');
+  const model = page.locator('#model-select');
+  await expect(model).toContainText('first');
+  await model.click();
+  await page.getByRole('option', { name: 'second' }).click();
+  await expect(model).toContainText('second');
+  await page.reload();
+  await expect(model).toContainText('second');
+  expect(await page.evaluate(() => JSON.parse(localStorage.getItem('settings-storage')!).state))
+    .toMatchObject({ llmModel: 'second', llmModelContextLength: 16384 });
+  expect(posts).toEqual([]);
+  await page.locator('#llm-url').fill('http://localhost:1235');
+  await expect(page.getByText('Connect to see the available models.')).toBeVisible();
+  await expect(page.getByText(/No models found|Disconnected/)).toHaveCount(0);
+});
+
+test('Settings distinguishes an embedding-only catalog from an unreachable server', async ({ page, context }) => {
+  await setupTestContext(context);
+  await page.route(saved + '/**', route => route.fulfill({ json: route.request().url().includes('/api/v1/models')
+    ? { models: [{ key: 'vectors', type: 'embedding' }] } : { data: [{ id: 'vectors' }] } }));
+  await page.goto('/settings');
+  await expect(page.getByText(/Connected to LM Studio, but no language models are available/)).toBeVisible();
+  await expect(page.getByText(/Disconnected|Quick Start|No models found/)).toHaveCount(0);
+  await expect(page.locator('#model-select')).toHaveCount(0);
+});

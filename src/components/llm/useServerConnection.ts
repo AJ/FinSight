@@ -19,6 +19,7 @@ export function useServerConnection(options: {
   const [provider, setProviderValue] = useState<LLMProvider | null>(options.initialProvider);
   const [url, setUrlValue] = useState(options.initialUrl);
   const [state, setState] = useState<ConnectionState>(options.initialState === 'disconnected' ? 'idle' : options.initialState ?? 'idle');
+  const [unreachable, setUnreachable] = useState(false);
   const [error, setError] = useState<string | null>(options.initialError ?? null);
   const [models, setModels] = useState<ModelInfo[]>(options.initialModels ?? []);
   const [catalog, setCatalog] = useState<{ provider: LLMProvider; baseUrl: string; models: ModelInfo[] } | null>(null);
@@ -29,6 +30,7 @@ export function useServerConnection(options: {
   const editing = useRef(false);
 
   const showResult = useCallback((server: PreparedServer, result: StatusResult) => {
+    setUnreachable(!result.connected);
     const usable = result.connected && result.models.length > 0;
     setModels(usable ? result.models : []);
     setCatalog(usable ? { provider: server.provider, baseUrl: server.baseUrl, models: result.models } : null);
@@ -68,6 +70,7 @@ export function useServerConnection(options: {
     setRememberRemote(false);
     run.current++;
     setState('idle');
+    setUnreachable(false);
     setError(null);
     setModels([]);
     setCatalog(null);
@@ -92,6 +95,7 @@ export function useServerConnection(options: {
     setState('connecting');
     setModels([]);
     setCatalog(null);
+    setUnreachable(false);
     setError(null);
     const saved = getLlmRuntime(useSettingsStore.getState());
     const preferredModel = saved.provider === server.provider ? saved.model : null;
@@ -175,7 +179,7 @@ export function useServerConnection(options: {
 
   return {
     provider, url, state, error, models, catalog: catalog && { ...catalog, onError: setError }, pendingServer, rememberRemote,
-    isConnecting: state === 'connecting', setProvider, setUrl, connect, connectSaved,
+    unreachable, isConnecting: state === 'connecting', setProvider, setUrl, connect, connectSaved,
     confirmRemote, cancelRemote, setRememberRemote,
   };
 }

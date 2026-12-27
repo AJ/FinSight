@@ -185,7 +185,15 @@ export const useSettingsStore = create<SettingsStore>()(
       setCurrency: (currency) => {
         if (currency.code === get().currency.code) return true;
         if (getBaseCurrencyLock() !== 'unlocked') return false;
-        set({ currency });
+        const previous = get().currency;
+        try {
+          set({ currency });
+        } catch (error) {
+          // Persist publishes the new preference before writing it. A second
+          // rejected write still restores the currency used by the running app.
+          try { set({ currency: previous }); } catch { /* Report the original error. */ }
+          throw error;
+        }
         return true;
       },
       setDateFormat: (format) => set({ dateFormat: format }),

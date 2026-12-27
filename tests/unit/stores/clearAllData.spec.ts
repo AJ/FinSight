@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
 
 import { clearAllUserData } from '@/lib/store/clearAllData';
 import { useTransactionStore } from '@/lib/store/transactionStore';
@@ -12,7 +12,6 @@ import { useSettingsStore } from '@/lib/store/settingsStore';
 import { useOnboardingStore } from '@/lib/store/onboardingStore';
 import { makeTransactions } from '@tests/unit/factories';
 import type { CreditCardStatement } from '@/types/creditCard';
-import type { Insight } from '@/lib/insights/types';
 import type { MerchantRuleDecision } from '@/lib/categorization/merchantRules';
 import type { RecurringPayment } from '@/lib/recurring/types';
 import { SourceType } from '@/models';
@@ -67,6 +66,11 @@ describe('clearAllUserData', () => {
   it('empties every data store', () => {
     // Seed each data store with at least one real item via its public API.
     useTransactionStore.getState().addTransactions(makeTransactions(2));
+    useTransactionStore.getState().addBankSummary({ id: 'summary', accountNumber: '1234',
+      bankName: 'Example Bank', statementDate: '2024-06-01', openingBalance: 5000,
+      closingBalance: 3000, statementPeriodStart: '2024-05-01', statementPeriodEnd: '2024-05-31' });
+    useTransactionStore.getState().toggleSelection(useTransactionStore.getState().transactions[0].id);
+    useChatStore.getState().setModel('local-model');
     useChatStore.getState().addMessage({
       id: 'm1',
       content: 'hi',
@@ -74,16 +78,14 @@ describe('clearAllUserData', () => {
       timestamp: new Date().toISOString(),
     });
     useCreditCardStore.getState().addStatement(makeStatement());
-    useInsightsStore.getState().setInsights([
-      {
-        id: 'i1',
-        type: 'category_trend',
-        title: 't',
-        description: 'd',
-        severity: 'info',
-        category: 'shopping',
-      } as Insight,
-    ]);
+    useInsightsStore.setState({ results: { all: {
+      version: 1, identity: 'before-clear', generatedAt: new Date().toISOString(),
+      insights: [{ id: 'i1', type: 'category_trend', title: 't', description: 'd',
+        severity: 'info', category: 'shopping' }], rejected: 0,
+      evidence: { version: 1, scope: 'all', currencyCode: 'INR',
+        start: '2026-04-01', end: '2026-04-30', observedRows: 1,
+        findings: [], identity: 'before-clear' },
+    } } });
     useBudgetStore.getState().setIncome('2026-04', 50000);
     useBudgetStore.getState().setAllocation('2026-04', 'groceries', 10000);
     useBudgetStore.getState().savePeriod('2026-04');
@@ -118,7 +120,10 @@ describe('clearAllUserData', () => {
       isScanning: false,
     });
 
-    // Sanity: the seed actually took.
+    expect(useTransactionStore.getState().bankSummaries).toHaveLength(1);
+    expect(useTransactionStore.getState().selectedIds).toHaveLength(1);
+    expect(useChatStore.getState().messages).toHaveLength(1);
+    expect(useInsightsStore.getState().results.all?.insights).toHaveLength(1);
     expect(useTransactionStore.getState().transactions).toHaveLength(2);
     expect(useCreditCardStore.getState().statements).toHaveLength(1);
     expect(useBudgetStore.getState().getPeriod('2026-04')).not.toBeNull();
@@ -134,8 +139,7 @@ describe('clearAllUserData', () => {
     expect(useChatStore.getState().messages).toHaveLength(0);
     expect(useChatStore.getState().selectedModel).toBeNull();
     expect(useCreditCardStore.getState().statements).toHaveLength(0);
-    expect(useInsightsStore.getState().insights).toHaveLength(0);
-    expect(useInsightsStore.getState().generatedAt).toBeNull();
+    expect(useInsightsStore.getState().results).toEqual({});
     expect(Object.keys(useBudgetStore.getState().periods)).toHaveLength(0);
     expect(useBudgetStore.getState().notifications).toEqual({
       dismissedNoBudget: null,
@@ -145,7 +149,50 @@ describe('clearAllUserData', () => {
     expect(useRecurringStore.getState().recurringPayments).toHaveLength(0);
     expect(useRecurringStore.getState().excludedMerchants).toHaveLength(0);
     expect(useRecurringStore.getState().lastScanned).toBeNull();
+    const saved = (key: string) => JSON.parse(localStorage.getItem(key)!).state;
+    expect(saved('transaction-storage')).toMatchObject({ transactions: [], bankSummaries: [], selectedIds: [] });
+    expect(saved('chat-storage')).toMatchObject({ messages: [], selectedModel: null });
+    expect(saved('credit-card-storage').statements).toEqual([]);
+    expect(saved('budget-storage').periods).toEqual({});
+    expect(saved('merchant-rule-storage').rules).toEqual([]);
+    expect(saved('recurring-storage')).toMatchObject({ recurringPayments: [], excludedMerchants: [] });
+    expect(localStorage.getItem('insights-storage')).toBeNull();
   });
+
+  it.each(['chat-storage', 'credit-card-storage', 'merchant-rule-storage', 'recurring-storage'])(
+    'restores the failed store after a rejected %s clear without undoing earlier clears', key => {
+      useTransactionStore.getState().addTransactions(makeTransactions(2));
+      useChatStore.getState().addMessage({ id: 'm1', role: 'user', content: 'Monthly expenses?', timestamp: new Date().toISOString() });
+      useCreditCardStore.getState().addStatement(makeStatement());
+      useMerchantRuleStore.getState().upsertRule({ merchantKey: 'MARKET', categoryId: 'groceries',
+        direction: 'debit', sourceType: SourceType.Bank, sampleDescription: 'Market purchase' });
+      useRecurringStore.setState({ excludedMerchants: [{ normalizedName: 'market', excludedAt: new Date() }] });
+      const count = () => ({
+        'chat-storage': useChatStore.getState().messages.length,
+        'credit-card-storage': useCreditCardStore.getState().statements.length,
+        'merchant-rule-storage': useMerchantRuleStore.getState().rules.length,
+        'recurring-storage': useRecurringStore.getState().excludedMerchants.length,
+      })[key];
+      expect(count()).toBe(1);
+      const before = localStorage.getItem(key);
+      expect(before).toBeTruthy();
+      const write = Storage.prototype.setItem;
+      const failure = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (this: Storage, name, value) {
+        if (name === key) throw new DOMException('Write refused', 'QuotaExceededError');
+        write.call(this, name, value);
+      });
+      try {
+        expect(clearAllUserData).toThrow('Write refused');
+        expect(useTransactionStore.getState().transactions).toEqual([]);
+        expect(count()).toBe(1);
+        expect(localStorage.getItem(key)).toBe(before);
+      } finally {
+        failure.mockRestore();
+      }
+      clearAllUserData();
+      expect(count()).toBe(0);
+    },
+  );
 
   it('leaves settings and onboarding untouched', () => {
     // Put the config stores into a non-default state.

@@ -1,200 +1,131 @@
-import { describe, it, expect, vi, beforeEach, type Mock } from 'vitest';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
-import type { LLMStatus } from '@/types';
-import type { LLMRuntimeConfig } from '@/lib/llm/types';
+import { describe, it, expect, beforeEach, vi, afterEach } from 'vitest';
+import { render, screen, waitFor, fireEvent } from '@testing-library/react';
 
-// ─── Module mocks ───────────────────────────────────────────────────────────
-//
-// The real connection store hits the network via checkLLMStatus; the real probe
-// fires an LLM generate call. Both are replaced with controllable stand-ins so
-// the test observes wiring, not infrastructure.
-
-const checkLLMConnectionMock: Mock<(force?: boolean) => Promise<LLMStatus>> = vi.fn();
-vi.mock('@/lib/store/llmConnectionStore', () => ({
-  checkLLMConnection: (force?: boolean) => checkLLMConnectionMock(force),
-}));
-
-const ensureModelCalibratedMock: Mock<
-  (cfg: LLMRuntimeConfig) => Promise<void>
-> = vi.fn();
-vi.mock('@/lib/llm/calibrationProbe', () => ({
-  ensureModelCalibrated: (cfg: LLMRuntimeConfig) => ensureModelCalibratedMock(cfg),
-}));
-
+import { bankRow, cardStatement, INR } from '../../../e2e/helpers/uiFixtures';
 import SettingsPage from '@/app/settings/page';
 import { useSettingsStore } from '@/lib/store/settingsStore';
-
-// ─── Helpers ────────────────────────────────────────────────────────────────
+import { useTransactionStore } from '@/lib/store/transactionStore';
+import { useCreditCardStore } from '@/lib/store/creditCardStore';
+import { useBudgetStore } from '@/lib/store/budgetStore';
 
 function seedSettings() {
-  // llmServerUrl is empty so the mount auto-connect effect bails at URL validation,
-  // letting the test drive Connect explicitly.
   useSettingsStore.setState({
     currency: { code: 'INR', symbol: '₹', name: 'Indian Rupee' },
-    dateFormat: 'auto',
-    theme: 'light',
-    llmProvider: 'ollama',
     llmServerUrl: '',
     llmModel: null,
-    llmModelContextLength: null,
-    calibrationByModel: {},
   });
 }
 
-function makeConnectedStatus(): LLMStatus {
-  return {
-    connected: true,
-    models: [
-      { id: 'm1', contextLength: 8192 },
-      { id: 'm2', contextLength: 8192 },
-    ],
-    selectedModel: null,
-  };
-}
-
-// A deferred void promise lets the test hold the probe in-flight so the
-// isCalibrating window is observable, then release it deterministically.
-function deferredTimer(ms: number) {
-  let resolveFn: () => void = () => {};
-  const promise = new Promise<void>((resolve) => {
-    resolveFn = resolve;
-  });
-  const withDelay = promise.then(
-    () => new Promise<void>((r) => setTimeout(r, ms)),
-  );
-  return { resolve: resolveFn, promise: withDelay };
-}
-
-async function connect(serverUrl = 'http://localhost:11434') {
-  const urlInput = screen.getByLabelText('Server URL') as HTMLInputElement;
-  fireEvent.change(urlInput, { target: { value: serverUrl } });
-  fireEvent.click(screen.getByRole('button', { name: /Connect/i }));
-}
-
-// The page renders two radix Selects (provider + model), both with role
-// "combobox". The model Select is scoped by its aria-labelledby pointing at the
-// "Model" label — return that node specifically.
-function getModelCombobox(): HTMLElement {
-  const label = screen.getByText('Model');
-  // The label's `for` (htmlFor) points at the SelectTrigger id.
-  const triggerId = label.getAttribute('for');
-  const trigger = document.getElementById(triggerId || 'model-select');
-  if (!trigger) throw new Error('model Select trigger not found');
-  return trigger;
-}
-
-// ─── Tests ──────────────────────────────────────────────────────────────────
-
-describe('SettingsPage — proactive token-ratio calibration', () => {
+describe('SettingsPage — base currency lock', () => {
   beforeEach(() => {
     localStorage.clear();
+    sessionStorage.clear();
+    useTransactionStore.setState({ transactions: [], bankSummaries: [] });
+    useCreditCardStore.setState({ statements: [] });
+    useBudgetStore.setState({ periods: {} });
     seedSettings();
-    checkLLMConnectionMock.mockReset();
-    ensureModelCalibratedMock.mockReset();
-    // jsdom does not implement scrollIntoView; radix Select calls it when an
-    // option is highlighted/selected. Polyfill once per test.
-    if (!Element.prototype.scrollIntoView) {
-      Element.prototype.scrollIntoView = vi.fn();
-    }
-    // jsdom also omits the Pointer Capture API, which radix Select invokes during
-    // pointerDown handling. Without these no-ops, driving the Select throws an
-    // uncaught `hasPointerCapture is not a function` after the test's assertions.
-    if (!Element.prototype.hasPointerCapture) {
-      Element.prototype.hasPointerCapture = () => false;
-    }
-    if (!Element.prototype.setPointerCapture) {
-      Element.prototype.setPointerCapture = () => {};
-    }
-    if (!Element.prototype.releasePointerCapture) {
-      Element.prototype.releasePointerCapture = () => {};
-    }
+  });
+  afterEach(() => vi.restoreAllMocks());
+
+  it('offers currency selection before any import', async () => {
+    render(<SettingsPage />);
+    await waitFor(() => expect(screen.getByLabelText('Currency').hasAttribute('disabled')).toBe(false));
+    expect(screen.getByText(/Choose your base currency before importing statements/)).toBeTruthy();
   });
 
-  it('fires ensureModelCalibrated for the silently auto-selected first model on Connect', async () => {
-    checkLLMConnectionMock.mockResolvedValue(makeConnectedStatus());
-    ensureModelCalibratedMock.mockResolvedValue(undefined);
-
+  it.each([
+    ['transaction-storage', { state: { transactions: [bankRow()], bankSummaries: [] } }],
+    ['transaction-storage', { state: { transactions: [], bankSummaries: [{
+      id: 'summary', accountNumber: '1234', bankName: 'Example Bank', statementDate: '2025-11-30',
+      openingBalance: 5000, closingBalance: 3000, statementPeriodStart: '2025-11-01', statementPeriodEnd: '2025-11-30',
+    }] } }],
+    ['credit-card-storage', { state: { statements: [cardStatement] } }],
+    ['review-session-v1', { transactions: [bankRow()], currency: INR, format: 'csv',
+      statementType: 'bank', fileName: 'bank.csv', parseDate: '2025-11-30T00:00:00Z', warnings: [] }],
+  ])('disables currency with an explanation for %s', async (key, value) => {
+    const storage = key === 'review-session-v1' ? sessionStorage : localStorage;
+    storage.setItem(key, JSON.stringify(value));
     render(<SettingsPage />);
-    await connect();
-
-    // The auto-select populates the model Select once the connection resolves.
-    await waitFor(() => {
-      expect(screen.getByText('m1')).toBeTruthy();
-    });
-
-    // The common real flow: user clicks Connect, the first model is silently
-    // selected, and the probe must fire for that model so the first import is
-    // not surprised by a ~180s calibration cost.
-    await waitFor(() => {
-      expect(ensureModelCalibratedMock).toHaveBeenCalledWith({
-        provider: 'ollama',
-        baseUrl: 'http://localhost:11434',
-        model: 'm1',
-      });
-    });
+    await waitFor(() => expect(screen.getByLabelText('Currency').hasAttribute('disabled')).toBe(true));
+    expect(await screen.findByText(/Base currency cannot be changed while imported statements/)).toBeTruthy();
+    expect(screen.getByLabelText('Currency').getAttribute('aria-describedby')).toBe('base-currency-explanation');
   });
 
-  it('disables the model Select and shows a status line while the probe is in flight', async () => {
-    checkLLMConnectionMock.mockResolvedValue(makeConnectedStatus());
-    const probe = deferredTimer(0);
-    ensureModelCalibratedMock.mockReturnValue(probe.promise);
-
+  it('explains a budget-only lock and clears only budgets after confirmation', async () => {
+    useBudgetStore.getState().setIncome('2026-04', 1000);
+    useBudgetStore.getState().savePeriod('2026-04');
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(true);
+    vi.spyOn(window, 'alert').mockImplementation(() => {});
     render(<SettingsPage />);
-    await connect();
-
-    // Wait for the model Select to mount (auto-select has run).
-    await waitFor(() => {
-      expect(screen.getByText('m1')).toBeTruthy();
-    });
-
-    // While the probe is in flight, the model combobox is disabled and the
-    // inline status copy is shown. (The provider Select is also a combobox; the
-    // model one is the second, identified by its label.)
-    await waitFor(() => {
-      expect(screen.getByText(/Optimizing for your model/i)).toBeTruthy();
-    });
-    const modelCombobox = getModelCombobox();
-    expect(modelCombobox.getAttribute('data-disabled')).not.toBeNull();
-
-    // Release the probe; the status line disappears and the combobox re-enables.
-    probe.resolve();
-    await waitFor(() => {
-      expect(screen.queryByText(/Optimizing for your model/i)).toBeNull();
-    });
-    expect(getModelCombobox().getAttribute('data-disabled')).toBeNull();
+    expect(await screen.findByText(/Base currency cannot be changed while saved budgets exist/)).toBeTruthy();
+    expect(screen.getByLabelText('Currency').hasAttribute('disabled')).toBe(true);
+    fireEvent.click(screen.getByRole('button', { name: 'Clear saved budgets' }));
+    expect(confirm).toHaveBeenCalledWith(expect.stringContaining('Clear the saved budget for April 2026?'));
+    expect(confirm).toHaveBeenCalledWith(expect.stringContaining('amounts and allocations will be lost'));
+    await waitFor(() => expect(screen.getByLabelText('Currency').hasAttribute('disabled')).toBe(false));
+    expect(Object.keys(useBudgetStore.getState().periods)).toHaveLength(0);
   });
 
-  it('fires ensureModelCalibrated again when the user explicitly picks another model', async () => {
-    checkLLMConnectionMock.mockResolvedValue(makeConnectedStatus());
-    ensureModelCalibratedMock.mockResolvedValue(undefined);
-
+  it('keeps saved budgets and the lock if clearing is cancelled', async () => {
+    useBudgetStore.getState().setIncome('2026-04', 1000);
+    useBudgetStore.getState().savePeriod('2026-04');
+    vi.spyOn(window, 'confirm').mockReturnValue(false);
     render(<SettingsPage />);
-    await connect();
+    fireEvent.click(await screen.findByRole('button', { name: 'Clear saved budgets' }));
+    expect(screen.getByLabelText('Currency').hasAttribute('disabled')).toBe(true);
+    expect(useBudgetStore.getState().periods['2026-04'].income).toBe(1000);
+  });
+  it('ignores unrelated writes but updates the lock on relevant events, storage clear and focus', () => {
+    render(<SettingsPage />);
+    const read = vi.spyOn(Storage.prototype, 'getItem');
+    for (const key of ['chat-storage', 'insights-storage', 'unrelated']) {
+      fireEvent(window, new StorageEvent('storage', { key }));
+    }
+    expect(read).not.toHaveBeenCalledWith('transaction-storage');
+    const currency = screen.getByLabelText('Currency');
+    localStorage.setItem('credit-card-storage', JSON.stringify({ state: { statements: [cardStatement] } }));
+    fireEvent(window, new StorageEvent('storage', { key: 'credit-card-storage' }));
+    expect(currency.hasAttribute('disabled')).toBe(true);
+    localStorage.clear();
+    fireEvent(window, new StorageEvent('storage', { key: null }));
+    expect(currency.hasAttribute('disabled')).toBe(false);
+    localStorage.setItem('transaction-storage', JSON.stringify({ state: { transactions: [bankRow()] } }));
+    fireEvent.focus(window);
+    expect(currency.hasAttribute('disabled')).toBe(true);
+  });
 
-    // Auto-select fires the probe for m1.
-    await waitFor(() => {
-      expect(ensureModelCalibratedMock).toHaveBeenCalledWith(
-        expect.objectContaining({ model: 'm1' }),
-      );
+  it('cancels deletion if a budget changes during confirmation even with the same month count', async () => {
+    useBudgetStore.getState().savePlan('2026-04', { income: 1000, allocations: [], hiddenCategories: [] });
+    vi.spyOn(window, 'confirm').mockImplementation(() => {
+      const saved = JSON.parse(localStorage.getItem('budget-storage')!);
+      saved.state.periods['2026-04'].income = 1500;
+      localStorage.setItem('budget-storage', JSON.stringify(saved));
+      return true;
     });
-
-    // Explicit selection of m2 must also fire the probe — wiring only the
-    // auto-select path would leave a manual dropdown change uncalibrated.
-    // Radix Select is driven via pointer + keyboard events on the trigger,
-    // then clicking the rendered option (portalled into document.body).
-    const trigger = getModelCombobox();
-    fireEvent.pointerDown(trigger, { button: 0 });
-    fireEvent.keyDown(trigger, { key: 'Enter' });
-
-    const m2Option = await screen.findByRole('option', { name: 'm2' });
-    fireEvent.click(m2Option);
-
-    await waitFor(() => {
-      expect(ensureModelCalibratedMock).toHaveBeenCalledWith({
-        provider: 'ollama',
-        baseUrl: 'http://localhost:11434',
-        model: 'm2',
-      });
+    const alert = vi.spyOn(window, 'alert').mockImplementation(() => {});
+    render(<SettingsPage />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Clear saved budgets' }));
+    expect(alert).toHaveBeenCalledWith(expect.stringContaining('No budgets were cleared'));
+    expect(JSON.parse(localStorage.getItem('budget-storage')!).state.periods['2026-04'].income).toBe(1500);
+    expect(screen.getByLabelText('Currency').hasAttribute('disabled')).toBe(true);
+  });
+  it('does not promise a currency change when saved data cannot be checked after budget deletion', async () => {
+    useBudgetStore.getState().savePlan('2026-04', { income: 1000, allocations: [], hiddenCategories: [] });
+    vi.spyOn(window, 'confirm').mockReturnValue(true);
+    const alert = vi.spyOn(window, 'alert').mockImplementation(() => {});
+    render(<SettingsPage />);
+    const button = await screen.findByRole('button', { name: 'Clear saved budgets' });
+    const read = Storage.prototype.getItem;
+    vi.spyOn(Storage.prototype, 'getItem').mockImplementation(function (this: Storage, key) {
+      const value = read.call(this, key);
+      if (key === 'budget-storage' && value && !Object.keys(JSON.parse(value).state.periods).length) {
+        throw new DOMException('Read refused', 'SecurityError');
+      }
+      return value;
     });
+    fireEvent.click(button);
+    expect(alert).toHaveBeenCalledWith(expect.stringContaining('still locked'));
+    expect(screen.getByLabelText('Currency').hasAttribute('disabled')).toBe(true);
+    expect(screen.getByText(/until saved data can be checked/)).toBeTruthy();
   });
 });

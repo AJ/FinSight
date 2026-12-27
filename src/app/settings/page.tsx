@@ -1,14 +1,20 @@
 'use client';
 
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect } from 'react';
 import { useTransactionStore } from '@/lib/store/transactionStore';
-import { useSettingsStore, validateLlmServerUrl, isRemoteUrlConfirmed, confirmRemoteUrl } from '@/lib/store/settingsStore';
-import { PROVIDERS } from '@/lib/llm/types';
+import { useCreditCardStore } from '@/lib/store/creditCardStore';
+import { useBudgetStore } from '@/lib/store/budgetStore';
+import { getBaseCurrencyLock, BASE_CURRENCY_LOCK_MESSAGE, BUDGET_CURRENCY_LOCK_MESSAGE, type BaseCurrencyLock } from '@/lib/store/baseCurrencyPolicy';
+import { useSettingsStore } from '@/lib/store/settingsStore';
+import { selectVerifiedModel } from '@/lib/llm/serverConnection';
+import { PROVIDERS, type LLMProvider } from '@/lib/llm/types';
 import { clearAllUserData } from '@/lib/store/clearAllData';
+import { debugError } from '@/lib/utils/debug';
 import { usePersistHydrated } from '@/lib/store/usePersistHydrated';
-import { checkLLMConnection } from '@/lib/store/llmConnectionStore';
-import { ensureModelCalibrated } from '@/lib/llm/calibrationProbe';
-import type { LLMRuntimeConfig } from '@/lib/llm/types';
+import { useTransactionHydrationStatus } from '@/lib/store/transactionHydrationStatus';
+import { resetApplicationData } from '@/lib/store/resetApplicationData';
+import { useServerConnection } from '@/components/llm/useServerConnection';
+import { RemoteServerWarningDialog } from '@/components/llm/RemoteServerWarningDialog';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import {
@@ -29,14 +35,6 @@ import { Label } from '@/components/ui/label';
 import { Badge } from '@/components/ui/badge';
 import { Separator } from '@/components/ui/separator';
 import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from '@/components/ui/dialog';
-import {
   Trash2,
   Loader2,
   CheckCircle2,
@@ -48,11 +46,44 @@ import {
   AlertTriangle,
 } from 'lucide-react';
 
+const currencyStorageKeys = new Set(['transaction-storage', 'credit-card-storage', 'budget-storage', 'review-session-v1']);
+
+function budgetConfirmation(months: string[]) {
+  if (months.length !== 1) return `Clear all ${months.length} saved monthly budgets?`;
+  const month = new Date(`${months[0]}-01T00:00:00Z`);
+  const label = month.toLocaleDateString('en', { month: 'long', year: 'numeric', timeZone: 'UTC' });
+  return `Clear the saved budget for ${label}?`;
+}
+
 export default function SettingsPage() {
   const isTransactionStoreHydrated = usePersistHydrated(useTransactionStore);
   const isSettingsStoreHydrated = usePersistHydrated(useSettingsStore);
+  const isBudgetStoreHydrated = usePersistHydrated(useBudgetStore);
+  const transactionStorageFailed = useTransactionHydrationStatus((state) => state.failed);
+  const [resetError, setResetError] = useState<string | null>(null);
 
   const transactions = useTransactionStore((state) => state.transactions);
+  const bankSummaryCount = useTransactionStore((state) => state.bankSummaries.length);
+  const cardStatementCount = useCreditCardStore((state) => state.statements.length);
+  const savedBudgetCount = useBudgetStore((state) => Object.keys(state.periods).length);
+  const [currencyError, setCurrencyError] = useState<string | null>(null);
+  const [currencyLock, setCurrencyLock] = useState<BaseCurrencyLock>('storage_unavailable');
+
+  useEffect(() => {
+    const refreshLock = () => setCurrencyLock(getBaseCurrencyLock());
+    refreshLock();
+    // A null key represents a complete storage clear. Ignore unrelated writes
+    // so each chat update in another tab doesn't parse the entire ledger.
+    const onStorage = ({ key }: StorageEvent) => {
+      if (key === null || currencyStorageKeys.has(key)) refreshLock();
+    };
+    window.addEventListener('storage', onStorage);
+    window.addEventListener('focus', refreshLock);
+    return () => {
+      window.removeEventListener('storage', onStorage);
+      window.removeEventListener('focus', refreshLock);
+    };
+  }, [transactions.length, bankSummaryCount, cardStatementCount, savedBudgetCount, isBudgetStoreHydrated]);
 
   // Currency settings
   const currency = useSettingsStore((state) => state.currency);
@@ -66,155 +97,112 @@ export default function SettingsPage() {
   const llmProvider = useSettingsStore((state) => state.llmProvider);
   const llmServerUrl = useSettingsStore((state) => state.llmServerUrl);
   const llmModel = useSettingsStore((state) => state.llmModel);
-  const setLLMProvider = useSettingsStore((state) => state.setLLMProvider);
-  const setLLMServerUrl = useSettingsStore((state) => state.setLLMServerUrl);
-  const setLLMModel = useSettingsStore((state) => state.setLLMModel);
-  const setModelContextLength = useSettingsStore((state) => state.setModelContextLength);
 
-  // Local state for the URL input (so we can edit before saving)
-  const [urlInput, setUrlInput] = useState(llmServerUrl);
-  const [models, setModels] = useState<string[]>([]);
-  const [modelInfos, setModelInfos] = useState<import('@/lib/llm/types').ModelInfo[]>([]);
-  const [isConnecting, setIsConnecting] = useState(false);
-  const [isCalibrating, setIsCalibrating] = useState(false);
-  const [connectionStatus, setConnectionStatus] = useState<
-    'idle' | 'connected' | 'failed'
-  >('idle');
-  
-  // Remote URL warning state
-  const [pendingUrl, setPendingUrl] = useState<string | null>(null);
-  const [showRemoteWarning, setShowRemoteWarning] = useState(false);
-  const [dontShowAgain, setDontShowAgain] = useState(false);
-
-  // Fires the token-ratio calibration probe for a newly-selected model so the
-  // user is not surprised by a ~180s cost at first import. Both selection paths
-  // (silent auto-select on Connect, and an explicit dropdown pick) share this.
-  // baseUrl is passed in (not read from the store closure) because Connect saves
-  // the URL via setLLMServerUrl in the same tick it calls this — a useCallback
-  // over llmServerUrl would capture the pre-save value.
-  // ensureModelCalibrated is best-effort — it never throws — but a try/finally
-  // is still required to clear the isCalibrating flag that disables the Select.
-  const calibrateModel = useCallback(
-    async (model: string, baseUrl: string) => {
-      setIsCalibrating(true);
-      try {
-        await ensureModelCalibrated({
-          provider: llmProvider,
-          baseUrl,
-          model,
-        } satisfies LLMRuntimeConfig);
-      } finally {
-        setIsCalibrating(false);
-      }
-    },
-    [llmProvider],
-  );
-
-  const testConnection = useCallback(
-    async (url: string, silent = false) => {
-      // Validate URL and check for remote connection
-      const validation = validateLlmServerUrl(url);
-      
-      if (!validation.valid) {
-        setConnectionStatus('failed');
-        setModels([]);
-        return;
-      }
-      
-      // Show warning for remote URLs (unless already confirmed or silent)
-      if (validation.isRemote && !silent) {
-        const alreadyConfirmed = isRemoteUrlConfirmed(url);
-        if (!alreadyConfirmed) {
-          setPendingUrl(url);
-          setShowRemoteWarning(true);
-          return;
-        }
-      }
-      
-      if (!silent) setIsConnecting(true);
-      setConnectionStatus('idle');
-
-      try {
-        const status = await checkLLMConnection(true);  // Force fresh check
-
-        if (status.connected) {
-          setConnectionStatus('connected');
-          const modelIds = status.models.map(m => m.id);
-          setModels(modelIds);
-          setModelInfos(status.models);
-          setLLMServerUrl(url);  // Save the tested URL
-
-          // If the currently saved model isn't in the new list, auto-select first
-          if (
-            modelIds.length > 0 &&
-            (!llmModel || !modelIds.includes(llmModel))
-          ) {
-            setLLMModel(modelIds[0]);
-            // Store context length if available
-            const selected = status.models.find(m => m.id === modelIds[0]);
-            if (selected?.contextLength) {
-              setModelContextLength(selected.contextLength);
-            }
-            // Proactively calibrate the silently-selected model so the first
-            // import is not surprised by the probe cost. Connect already blocks
-            // the UI; awaiting here is acceptable per the accepted trade-off.
-            await calibrateModel(modelIds[0], url);
-          }
-        } else {
-          setConnectionStatus('failed');
-          setModels([]);
-        }
-      } catch {
-        setConnectionStatus('failed');
-        setModels([]);
-      } finally {
-        setIsConnecting(false);
-      }
-    },
-    [llmModel, setLLMServerUrl, setLLMModel, setModelContextLength, calibrateModel]
-  );
+  const connection = useServerConnection({ initialProvider: llmProvider, initialUrl: llmServerUrl, commitOnConnect: true });
+  const { provider, url: urlInput, state: connectionStatus, models: modelInfos, catalog, isConnecting, error: connectionError } = connection;
+  const models = modelInfos.map(model => model.id);
 
   // Test connection on mount with saved URL
   useEffect(() => {
     if (!isSettingsStoreHydrated) return;
-    testConnection(llmServerUrl, true);
-  }, [isSettingsStoreHydrated, llmServerUrl, testConnection]);
-
-  // Handle remote URL warning confirmation
-  const handleRemoteUrlConfirm = useCallback(() => {
-    if (dontShowAgain && pendingUrl) {
-      confirmRemoteUrl(pendingUrl);
-    }
-    setShowRemoteWarning(false);
-    if (pendingUrl) {
-      // Trusting must always let the connection through. When the checkbox is
-      // ticked the URL is confirmed above, so a normal connect passes the remote
-      // gate; when unticked, silent bypasses the gate once (re-warns next time).
-      testConnection(pendingUrl, !dontShowAgain);
-      setPendingUrl(null);
-    }
-  }, [dontShowAgain, pendingUrl, testConnection]);
-
-  // Handle remote URL warning cancel
-  const handleRemoteUrlCancel = useCallback(() => {
-    setShowRemoteWarning(false);
-    setPendingUrl(null);
-    setConnectionStatus('idle');
-  }, []);
+    void connection.connectSaved();
+    // Run once after persisted settings have loaded.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isSettingsStoreHydrated]);
 
   const handleClearData = () => {
-    if (
-      confirm(
-        'Clear ALL data? This removes transactions, bank & credit card statements, budgets, merchant rules, recurring detections, insights, and chat history. This cannot be undone.'
-      )
-    ) {
+    if (!confirm(
+      'Clear ALL data? This removes pending statement reviews, transactions, bank & credit card statements, budgets, merchant rules, recurring detections, insights, and chat history. This cannot be undone.'
+    )) return;
+
+    let message = 'All data cleared successfully!';
+    try {
       clearAllUserData();
-      alert('All data cleared successfully!');
+    } catch (error) {
+      debugError({ file: 'app/settings/page.tsx', method: 'handleClearData' }, 'Unable to clear user data', error);
+      message = 'Could not clear all data. Some data may remain. Try again.';
+    } finally {
+      setCurrencyLock(getBaseCurrencyLock());
+    }
+    alert(message);
+  };
+
+  const handleClearBudgets = () => {
+    try {
+      // Confirm the saved snapshot, which can differ from this tab's loaded budgets.
+      const snapshot = localStorage.getItem('budget-storage');
+      if (!snapshot || getBaseCurrencyLock() !== 'saved_budgets') return;
+      const months = Object.keys(JSON.parse(snapshot).state.periods);
+      if (!confirm(`${budgetConfirmation(months)} All saved budget amounts and allocations will be lost. Transactions and other saved data will remain. This cannot be undone.`)) return;
+      if (localStorage.getItem('budget-storage') !== snapshot || getBaseCurrencyLock() !== 'saved_budgets') {
+        alert('Saved data changed. No budgets were cleared. Check your data and try again.');
+        return;
+      }
+      useBudgetStore.getState().clearAll();
+      const lock = getBaseCurrencyLock();
+      if (lock === 'saved_budgets') throw new Error('Saved budgets remain in browser storage.');
+      alert(lock === 'unlocked'
+        ? 'Saved budgets cleared. You can now change the base currency.'
+        : 'Saved budgets cleared. The base currency is still locked. Reload Settings to check again.');
+    } catch (error) {
+      debugError({ file: 'app/settings/page.tsx', method: 'handleClearBudgets' }, 'Unable to clear saved budgets', error);
+      alert('Could not clear saved budgets. The base currency remains locked. Try again.');
+    } finally {
+      setCurrencyLock(getBaseCurrencyLock());
     }
   };
 
-  if (!isTransactionStoreHydrated || !isSettingsStoreHydrated) {
+  const handleResetApplication = () => {
+    if (!confirm(
+      'Delete all FinSight data and start again? This permanently removes saved transactions, bank and credit card statements, pending reviews, budgets, merchant rules, recurring detections, insights, chat history, AI connection settings, preferences, and onboarding progress. This cannot be undone.'
+    )) return;
+
+    setResetError(null);
+    try {
+      resetApplicationData();
+      window.location.replace('/');
+    } catch (error) {
+      debugError({ file: 'app/settings/page.tsx', method: 'handleResetApplication' }, 'Unable to reset app data', error);
+      setResetError('Could not delete all app data. Some data may already have been removed. Close other FinSight tabs and try again.');
+    }
+  };
+
+  if (!isSettingsStoreHydrated || (!isTransactionStoreHydrated && !transactionStorageFailed)) {
     return <div className="flex-1 bg-background" aria-hidden="true" />;
+  }
+
+  if (transactionStorageFailed) {
+    return (
+      <main className="flex-1 overflow-y-auto bg-background">
+        <div className="border-b border-border bg-card px-6 py-4">
+          <h1 className="text-xl font-bold text-foreground">Settings</h1>
+        </div>
+        <div className="mx-auto max-w-2xl p-6">
+          <Card role="alert">
+            <CardHeader>
+              <CardTitle className="flex items-center gap-2">
+                <AlertTriangle className="h-5 w-5 text-destructive" aria-hidden="true" />
+                Saved transaction data could not be loaded
+              </CardTitle>
+              <CardDescription>
+                The app cannot read its saved transaction data. Your transactions and bank statement summaries are unavailable. The app cannot repair this data automatically.
+              </CardDescription>
+            </CardHeader>
+            <CardContent className="space-y-4">
+              <p className="text-sm text-foreground">
+                You can delete all FinSight data and start again. This also deletes credit card statements, pending reviews, budgets, rules, insights, chat history, connection settings and preferences. You will need to set up the app and import your statements again.
+              </p>
+              <p className="text-sm text-muted-foreground">Close any other FinSight tabs before resetting, so they cannot save old data again.</p>
+              {resetError && <p role="alert" className="text-sm text-destructive">{resetError}</p>}
+              <Button variant="destructive" onClick={handleResetApplication}>
+                <Trash2 className="mr-2 h-4 w-4" aria-hidden="true" />
+                Delete all data and start again
+              </Button>
+            </CardContent>
+          </Card>
+        </div>
+      </main>
+    );
   }
 
   return (
@@ -244,7 +232,7 @@ export default function SettingsPage() {
                   Connected
                 </Badge>
               )}
-              {connectionStatus === 'failed' && (
+              {connection.unreachable && (
                 <Badge variant="destructive">
                   <XCircle className="w-3 h-3 mr-1" />
                   Disconnected
@@ -252,8 +240,7 @@ export default function SettingsPage() {
               )}
             </div>
             <CardDescription>
-              Connect to {PROVIDERS[llmProvider].name} — local or remote. Use any model
-              you like (Gemma, Llama, Mistral, Phi, Qwen, etc.).
+              Connect to {PROVIDERS[provider ?? llmProvider].name} — local or remote.
             </CardDescription>
           </CardHeader>
 
@@ -262,12 +249,9 @@ export default function SettingsPage() {
             <div className="space-y-2">
               <Label htmlFor="provider-select">LLM Provider</Label>
               <Select
-                value={llmProvider}
+                value={provider ?? llmProvider}
                 onValueChange={(v) => {
-                  setLLMProvider(v as 'ollama' | 'lmstudio');
-                  setUrlInput(v === 'lmstudio' ? PROVIDERS.lmstudio.defaultUrl : PROVIDERS.ollama.defaultUrl);
-                  setConnectionStatus('idle');
-                  setModels([]);
+                  connection.setProvider(v as LLMProvider);
                 }}
               >
                 <SelectTrigger id="provider-select">
@@ -289,7 +273,7 @@ export default function SettingsPage() {
                 </SelectContent>
               </Select>
               <p className="text-xs text-muted-foreground">
-                {llmProvider === 'ollama'
+                {(provider ?? llmProvider) === 'ollama'
                   ? 'Ollama uses its native API at /api/* endpoints.'
                   : 'LM Studio uses an OpenAI-compatible API at /v1/* endpoints.'}
               </p>
@@ -303,13 +287,13 @@ export default function SettingsPage() {
               <div className="flex gap-2">
                 <Input
                   id="llm-url"
-                  placeholder={PROVIDERS[llmProvider].defaultUrl}
+                  placeholder={PROVIDERS[provider ?? llmProvider].defaultUrl}
                   value={urlInput}
-                  onChange={(e) => setUrlInput(e.target.value)}
+                  onChange={(e) => connection.setUrl(e.target.value)}
                   className="font-mono text-sm"
                 />
                 <Button
-                  onClick={() => testConnection(urlInput)}
+                  onClick={() => void connection.connect()}
                   disabled={isConnecting || !urlInput.trim()}
                 >
                   {isConnecting ? (
@@ -321,26 +305,23 @@ export default function SettingsPage() {
                 </Button>
               </div>
               <p className="text-xs text-muted-foreground">
-                Default: <code>{PROVIDERS[llmProvider].defaultUrl}</code>.
-                Change if {PROVIDERS[llmProvider].name} runs on another port or machine.
+                Default: <code>{PROVIDERS[provider ?? llmProvider].defaultUrl}</code>.
+                Change if {PROVIDERS[provider ?? llmProvider].name} runs on another port or machine.
               </p>
+              {connectionError && <p role="alert" className="text-sm text-destructive">{connectionError}</p>}
             </div>
 
             <Separator />
 
             {/* Model selector */}
             <div className="space-y-2">
-              <Label htmlFor="model-select">Model</Label>
+              {models.length > 0 && <Label htmlFor="model-select">Model</Label>}
               {models.length > 0 ? (
-                <>
                   <Select
                     value={llmModel || ''}
-                    disabled={isCalibrating}
                     onValueChange={(v) => {
-                      setLLMModel(v);
-                      const match = modelInfos.find(m => m.id === v);
-                      setModelContextLength(match?.contextLength ?? null);
-                      void calibrateModel(v, llmServerUrl);
+                      if (!catalog) return;
+                      selectVerifiedModel(catalog, v);
                     }}
                   >
                     <SelectTrigger id="model-select">
@@ -354,23 +335,16 @@ export default function SettingsPage() {
                       ))}
                     </SelectContent>
                   </Select>
-                  {isCalibrating && (
-                    <p className="text-xs text-muted-foreground">
-                      Optimizing for your model…
-                    </p>
-                  )}
-                </>
-              ) : (
-                <div className="rounded-md border border-dashed p-4 text-center text-sm text-muted-foreground">
-                  {connectionStatus === 'failed'
-                    ? `Connect to ${PROVIDERS[llmProvider].name} first to see available models.`
-                    : `No models found. ${llmProvider === 'lmstudio' ? 'Load a model in LM Studio first.' : 'Pull one with: ollama pull <model>'}`}
-                </div>
+              ) : connectionStatus === 'idle' || isConnecting ? (
+                <p className="text-sm text-muted-foreground" role="status">
+                  {isConnecting ? 'Checking for available models…' : 'Connect to see the available models.'}
+                </p>
+              ) : null}
+              {models.length > 0 && (
+                <p className="text-xs text-muted-foreground">
+                  Model choice affects speed and accuracy. Check extracted transactions against your statement before saving.
+                </p>
               )}
-              <p className="text-xs text-muted-foreground">
-                Any model works — smaller models (1-4 B) are faster, larger
-                models are more accurate.
-              </p>
             </div>
 
             {/* Refresh models */}
@@ -378,7 +352,7 @@ export default function SettingsPage() {
               <Button
                 variant="outline"
                 size="sm"
-                onClick={() => testConnection(urlInput, false)}
+                onClick={() => void connection.connect()}
                 disabled={isConnecting}
               >
                 <RefreshCw className="w-3 h-3 mr-2" />
@@ -387,10 +361,10 @@ export default function SettingsPage() {
             )}
 
             {/* Quick-start tips */}
-            {connectionStatus === 'failed' && (
+            {connection.unreachable && (
               <div className="rounded-md bg-muted p-4 text-sm space-y-2">
                 <p className="font-medium">Quick Start</p>
-                {llmProvider === 'ollama' ? (
+                {(provider ?? llmProvider) === 'ollama' ? (
                   <ol className="list-decimal list-inside space-y-1 text-muted-foreground">
                     <li>
                       Install Ollama →{' '}
@@ -440,10 +414,9 @@ export default function SettingsPage() {
         {/* ─── Currency ─── */}
         <Card>
           <CardHeader>
-            <CardTitle>Currency</CardTitle>
+            <CardTitle>Base currency</CardTitle>
             <CardDescription>
-              Select your preferred display currency (AI also auto-detects from
-              statements)
+              Used when an imported statement does not identify its currency. Amounts are not converted.
             </CardDescription>
           </CardHeader>
           <CardContent>
@@ -451,12 +424,19 @@ export default function SettingsPage() {
               <Label htmlFor="currency">Currency</Label>
               <Select
                 value={currency.code}
+                disabled={currencyLock !== 'unlocked' || !isSettingsStoreHydrated || !isTransactionStoreHydrated || !isBudgetStoreHydrated}
                 onValueChange={(code) => {
                   const sel = availableCurrencies.find((c) => c.code === code);
-                  if (sel) setCurrency(sel);
+                  if (!sel) return;
+                  setCurrencyError(null);
+                  try {
+                    if (!setCurrency(sel)) setCurrencyLock(getBaseCurrencyLock());
+                  } catch {
+                    setCurrencyError('Couldn’t save the new base currency. Your previous currency is still in use.');
+                  }
                 }}
               >
-                <SelectTrigger id="currency">
+                <SelectTrigger id="currency" aria-describedby="base-currency-explanation">
                   <SelectValue>
                     {currency.symbol} {currency.name}
                   </SelectValue>
@@ -469,6 +449,18 @@ export default function SettingsPage() {
                   ))}
                 </SelectContent>
               </Select>
+              {currencyError && <p role="alert" className="text-sm text-destructive">{currencyError}</p>}
+              <p id="base-currency-explanation" className="text-sm text-muted-foreground" aria-live="polite">
+                {currencyLock === 'imported_data' ? BASE_CURRENCY_LOCK_MESSAGE :
+                  currencyLock === 'saved_budgets' ? BUDGET_CURRENCY_LOCK_MESSAGE :
+                  currencyLock === 'storage_unavailable' ? 'Currency changes are unavailable until saved data can be checked.' :
+                    'Choose your base currency before importing statements. Recorded statement currencies remain unchanged.'}
+              </p>
+              {currencyLock === 'saved_budgets' && isBudgetStoreHydrated && (
+                <Button type="button" variant="outline" onClick={handleClearBudgets}>
+                  Clear saved budgets
+                </Button>
+              )}
             </div>
           </CardContent>
         </Card>
@@ -499,8 +491,8 @@ export default function SettingsPage() {
             </Button>
 
             <p className="text-xs text-muted-foreground">
-              All data is stored locally in your browser&apos;s localStorage (unencrypted).
-              Clearing removes transactions, bank &amp; credit card statements, budgets,
+              Data is stored locally in your browser (unencrypted).
+              Clearing removes pending statement reviews, transactions, bank &amp; credit card statements, budgets,
               merchant rules, recurring detections, insights, and chat history. Your AI
               connection, currency, and category settings are kept.
               For your privacy, clear data before using on shared computers.
@@ -510,53 +502,8 @@ export default function SettingsPage() {
       </div>
 
       {/* Remote URL Warning Dialog */}
-      <Dialog open={showRemoteWarning} onOpenChange={setShowRemoteWarning}>
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle className="flex items-center gap-2">
-              <AlertTriangle className="w-5 h-5 text-amber-500" />
-              Remote Server Warning
-            </DialogTitle>
-            <DialogDescription className="space-y-3 pt-4">
-              <p>
-                You&apos;re connecting to a remote server (<strong>{pendingUrl}</strong>).
-              </p>
-              <p>
-                This is NOT your local machine. Your bank statements and financial data 
-                will be sent to this server for AI processing.
-              </p>
-              <p className="text-sm text-muted-foreground">
-                <strong>Only proceed if:</strong>
-              </p>
-              <ul className="list-disc list-inside text-sm space-y-1 text-muted-foreground">
-                <li>You own/control this server</li>
-                <li>You trust the server administrator</li>
-                <li>The server is on your private network</li>
-              </ul>
-            </DialogDescription>
-          </DialogHeader>
-          <DialogFooter className="flex-col sm:flex-row gap-2">
-            <Button variant="outline" onClick={handleRemoteUrlCancel}>
-              Cancel
-            </Button>
-            <div className="flex items-center gap-2 text-sm">
-              <input
-                type="checkbox"
-                id="dont-show-again"
-                checked={dontShowAgain}
-                onChange={(e) => setDontShowAgain(e.target.checked)}
-                className="h-4 w-4"
-              />
-              <label htmlFor="dont-show-again" className="text-muted-foreground">
-                Don&apos;t show again for this URL
-              </label>
-            </div>
-            <Button onClick={handleRemoteUrlConfirm}>
-              I Trust This Server
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      <RemoteServerWarningDialog server={connection.pendingServer} remember={connection.rememberRemote}
+        onRememberChange={connection.setRememberRemote} onConfirm={connection.confirmRemote} onCancel={connection.cancelRemote} />
     </div>
   );
 }
