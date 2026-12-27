@@ -13,10 +13,10 @@ import { OnboardingStep2 } from './OnboardingStep2';
 import { OnboardingStep3 } from './OnboardingStep3';
 import { useOnboardingStore } from '@/lib/store/onboardingStore';
 import { useSettingsStore } from '@/lib/store/settingsStore';
+import { activateVerifiedServer, prepareServerConnection } from '@/lib/llm/serverConnection';
 import { LLMProvider, ModelInfo } from '@/lib/llm/types';
 import { Currency } from '@/types';
 import { cn } from '@/lib/utils';
-import { ensureModelCalibrated } from '@/lib/llm/calibrationProbe';
 
 export type ConnectionStatus = 'disconnected' | 'connecting' | 'connected' | 'failed';
 
@@ -71,8 +71,7 @@ export function OnboardingWizard({ open, onOpenChange }: OnboardingWizardProps) 
     modelInfos: [],
     error: null,
   });
-
-  const [isCalibrating, setIsCalibrating] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
 
   const handleStep1Complete = useCallback((provider: LLMProvider, serverUrl: string, models: string[], modelInfos: ModelInfo[]) => {
     setState((prev) => ({
@@ -88,46 +87,31 @@ export function OnboardingWizard({ open, onOpenChange }: OnboardingWizardProps) 
 
   const handleStep2Complete = useCallback((model: string) => {
     setState((prev) => ({ ...prev, model }));
-    // Look up context length for the selected model
-    const match = state.modelInfos.find(m => m.id === model);
-    useSettingsStore.getState().setModelContextLength(match?.contextLength ?? null);
     setCurrentStep(3);
-  }, [setCurrentStep, state.modelInfos]);
+  }, [setCurrentStep]);
 
-  const handleStep3Complete = useCallback(async (currency: Currency) => {
+  const handleStep3Complete = useCallback((currency: Currency) => {
     const settings = useSettingsStore.getState();
-    // Order matters twice over:
-    //  - setLLMProvider clears llmModel internally, so setLLMModel must come
-    //    AFTER setLLMProvider.
-    //  - setLLMModel also clears the cached calibration ratios (a model switch
-    //    invalidates them), so calibration MUST run AFTER setLLMModel — running
-    //    it earlier would have its just-written ratios wiped by the next line.
-    settings.setLLMServerUrl(state.serverUrl);
-    settings.setLLMProvider(state.provider!);
-    settings.setLLMModel(state.model || null);
-    settings.setCurrency(currency);
-
-    // Proactively calibrate so the user's first import isn't surprised by a
-    // ~180s probe cost. ensureModelCalibrated never throws — on failure it
-    // leaves the cache empty and the import path falls back to defaults. The
-    // await is intentional: closing the wizard first would let an import race
-    // ahead and trigger a second concurrent probe via the import-start backstop.
-    setIsCalibrating(true);
+    const prepared = prepareServerConnection(state.provider!, state.serverUrl);
+    if (!prepared.ok) throw new Error(prepared.error);
     try {
-      await ensureModelCalibrated({
-        provider: state.provider!,
-        baseUrl: state.serverUrl,
-        model: state.model,
+      activateVerifiedServer(prepared.server, state.model, {
+        connected: true, models: state.modelInfos, selectedModel: state.model,
       });
-    } finally {
-      setIsCalibrating(false);
+      settings.setCurrency(currency);
+    } catch (cause) {
+      setSaveError(cause instanceof Error ? cause.message : 'Could not save your settings.');
+      return;
     }
 
+    // Ordinary requests supply usage measurements; onboarding needs no probe.
     markOnboardingComplete();
     onOpenChange(false);
+
   }, [markOnboardingComplete, onOpenChange, state]);
 
   const handleBack = useCallback(() => {
+    setSaveError(null);
     setCurrentStep(currentStep - 1);
   }, [currentStep, setCurrentStep]);
 
@@ -163,10 +147,6 @@ export function OnboardingWizard({ open, onOpenChange }: OnboardingWizardProps) 
           ))}
         </div>
 
-        {isCalibrating && (
-          <p className="text-sm text-muted-foreground pb-2">Optimizing for your model…</p>
-        )}
-
         <div className="py-2">
           {currentStep === 1 && (
             <OnboardingStep1
@@ -175,6 +155,7 @@ export function OnboardingWizard({ open, onOpenChange }: OnboardingWizardProps) 
               initialUrl={state.serverUrl}
               initialConnectionStatus={state.connectionStatus}
               initialModels={state.models}
+              initialModelInfos={state.modelInfos}
               initialError={state.error}
               onConnectionStatusChange={(status) => setState((prev) => ({ ...prev, connectionStatus: status }))}
               onModelsChange={(models) => setState((prev) => ({ ...prev, models }))}
@@ -192,6 +173,7 @@ export function OnboardingWizard({ open, onOpenChange }: OnboardingWizardProps) 
             />
           )}
 
+          {saveError && <p role="alert" className="text-sm text-destructive">{saveError}</p>}
           {currentStep === 3 && (
             <OnboardingStep3
               onComplete={handleStep3Complete}

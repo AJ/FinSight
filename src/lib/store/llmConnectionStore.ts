@@ -1,6 +1,6 @@
 /**
  * Centralized LLM connection status management.
- * 
+ *
  * Features:
  * - Single source of truth for connection status
  * - Deduplicates in-flight requests (only one check at a time)
@@ -11,7 +11,7 @@
 
 import { create } from 'zustand';
 import { checkLLMStatus } from '@/lib/llm/checkStatus';
-import { useSettingsStore } from '@/lib/store/settingsStore';
+import { getLlmRuntime, sameLlmRuntime, useSettingsStore } from '@/lib/store/settingsStore';
 import type { LLMStatus } from '@/types';
 import type { LLMProvider } from '@/lib/llm/types';
 
@@ -23,19 +23,19 @@ interface LLMConnectionState {
   isLoading: boolean;
   lastChecked: number | null;
   error: string | null;
-  
+
   // Track what the cache is for (for auto-invalidation)
   cachedUrl: string | null;
   cachedProvider: LLMProvider | null;
   cachedModel: string | null;
-  
+
   // In-flight promise to deduplicate concurrent checks
   inFlightPromise: Promise<LLMStatus> | null;
-  
+  inFlightKey: string | null;
+
   // Actions
   checkConnection: (force?: boolean) => Promise<LLMStatus>;
-  clearStatus: () => void;
-  invalidateCache: () => void;
+  publishVerified: (runtime: ReturnType<typeof getLlmRuntime>, status: LLMStatus) => void;
 }
 
 export const useLLMConnectionStore = create<LLMConnectionState>((set, get) => ({
@@ -47,82 +47,97 @@ export const useLLMConnectionStore = create<LLMConnectionState>((set, get) => ({
   cachedProvider: null,
   cachedModel: null,
   inFlightPromise: null,
-  
+  inFlightKey: null,
+
   checkConnection: async (force = false) => {
     // Read current settings directly
     const settings = useSettingsStore.getState();
     const provider = settings.llmProvider;
     const url = settings.llmServerUrl;  // Single URL field for all providers
     const model = settings.llmModel;
+    const runtime = getLlmRuntime(settings);
     const now = Date.now();
-    
+
     const state = get();
-    
+    const requestKey = JSON.stringify([provider, url, model]);
+
     // Auto-invalidate cache if settings changed
-    const cacheInvalid = 
-      state.cachedUrl !== url || 
+    const cacheInvalid =
+      state.cachedUrl !== url ||
       state.cachedProvider !== provider ||
       state.cachedModel !== model;
-    
+
+    // Return in-flight promise if a check is already running (deduplication)
+    if (state.inFlightPromise && state.inFlightKey === requestKey) {
+      return state.inFlightPromise;
+    }
+
     // Return cached status if still valid (not forced, within TTL, same settings)
     if (!force && !cacheInvalid && state.status && state.lastChecked && (now - state.lastChecked) < CONNECTION_TTL) {
       return state.status;
     }
-    
-    // Return in-flight promise if a check is already running (deduplication)
-    if (state.inFlightPromise) {
-      return state.inFlightPromise;
-    }
-    
+
     // Start new check
     set({ isLoading: true, error: null });
-    
-    const promise = checkLLMStatus(url, provider)
+
+    const promise = checkLLMStatus(url, provider, model ?? undefined)
       .then((status) => {
+        // A previous server/model check may finish after its replacement.
+        if (get().inFlightPromise !== promise) return status;
+        const currentSettings = useSettingsStore.getState();
+        if (!sameLlmRuntime(runtime, getLlmRuntime(currentSettings))) {
+          set({ isLoading: false, inFlightPromise: null, inFlightKey: null });
+          return status;
+        }
         set({
           status,
           isLoading: false,
-          lastChecked: now,
+          lastChecked: Date.now(),
           cachedUrl: url,
           cachedProvider: provider,
           cachedModel: model,
           inFlightPromise: null,
+          inFlightKey: null,
           error: status.connected ? null : 'LLM server not reachable',
         });
 
         // Refresh context length for the selected model
         if (status.connected && model) {
           const match = status.models.find(m => m.id === model);
-          if (match?.contextLength !== undefined) {
-            useSettingsStore.getState().setModelContextLength(match.contextLength);
+          const capacity = match?.contextLength ?? null;
+          if (capacity !== currentSettings.llmModelContextLength) {
+            currentSettings.setModelContextLength(capacity, runtime);
           }
         }
 
         return status;
       });
-    
-    set({ inFlightPromise: promise });
+
+    set({ inFlightPromise: promise, inFlightKey: requestKey });
     return promise;
   },
-  
-  clearStatus: () => {
+
+  publishVerified: (runtime, status) => {
+    if (!sameLlmRuntime(runtime, getLlmRuntime(useSettingsStore.getState()))) return;
     set({
-      status: null,
+      status,
       isLoading: false,
-      lastChecked: null,
-      error: null,
-      cachedUrl: null,
-      cachedProvider: null,
-      cachedModel: null,
+      // Opening another panel or choosing a model from the same list does
+      // not make that list newer. Only a fresh probe restarts its lifetime.
+      lastChecked: get().status?.models === status.models ? get().lastChecked : Date.now(),
+      error: status.connected ? null : 'LLM server not reachable',
+      cachedUrl: runtime.baseUrl,
+      cachedProvider: runtime.provider,
+      cachedModel: runtime.model,
       inFlightPromise: null,
+      inFlightKey: null,
     });
   },
-  
-  invalidateCache: () => {
-    // Clear cache metadata but keep current status until next check
-    set({ lastChecked: null, cachedUrl: null, cachedProvider: null, cachedModel: null });
-  },
 }));
+
+export function publishVerifiedConnection(runtime: ReturnType<typeof getLlmRuntime>, status: LLMStatus): void {
+  useLLMConnectionStore.getState().publishVerified(runtime, status);
+}
 
 // Convenience hooks for common use cases
 
@@ -134,14 +149,6 @@ export const useLLMConnectionStore = create<LLMConnectionState>((set, get) => ({
  */
 export async function checkLLMConnection(force = false): Promise<LLMStatus> {
   return useLLMConnectionStore.getState().checkConnection(force);
-}
-
-/**
- * Get current cached status without checking.
- * Use for UI that just needs to display current state.
- */
-export function getLLMConnectionStatus(): LLMStatus | null {
-  return useLLMConnectionStore.getState().status;
 }
 
 /**

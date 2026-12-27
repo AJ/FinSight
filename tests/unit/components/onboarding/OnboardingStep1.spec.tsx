@@ -1,13 +1,6 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 
-// Mock the connection layer so the component never hits the network. The mock
-// is hoisted; route through a top-level fn so each test can configure the return.
-const mockCheckLLMConnection = vi.fn();
-vi.mock('@/lib/store/llmConnectionStore', () => ({
-  checkLLMConnection: (...args: unknown[]) => mockCheckLLMConnection(...args),
-}));
-
 import { OnboardingStep1 } from '@/components/onboarding/OnboardingStep1';
 import type { LLMProvider, ModelInfo } from '@/lib/llm/types';
 import type { ConnectionStatus } from '@/components/onboarding/OnboardingWizard';
@@ -43,7 +36,10 @@ function makeProps(overrides: Partial<Step1Props> = {}): Step1Props {
 // Drive the UI through the real interaction path: pick Ollama, enter a URL,
 // click Connect. Resolves once the async connection check has settled.
 async function connect(status: LLMStatus) {
-  mockCheckLLMConnection.mockResolvedValue(status);
+  vi.stubGlobal('fetch', vi.fn(async () => new Response(
+    JSON.stringify({ models: status.models.map(model => ({ name: model.id })) }),
+    { status: status.connected ? 200 : 503, headers: { 'content-type': 'application/json' } },
+  )));
   render(<OnboardingStep1 {...makeProps()} />);
 
   fireEvent.click(screen.getByText('Ollama'));
@@ -58,7 +54,7 @@ const continueButton = () =>
 
 describe('OnboardingStep1 — connection outcome handling', () => {
   beforeEach(() => {
-    mockCheckLLMConnection.mockReset();
+    vi.unstubAllGlobals();
   });
 
   it('enables Continue when connected with models loaded', async () => {
@@ -77,7 +73,7 @@ describe('OnboardingStep1 — connection outcome handling', () => {
     // Server is up (/api/tags returned 200) but the install has no models.
     await connect({ connected: true, models: [], selectedModel: null });
 
-    const message = await screen.findByText(/Connected to Ollama, but no models are loaded/i);
+    const message = await screen.findByText(/Connected to Ollama, but no models are available/i);
     expect(message).toBeTruthy();
     expect(continueButton().disabled).toBe(true);
   });

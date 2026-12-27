@@ -2,9 +2,9 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { PROVIDERS, type LLMProvider, type ModelInfo, type StatusResult } from '@/lib/llm/types';
-import { getLlmRuntime, sameLlmRuntime, useSettingsStore } from '@/lib/store/settingsStore';
+import { getLlmRuntime, normalizeLlmBaseUrl, sameLlmRuntime, useSettingsStore } from '@/lib/store/settingsStore';
 import { activateVerifiedServer, needsRemoteConfirmation, prepareServerConnection, probeServerConnection, rememberRemoteServer, type PreparedServer } from '@/lib/llm/serverConnection';
-import { checkLLMConnection } from '@/lib/store/llmConnectionStore';
+import { checkLLMConnection, useLLMConnectionStore } from '@/lib/store/llmConnectionStore';
 
 type ConnectionState = 'idle' | 'connecting' | 'connected' | 'failed';
 
@@ -26,7 +26,46 @@ export function useServerConnection(options: {
   const [rememberRemote, setRememberRemote] = useState(false);
   const run = useRef(0);
 
+  const editing = useRef(false);
+
+  const showResult = useCallback((server: PreparedServer, result: StatusResult) => {
+    const usable = result.connected && result.models.length > 0;
+    setModels(usable ? result.models : []);
+    setCatalog(usable ? { provider: server.provider, baseUrl: server.baseUrl, models: result.models } : null);
+    setState(usable ? 'connected' : 'failed');
+    setError(!result.connected
+      ? `Cannot reach ${PROVIDERS[server.provider].name}. Check the server URL and that it is running.`
+      : usable ? null : result.embeddingsOnly
+        ? `Connected to ${PROVIDERS[server.provider].name}, but no language models are available. Load a language model to continue.`
+        : `Connected to ${PROVIDERS[server.provider].name}, but no models are available. Load a model and try again.`);
+  }, []);
+
+  // Settings can remain mounted behind Upload. Follow a verified change without
+  // issuing another request or overwriting an address still being edited.
+  useEffect(() => {
+    if (!options.commitOnConnect) return;
+    let current = getLlmRuntime(useSettingsStore.getState());
+    return useLLMConnectionStore.subscribe((next, previous) => {
+      const saved = getLlmRuntime(useSettingsStore.getState());
+      const changed = !sameLlmRuntime(saved, current);
+      current = saved;
+      if (editing.current || !next.status || next.isLoading || next.status === previous.status) return;
+      if (next.cachedProvider !== saved.provider || next.cachedUrl !== saved.baseUrl || next.cachedModel !== saved.model) return;
+      const prepared = prepareServerConnection(saved.provider, saved.baseUrl);
+      if (!prepared.ok || needsRemoteConfirmation(prepared.server)) return;
+      if (changed) {
+        run.current++;
+        setProviderValue(saved.provider);
+        setUrlValue(saved.baseUrl);
+        setPendingServer(null);
+      }
+      showResult(prepared.server, next.status);
+    });
+  }, [options.commitOnConnect, showResult]);
+
   const invalidate = useCallback(() => {
+    editing.current = true;
+    setRememberRemote(false);
     run.current++;
     setState('idle');
     setError(null);
@@ -48,48 +87,47 @@ export function useServerConnection(options: {
     setUrlValue(value);
   }, [invalidate]);
 
-  const runProbe = useCallback(async (server: PreparedServer, savedCheck = false) => {
+  const runProbe = useCallback(async (server: PreparedServer, auto = false) => {
     const request = ++run.current;
     setState('connecting');
+    setModels([]);
+    setCatalog(null);
     setError(null);
     const saved = getLlmRuntime(useSettingsStore.getState());
     const preferredModel = saved.provider === server.provider ? saved.model : null;
-    const probeModel = saved.provider === server.provider && saved.baseUrl === server.baseUrl
-      ? saved.model ?? undefined : undefined;
+    const sameServer = saved.provider === server.provider
+      && normalizeLlmBaseUrl(saved.baseUrl) === server.baseUrl;
+    const active = options.commitOnConnect && sameServer;
+    if (active) editing.current = false;
     try {
-      // The sidebar also checks the saved runtime on mount. Reuse that cached or
-      // in-flight check; an entered candidate still gets its own isolated probe.
-      const result: StatusResult = await (savedCheck ? checkLLMConnection() : probeServerConnection(server, probeModel));
-      if (run.current !== request || (options.commitOnConnect && !sameLlmRuntime(saved, getLlmRuntime(useSettingsStore.getState())))) return null;
-      if (!result.connected) {
-        setState('failed');
-        setError(`Cannot reach ${PROVIDERS[server.provider].name}. Check the server URL and that it is running.`);
-        return result;
+      // Manual checks must supersede cached evidence, including on failure.
+      const result = await (active ? checkLLMConnection(!auto) : probeServerConnection(server, sameServer ? saved.model ?? undefined : undefined));
+      if (run.current !== request) return null;
+      if (options.commitOnConnect && !sameLlmRuntime(saved, getLlmRuntime(useSettingsStore.getState()))) {
+        setState('idle');
+        return null;
       }
-      setModels(result.models);
-      setCatalog({ provider: server.provider, baseUrl: server.baseUrl, models: result.models });
-      if (result.models.length === 0) {
-        setState('failed');
-        if (result.embeddingsOnly) {
-          setError(`Connected to ${PROVIDERS[server.provider].name}, but no language models are available. Load a language model to continue.`);
-        } else {
-          setError(`Connected to ${PROVIDERS[server.provider].name}, but no models are available. Load a model and try again.`);
-        }
-        return result;
+      if (active && useLLMConnectionStore.getState().status?.models !== result.models) {
+        // Another selection already published a newer list for the same address.
+        return null;
       }
-      setState('connected');
-      if (options.commitOnConnect) {
+      if (options.commitOnConnect && result.connected && result.models.length) {
         const selected = result.models.find(item => item.id === preferredModel) ?? result.models[0];
         activateVerifiedServer(server, selected.id, result);
+        editing.current = false;
+        setUrlValue(server.baseUrl);
       }
+      showResult(server, result);
       return result;
     } catch (cause) {
-      if (run.current !== request || (options.commitOnConnect && !sameLlmRuntime(saved, getLlmRuntime(useSettingsStore.getState())))) return null;
+      if (run.current !== request) return null;
+      setModels([]);
+      setCatalog(null);
       setState('failed');
       setError(cause instanceof Error ? cause.message : 'Connection failed. Check the server and try again.');
       return null;
     }
-  }, [options.commitOnConnect]);
+  }, [options.commitOnConnect, showResult]);
 
   const connectCandidate = useCallback(async (candidateProvider: LLMProvider | null, candidateUrl: string, auto: boolean) => {
     if (!candidateProvider) {
@@ -107,19 +145,18 @@ export function useServerConnection(options: {
       if (!auto) setPendingServer(prepared.server);
       return null;
     }
-    const saved = getLlmRuntime(useSettingsStore.getState());
-    const isSavedRuntime = auto && options.commitOnConnect && saved.provider === prepared.server.provider
-      && saved.baseUrl === prepared.server.baseUrl;
-    return runProbe(prepared.server, isSavedRuntime);
-  }, [options.commitOnConnect, runProbe]);
+    return runProbe(prepared.server, auto);
+  }, [runProbe]);
 
   const connect = useCallback((auto = false) => connectCandidate(provider, url, auto), [connectCandidate, provider, url]);
   const connectSaved = useCallback(() => {
+    invalidate();
+    editing.current = false;
     const saved = getLlmRuntime(useSettingsStore.getState());
     setProviderValue(saved.provider);
     setUrlValue(saved.baseUrl);
     return connectCandidate(saved.provider, saved.baseUrl, true);
-  }, [connectCandidate]);
+  }, [connectCandidate, invalidate]);
 
   const confirmRemote = useCallback(() => {
     const server = pendingServer;
@@ -137,8 +174,8 @@ export function useServerConnection(options: {
   }, []);
 
   return {
-    provider, url, state, error, models, catalog, pendingServer, rememberRemote,
-    isConnecting: state === 'connecting', setProvider, setUrl, connect, connectSaved, invalidate,
+    provider, url, state, error, models, catalog: catalog && { ...catalog, onError: setError }, pendingServer, rememberRemote,
+    isConnecting: state === 'connecting', setProvider, setUrl, connect, connectSaved,
     confirmRemote, cancelRemote, setRememberRemote,
   };
 }

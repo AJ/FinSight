@@ -1,8 +1,8 @@
 'use client';
 
-import { useState } from 'react';
-import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog';
-import { FileProcessor } from '@/components/upload/FileProcessor';
+import { useRef, useState } from 'react';
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog';
+import { FileProcessor, type FileProcessorHandle } from '@/components/upload/FileProcessor';
 import { AIConnectionBar } from '@/components/upload/AIConnectionBar';
 import { Button } from '@/components/ui/button';
 import { XIcon } from 'lucide-react';
@@ -16,6 +16,7 @@ interface UploadDialogProps {
 export function UploadDialog({ open, onOpenChange, isProcessing = false }: UploadDialogProps) {
   const [localProcessing, setLocalProcessing] = useState(false);
   const [showCancelConfirm, setShowCancelConfirm] = useState(false);
+  const processor = useRef<FileProcessorHandle>(null);
 
   // Use local state if parent doesn't provide isProcessing
   const effectiveProcessing = isProcessing || localProcessing;
@@ -25,10 +26,13 @@ export function UploadDialog({ open, onOpenChange, isProcessing = false }: Uploa
       setShowCancelConfirm(true);
       return;
     }
+    processor.current?.cancel();
     onOpenChange(false);
   };
 
   const handleConfirmCancel = () => {
+    processor.current?.cancel();
+    setLocalProcessing(false);
     setShowCancelConfirm(false);
     onOpenChange(false);
   };
@@ -46,7 +50,7 @@ export function UploadDialog({ open, onOpenChange, isProcessing = false }: Uploa
         }}
       >
         <DialogContent
-          className="sm:max-w-lg"
+          className="sm:max-w-lg max-h-[calc(100dvh-2rem)] grid-rows-[auto_minmax(0,1fr)]"
           showCloseButton={false}
           onPointerDownOutside={(e) => e.preventDefault()}
           onEscapeKeyDown={(e) => e.preventDefault()}
@@ -64,15 +68,17 @@ export function UploadDialog({ open, onOpenChange, isProcessing = false }: Uploa
           >
             <XIcon className="h-4 w-4" />
           </Button>
-          <div className="space-y-4">
-            <AIConnectionBar disabled={effectiveProcessing} />
-            <FileProcessor
-              onSuccess={() => onOpenChange(false)}
-              onProcessingChange={setLocalProcessing}
-            />
-            <p className="text-xs text-muted-foreground text-center">
-              Supports PDF, CSV, XLS, XLSX • All processing happens locally on your device
-            </p>
+          <div className="min-w-0 space-y-4 overflow-y-auto overscroll-contain px-1 py-1">
+            <AIConnectionBar disabled={effectiveProcessing}>
+              <FileProcessor
+                cancelRef={processor}
+                onSuccess={() => onOpenChange(false)}
+                onProcessingChange={setLocalProcessing}
+              />
+            </AIConnectionBar>
+            <DialogDescription className="text-xs text-muted-foreground text-center">
+              Supports PDF, CSV, XLS, XLSX • AI processing uses your configured server
+            </DialogDescription>
           </div>
         </DialogContent>
       </Dialog>
@@ -83,9 +89,9 @@ export function UploadDialog({ open, onOpenChange, isProcessing = false }: Uploa
             <DialogTitle>Cancel Processing?</DialogTitle>
           </DialogHeader>
           <div className="space-y-4">
-            <p className="text-sm text-muted-foreground">
+            <DialogDescription className="text-sm text-muted-foreground">
               Statement processing is still in progress. If you cancel now, the current run will be aborted and any in-progress results will be discarded.
-            </p>
+            </DialogDescription>
             <div className="flex justify-end gap-2">
               <Button variant="outline" onClick={() => setShowCancelConfirm(false)}>
                 Continue Processing

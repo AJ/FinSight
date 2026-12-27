@@ -161,6 +161,33 @@ test.describe('Onboarding wizard', () => {
     expect(onboarding.state.hasCompletedOnboarding).toBe(true);
   });
 
+  test('keeps setup open when the verified server cannot be saved and allows retry', async ({ page, context }) => {
+    await mockLmStudioEndpoints(context);
+    let generations = 0;
+    page.on('request', request => { if (request.url().endsWith('/chat/completions')) generations++; });
+    await page.goto('/');
+    await completeStep1(page);
+    await completeStep2(page);
+    await page.evaluate(() => {
+      const write = Storage.prototype.setItem;
+      Storage.prototype.setItem = function (key, value) {
+        if (key === 'settings-storage') {
+          Storage.prototype.setItem = write;
+          throw new DOMException('Storage full', 'QuotaExceededError');
+        }
+        write.call(this, key, value);
+      };
+    });
+    await completeStep3(page);
+    await expect(page.getByRole('alert').filter({ hasText: /couldn’t save/ })).toBeVisible();
+    expect(await page.evaluate(() => JSON.parse(localStorage.getItem('onboarding-storage')!).state.hasCompletedOnboarding)).toBe(false);
+    await page.getByRole('button', { name: 'Get Started' }).click();
+    await expect(page.getByRole('heading', { name: 'Select Your Currency' })).toHaveCount(0);
+    expect(await page.evaluate(() => JSON.parse(localStorage.getItem('settings-storage')!).state))
+      .toMatchObject({ llmModel: 'test-model-1', llmServerUrl: 'http://localhost:1234', currency: { code: 'USD' } });
+    expect(generations).toBe(0);
+  });
+
   test('connection failure shows error message', async ({ page, context }) => {
     // Mock a server error on the models endpoint
     await mockLmStudioEndpoints(context, { modelsStatus: 500 });
@@ -183,6 +210,69 @@ test.describe('Onboarding wizard', () => {
     const continueBtn = page.getByRole('button', { name: 'Continue' });
     await expect(continueBtn).toBeDisabled();
   });
+
+  // G-03: hold only the original HTTP reply so the wizard and both adapters
+  // exercise their normal connection logic in a reproducible order.
+  for (const change of ['provider', 'URL']) {
+    for (const scenario of ['success before reconnect', 'success after reconnect', 'failure after reconnect']) {
+      test(`G-03 ignores old ${scenario} after changing ${change}`, async ({ page }) => {
+        const original = 'http://localhost:11435/api/tags';
+        const replacement = change === 'provider' ? 'http://localhost:1234' : 'http://localhost:11436';
+        let release!: () => void;
+        const held = new Promise<void>(resolve => { release = resolve; });
+        await page.route(original, async route => {
+          await held;
+          await route.fulfill(scenario === 'failure after reconnect'
+            ? { status: 503, json: { error: 'Server unavailable' } }
+            : { json: { models: [{ name: 'obsolete-model' }] } });
+        });
+        await page.route(replacement + '/api/tags', route =>
+          route.fulfill({ json: { models: [{ name: 'current-model' }] } }));
+        await page.route(replacement + '/v1/models', route =>
+          route.fulfill({ json: { data: [{ id: 'current-model' }] } }));
+        await page.route(replacement + '/api/v1/models', route => route.fulfill({ status: 404 }));
+
+        await page.goto('/');
+        const url = page.getByLabel('Server URL');
+        const connect = page.getByRole('button', { name: 'Connect', exact: true });
+        const next = page.getByRole('button', { name: 'Continue', exact: true });
+        await page.getByText('Ollama', { exact: true }).first().click();
+        await url.fill('http://localhost:11435');
+        const pending = page.waitForRequest(original);
+        await connect.click();
+        await pending;
+        if (change === 'provider') await page.getByText('LM Studio', { exact: true }).first().click();
+        else await url.fill(replacement);
+        await expect(url).toHaveValue(replacement);
+        await expect(next).toBeDisabled();
+
+        const beforeReconnect = scenario === 'success before reconnect';
+        if (!beforeReconnect) {
+          await connect.click();
+          await expect(next).toBeEnabled();
+        }
+        const reply = page.waitForResponse(original);
+        release();
+        const response = await reply;
+        expect(response.status()).toBe(scenario === 'failure after reconnect' ? 503 : 200);
+        await response.finished();
+        // Let the wizard render any state change triggered by the late response.
+        await page.evaluate(() => new Promise<void>(resolve =>
+          requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+        if (beforeReconnect) {
+          await expect(next).toBeDisabled();
+          await expect(page.getByText(/Connected! Found/)).toHaveCount(0);
+          await connect.click();
+        }
+        await expect(next).toBeEnabled();
+        await expect(url).toHaveValue(replacement);
+        await next.click();
+        await page.locator('#model').click();
+        await expect(page.getByText('current-model', { exact: true }).first()).toBeVisible();
+        await expect(page.getByText('obsolete-model', { exact: true })).toHaveCount(0);
+      });
+    }
+  }
 
   test('model list populates after successful connection', async ({ page, context }) => {
     await mockLmStudioEndpoints(context);
@@ -222,7 +312,7 @@ test.describe('Onboarding wizard', () => {
     await page.getByRole('button', { name: 'Get Started' }).click();
 
     // Verify EUR is persisted
-    await page.waitForTimeout(500);
+    await expect(page.getByRole('heading', { name: 'Select Your Currency' })).toHaveCount(0);
 
     const settings = await page.evaluate(() => {
       const raw = localStorage.getItem('settings-storage');

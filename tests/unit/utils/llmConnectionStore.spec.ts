@@ -1,17 +1,14 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
-import { useLLMConnectionStore, checkLLMConnection, getLLMConnectionStatus, subscribeToLLMConnection } from '@/lib/store/llmConnectionStore';
+import { useLLMConnectionStore, checkLLMConnection, subscribeToLLMConnection } from '@/lib/store/llmConnectionStore';
 import { useSettingsStore } from '@/lib/store/settingsStore';
+import { getContextWindowInfo } from '@/lib/llm/contextWindow';
 
 // Mock fetch — the only external boundary (LLM HTTP calls go through here)
 const mockFetch = vi.fn();
 vi.stubGlobal('fetch', mockFetch);
 
 // ── Helpers ────────────────────────────────────────────────────────────────────
-
-function ollamaRootResponse() {
-  return { ok: true, status: 200 };
-}
 
 function ollamaModelsResponse(models: Array<{ name: string }> = []) {
   return {
@@ -22,18 +19,16 @@ function ollamaModelsResponse(models: Array<{ name: string }> = []) {
 }
 
 function ollamaConnectedSequence(models: Array<{ name: string }> = []) {
-  mockFetch
-    .mockResolvedValueOnce(ollamaRootResponse())
-    .mockResolvedValueOnce(ollamaModelsResponse(models));
+  mockFetch.mockResolvedValueOnce(ollamaModelsResponse(models));
 }
 
 // ── Setup ──────────────────────────────────────────────────────────────────────
 
 beforeEach(() => {
-  vi.clearAllMocks();
+  mockFetch.mockReset();
   localStorage.clear();
 
-  useLLMConnectionStore.getState().clearStatus();
+  useLLMConnectionStore.setState(useLLMConnectionStore.getInitialState(), true);
   useSettingsStore.setState({
     llmProvider: 'ollama',
     llmServerUrl: 'http://localhost:11434',
@@ -51,26 +46,25 @@ describe('useLLMConnectionStore', () => {
     const status = await useLLMConnectionStore.getState().checkConnection();
 
     expect(status.connected).toBe(true);
-    expect(getLLMConnectionStatus()).not.toBeNull();
+    expect(useLLMConnectionStore.getState().status).not.toBeNull();
   });
 
   it('returns cached status within TTL', async () => {
     await useLLMConnectionStore.getState().checkConnection();
     await useLLMConnectionStore.getState().checkConnection();
 
-    // First check: root + /api/tags = 2 fetch calls. Second check uses cache = 0 calls.
-    expect(mockFetch).toHaveBeenCalledTimes(2);
+    // One /api/tags call supplies both connection status and the model list.
+    expect(mockFetch).toHaveBeenCalledTimes(1);
   });
 
   it('invalidates cache on force', async () => {
-    // beforeEach set up 2 responses for the first check; add 2 more for the forced check
+    // beforeEach set up the first catalog; force causes one fresh catalog request.
     ollamaConnectedSequence();
 
     await useLLMConnectionStore.getState().checkConnection();
     await useLLMConnectionStore.getState().checkConnection(true);
 
-    // First check: 2 fetch calls. Forced check: 2 more = 4 total.
-    expect(mockFetch).toHaveBeenCalledTimes(4);
+    expect(mockFetch).toHaveBeenCalledTimes(2);
   });
 
   it('deduplicates concurrent requests', async () => {
@@ -79,8 +73,8 @@ describe('useLLMConnectionStore', () => {
       useLLMConnectionStore.getState().checkConnection(),
     ]);
 
-    // Only one check (2 fetch calls) — second request reuses in-flight promise
-    expect(mockFetch).toHaveBeenCalledTimes(2);
+    // The second check reuses the in-flight catalog request.
+    expect(mockFetch).toHaveBeenCalledTimes(1);
     expect(s1).toEqual(s2);
   });
 
@@ -94,10 +88,12 @@ describe('useLLMConnectionStore', () => {
     expect(status.models).toEqual([]);
   });
 
-  it('clearStatus resets all state', () => {
-    useLLMConnectionStore.getState().clearStatus();
-
-    expect(getLLMConnectionStatus()).toBeNull();
+  it('replaces a cached success when a forced refresh fails', async () => {
+    expect((await checkLLMConnection()).connected).toBe(true);
+    mockFetch.mockResolvedValue({ ok: false, status: 503 });
+    expect((await checkLLMConnection(true)).connected).toBe(false);
+    expect((await checkLLMConnection()).connected).toBe(false);
+    expect(mockFetch).toHaveBeenCalledTimes(2);
   });
 });
 
@@ -109,31 +105,28 @@ describe('checkLLMConnection convenience function', () => {
   });
 });
 
-describe('invalidateCache', () => {
-  it('clears cache metadata but keeps status', async () => {
-    await useLLMConnectionStore.getState().checkConnection();
-    expect(getLLMConnectionStatus()).not.toBeNull();
-
-    useLLMConnectionStore.getState().invalidateCache();
-
-    const state = useLLMConnectionStore.getState();
-    expect(state.lastChecked).toBeNull();
-    expect(state.cachedUrl).toBeNull();
-    expect(state.status).not.toBeNull();
-  });
+it('joins an in-progress refresh instead of returning the old cached success', async () => {
+  await checkLLMConnection();
+  let finish!: (value: Response) => void;
+  mockFetch.mockReturnValueOnce(new Promise<Response>(resolve => { finish = resolve; }));
+  const forced = checkLLMConnection(true);
+  const automatic = checkLLMConnection();
+  finish(Response.json({}, { status: 503 }));
+  for (const result of await Promise.all([forced, automatic])) expect(result.connected).toBe(false);
+  expect(mockFetch).toHaveBeenCalledTimes(2);
 });
 
 describe('auto-invalidation on settings change', () => {
   it('re-checks when URL changes', async () => {
     await useLLMConnectionStore.getState().checkConnection();
-    expect(mockFetch).toHaveBeenCalledTimes(2);
+    expect(mockFetch).toHaveBeenCalledTimes(1);
 
     // Change URL → cache invalid → next check hits fetch again
     useSettingsStore.setState({ llmServerUrl: 'http://localhost:9999' });
     ollamaConnectedSequence();
     await useLLMConnectionStore.getState().checkConnection();
 
-    expect(mockFetch).toHaveBeenCalledTimes(4);
+    expect(mockFetch).toHaveBeenCalledTimes(2);
   });
 });
 
@@ -154,13 +147,37 @@ describe('subscribeToLLMConnection', () => {
 // layer adds only try/finally. So no .catch() handler is needed on the store's promise chain.
 
 describe('model context-length refresh', () => {
+  it.each([16384, undefined])('ignores late metadata from the old server and resolves the new server capacity (%s)', async capacity => {
+    useSettingsStore.setState({ llmModelContextLength: null });
+    let releaseOldServer!: (response: Response) => void;
+    const oldResponse = new Promise<Response>(resolve => { releaseOldServer = resolve; });
+    mockFetch.mockReset();
+    mockFetch.mockImplementation(async (input: string) => {
+      const url = new URL(input);
+      if (url.pathname === '/api/tags') return Response.json({ models: [{ name: 'llama3' }] });
+      if (url.pathname === '/api/show' && url.port === '11434') return oldResponse;
+      if (url.pathname === '/api/show' && url.port === '11435') {
+        return Response.json({ parameters: capacity ? `num_ctx ${capacity}` : '', model_info: {} });
+      }
+      throw new Error('Unexpected URL: ' + input);
+    });
+
+    const pending = checkLLMConnection();
+    await vi.waitFor(() => expect(mockFetch.mock.calls.some(([url]) => String(url).endsWith('/api/show'))).toBe(true));
+    useSettingsStore.getState().setLLMServerUrl('http://localhost:11435');
+    releaseOldServer(Response.json({ parameters: 'num_ctx 4096', model_info: {} }));
+    await pending;
+    expect(useSettingsStore.getState().llmModelContextLength).toBeNull();
+    expect(useLLMConnectionStore.getState().isLoading).toBe(false);
+    await expect(getContextWindowInfo()).resolves.toMatchObject({ contextLength: capacity, source: 'listModels_fallback' });
+  });
+
   it('calls setModelContextLength when connected and model has contextLength', async () => {
     useSettingsStore.setState({ llmModel: 'llama3' });
 
-    // Ollama checkStatus: 1) root URL, 2) /api/tags, 3) /api/show for enrichment
+    // Ollama checkStatus: /api/tags supplies the catalog; /api/show enriches the selected model.
     mockFetch.mockReset();
     mockFetch
-      .mockResolvedValueOnce({ ok: true, status: 200 }) // root
       .mockResolvedValueOnce({ // /api/tags
         ok: true,
         status: 200,
@@ -204,7 +221,7 @@ describe('provider change auto-invalidation', () => {
 
     await useLLMConnectionStore.getState().checkConnection();
 
-    // Second check should have made additional fetch calls (LM Studio = 1 call to /v1/models)
+    // The new provider must issue its own discovery requests.
     const callsAfterSecond = mockFetch.mock.calls.length;
     expect(callsAfterSecond).toBeGreaterThan(callsAfterFirst);
   });
@@ -213,14 +230,14 @@ describe('provider change auto-invalidation', () => {
 describe('model change auto-invalidation', () => {
   it('re-checks when model changes', async () => {
     await useLLMConnectionStore.getState().checkConnection();
-    expect(mockFetch).toHaveBeenCalledTimes(2);
+    expect(mockFetch).toHaveBeenCalledTimes(1);
 
     // Change model → cache invalid → next check hits fetch again
     useSettingsStore.setState({ llmModel: 'qwen2.5' });
     ollamaConnectedSequence();
     await useLLMConnectionStore.getState().checkConnection();
 
-    expect(mockFetch).toHaveBeenCalledTimes(4);
+    expect(mockFetch).toHaveBeenCalledTimes(2);
   });
 });
 
@@ -249,7 +266,7 @@ describe('isLoading state', () => {
 describe('error state for disconnected but successful response', () => {
   it('sets error when adapter returns connected: false', async () => {
     mockFetch.mockReset();
-    // First call: root check returns non-ok
+    // The catalog endpoint returns non-OK.
     mockFetch.mockResolvedValueOnce({ ok: false, status: 503 });
 
     const status = await useLLMConnectionStore.getState().checkConnection();

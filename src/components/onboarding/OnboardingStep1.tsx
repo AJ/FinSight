@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useCallback } from 'react';
+import { useEffect, useCallback, useRef, useMemo } from 'react';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Label } from '@/components/ui/label';
@@ -9,8 +9,8 @@ import { Badge } from '@/components/ui/badge';
 import { Loader2, CheckCircle2, XCircle, Plug, Cpu } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { LLMProvider, PROVIDERS, ModelInfo } from '@/lib/llm/types';
-import { useSettingsStore } from '@/lib/store/settingsStore';
-import { checkLLMConnection } from '@/lib/store/llmConnectionStore';
+import { useServerConnection } from '@/components/llm/useServerConnection';
+import { RemoteServerWarningDialog } from '@/components/llm/RemoteServerWarningDialog';
 import type { ConnectionStatus } from './OnboardingWizard';
 
 interface OnboardingStep1Props {
@@ -19,6 +19,7 @@ interface OnboardingStep1Props {
   initialUrl: string;
   initialConnectionStatus: ConnectionStatus;
   initialModels: string[];
+  initialModelInfos?: ModelInfo[];
   initialError: string | null;
   onConnectionStatusChange: (status: ConnectionStatus) => void;
   onModelsChange: (models: string[]) => void;
@@ -31,86 +32,34 @@ export function OnboardingStep1({
   initialUrl,
   initialConnectionStatus,
   initialModels,
+  initialModelInfos,
   initialError,
   onConnectionStatusChange,
   onModelsChange,
   onErrorChange,
 }: OnboardingStep1Props) {
-  const [selectedProvider, setSelectedProvider] = useState<LLMProvider | null>(initialProvider);
-  const [serverUrl, setServerUrl] = useState(initialUrl);
-  const [connectionStatus, setConnectionStatus] = useState<ConnectionStatus>(initialConnectionStatus);
-  const [models, setModels] = useState<string[]>(initialModels);
-  const [modelInfos, setModelInfos] = useState<ModelInfo[]>([]);
-  const [error, setError] = useState<string | null>(initialError);
+  const connection = useServerConnection({
+    initialProvider, initialUrl, commitOnConnect: false,
+    initialState: initialConnectionStatus,
+    initialModels: initialModelInfos ?? initialModels.map(id => ({ id })),
+    initialError,
+  });
+  const selectedProvider = connection.provider;
+  const serverUrl = connection.url;
+  const connectionStatus: ConnectionStatus = connection.state === 'idle' ? 'disconnected' : connection.state;
+  const models = useMemo(() => connection.models.map(model => model.id), [connection.models]);
+  const modelInfos = connection.models;
+  const error = connection.error;
+  const callbacks = useRef({ onConnectionStatusChange, onModelsChange, onErrorChange });
+  useEffect(() => { callbacks.current = { onConnectionStatusChange, onModelsChange, onErrorChange }; });
 
-  const setLLMProvider = useSettingsStore((state) => state.setLLMProvider);
-  const setLLMServerUrl = useSettingsStore((state) => state.setLLMServerUrl);
-
-  const testConnection = useCallback(async (url: string) => {
-    if (!selectedProvider || !url) return;
-
-    setConnectionStatus('connecting');
-    onErrorChange(null);
-
-    // Update settings
-    setLLMProvider(selectedProvider);
-    setLLMServerUrl(url);
-
-    try {
-      const status = await checkLLMConnection();
-
-      if (status.connected) {
-        setConnectionStatus('connected');
-        const modelIds = status.models.map(m => m.id);
-        setModels(modelIds);
-        setModelInfos(status.models);
-        onModelsChange(modelIds);
-
-        // Store context length of first model if available
-        if (status.models[0]?.contextLength) {
-          useSettingsStore.getState().setModelContextLength(status.models[0].contextLength);
-        }
-
-        if (modelIds.length === 0) {
-          // Server reachable but exposes no models. Surface guidance instead of
-          // silently showing a "connected" state with nothing to pick, and the
-          // Continue button stays disabled (canContinue requires models).
-          const providerName = PROVIDERS[selectedProvider].name;
-          const msg = `Connected to ${providerName}, but no models are loaded. Please load a model and try again.`;
-          setError(msg);
-          onErrorChange(msg);
-        } else {
-          setError(null);
-          onErrorChange(null);
-        }
-      } else {
-        setConnectionStatus('failed');
-        const providerName = PROVIDERS[selectedProvider].name;
-        // Both adapters return an empty model list when the server is unreachable,
-        // so there is no "connected but empty" case to distinguish here.
-        const msg = `Cannot reach ${providerName}. Make sure it is running and the server has fully started.`;
-        setError(msg);
-        onErrorChange(msg);
-      }
-    } catch (err) {
-      setConnectionStatus('failed');
-      const msg = err instanceof Error ? err.message : 'Connection failed. Please check your settings and try again.';
-      setError(msg);
-      onErrorChange(msg);
-    }
-  }, [selectedProvider, setLLMProvider, setLLMServerUrl, onModelsChange, onErrorChange]);
+  useEffect(() => { callbacks.current.onConnectionStatusChange(connectionStatus); }, [connectionStatus]);
+  useEffect(() => { callbacks.current.onModelsChange(models); }, [models]);
+  useEffect(() => { callbacks.current.onErrorChange(error); }, [error]);
 
   const handleProviderSelect = useCallback((provider: LLMProvider) => {
-    setSelectedProvider(provider);
-    const defaultUrl = PROVIDERS[provider].defaultUrl;
-    setServerUrl(defaultUrl);
-    setConnectionStatus('disconnected');
-    setModels([]);
-    setError(null);
-    onModelsChange([]);
-    onErrorChange(null);
-    onConnectionStatusChange('disconnected');
-  }, [onModelsChange, onErrorChange, onConnectionStatusChange]);
+    connection.setProvider(provider);
+  }, [connection]);
 
   const handleContinue = useCallback(() => {
     if (connectionStatus === 'connected' && selectedProvider) {
@@ -122,21 +71,12 @@ export function OnboardingStep1({
     connectionStatus === 'connected' && selectedProvider !== null && models.length > 0;
 
   const handleUrlChange = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
-    setServerUrl(e.target.value);
-    // Reset connection status when URL changes
-    if (connectionStatus !== 'disconnected') {
-      setConnectionStatus('disconnected');
-      setModels([]);
-      setError(null);
-      onModelsChange([]);
-      onErrorChange(null);
-      onConnectionStatusChange('disconnected');
-    }
-  }, [connectionStatus, onModelsChange, onErrorChange, onConnectionStatusChange]);
+    connection.setUrl(e.target.value);
+  }, [connection]);
 
   const handleTest = useCallback(() => {
-    testConnection(serverUrl);
-  }, [serverUrl, testConnection]);
+    void connection.connect();
+  }, [connection]);
 
   const handleKeyDown = useCallback((e: React.KeyboardEvent<HTMLInputElement>) => {
     if (e.key === 'Enter') {
@@ -248,6 +188,8 @@ export function OnboardingStep1({
           Continue
         </Button>
       </div>
+      <RemoteServerWarningDialog server={connection.pendingServer} remember={connection.rememberRemote}
+        onRememberChange={connection.setRememberRemote} onConfirm={connection.confirmRemote} onCancel={connection.cancelRemote} />
     </div>
   );
 }
