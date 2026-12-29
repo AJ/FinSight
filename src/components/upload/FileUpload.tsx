@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useState } from 'react';
+import { useCallback, useRef, useState } from 'react';
 import { Upload, FileText, FileSpreadsheet, File as FileIcon } from 'lucide-react';
 import { motion } from 'framer-motion';
 import { Card, CardContent } from '@/components/ui/card';
@@ -10,10 +10,10 @@ import { validateFile } from './fileUploadValidation';
 
 interface FileUploadProps {
   onFileSelect: (file: File) => void;
-  isProcessing?: boolean;
 }
 
-export function FileUpload({ onFileSelect, isProcessing = false }: FileUploadProps) {
+export function FileUpload({ onFileSelect }: FileUploadProps) {
+  const input = useRef<HTMLInputElement>(null);
   const [isDragging, setIsDragging] = useState(false);
 
   const handleDragOver = useCallback((e: React.DragEvent) => {
@@ -44,12 +44,11 @@ export function FileUpload({ onFileSelect, isProcessing = false }: FileUploadPro
   const handleFileInput = useCallback(
     (e: React.ChangeEvent<HTMLInputElement>) => {
       const file = e.target.files?.[0];
+      e.target.value = '';
       if (file) {
         const result = validateFile(file);
         if (!result.valid) { alert(result.error); return; }
         onFileSelect(file);
-        // Reset input value so same file can be selected again
-        e.target.value = '';
       }
     },
     [onFileSelect]
@@ -59,17 +58,17 @@ export function FileUpload({ onFileSelect, isProcessing = false }: FileUploadPro
     <Card
       className={cn(
         'transition-all duration-200',
-        isDragging && 'ring-2 ring-primary ring-offset-2',
-        isProcessing && 'opacity-50 pointer-events-none'
+        isDragging && 'ring-2 ring-primary ring-offset-2'
       )}
     >
       <CardContent className="p-8">
         <div
+          onClick={() => input.current?.click()}
           onDragOver={handleDragOver}
           onDragLeave={handleDragLeave}
           onDrop={handleDrop}
           className={cn(
-            'border-2 border-dashed rounded-lg p-12 text-center transition-colors',
+            'border-2 border-dashed cursor-pointer rounded-lg p-12 text-center transition-colors',
             isDragging ? 'border-primary bg-primary/5' : 'border-border hover:border-primary/50'
           )}
         >
@@ -83,7 +82,7 @@ export function FileUpload({ onFileSelect, isProcessing = false }: FileUploadPro
 
             <div className="space-y-2">
               <h3 className="text-lg font-semibold">
-                {isProcessing ? 'Processing...' : 'Upload Your Statement'}
+                Upload Your Statement
               </h3>
               <p className="text-sm text-muted-foreground">
                 Drag and drop your file here, or click to browse
@@ -105,22 +104,17 @@ export function FileUpload({ onFileSelect, isProcessing = false }: FileUploadPro
               </div>
             </div>
 
-            <input
-              type="file"
-              id="file-upload"
-              className="hidden"
-              accept=".csv,.pdf,.xls,.xlsx"
-              onChange={handleFileInput}
-              disabled={isProcessing}
-            />
-
-            <Button asChild disabled={isProcessing}>
-              <label htmlFor="file-upload" className="cursor-pointer">
-                Select File
-              </label>
-            </Button>
+            <Button type="button">Select File</Button>
           </div>
         </div>
+        <input
+          ref={input}
+          type="file"
+          id="file-upload"
+          className="hidden"
+          accept=".csv,.pdf,.xls,.xlsx"
+          onChange={handleFileInput}
+        />
       </CardContent>
     </Card>
   );

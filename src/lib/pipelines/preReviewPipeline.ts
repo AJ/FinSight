@@ -2,13 +2,14 @@ import { extractStatementBundleFromFile } from "@/lib/parsers/extractStatementBu
 import { attachVerificationToExtractionBundle } from "@/lib/services/statementVerificationService";
 import { enrichImportedTransactions } from "@/lib/services/transactionEnrichmentService";
 import { reviewSessionRepository } from "@/lib/review/reviewSessionRepository";
-import { applyVerificationReviewReasons } from "@/lib/review/applyVerificationReviewReasons";
-import { stampMissingSourceLines } from "@/lib/review/stampMissingSourceLines";
+import { applyVerificationReviewReasons } from "@/lib/review/reviewReasons";
 import { debugLog } from "@/lib/utils/debug";
+import { logCurrencyEvidence } from '@/lib/parsers/currencyEvidence';
 import type { Currency } from "@/types";
 import type { LLMProvider } from "@/lib/llm/types";
 import type { StatementType } from "@/types/creditCard";
 import type { ReviewSessionPayload } from "./types";
+import { failuresFromParsingErrors } from '@/lib/review/extractionFailures';
 
 export interface RunPreReviewPipelineInput {
   file: File;
@@ -20,6 +21,8 @@ export interface RunPreReviewPipelineInput {
   statementType?: StatementType;
   onProgress?: (status: string) => void;
   signal?: AbortSignal;
+  /** Upload ownership can change even if an awaited operation ignores abort. */
+  isCurrent?: () => boolean;
   sourceFileHash?: string;
   isDuplicateImport?: boolean;
 }
@@ -27,12 +30,17 @@ export interface RunPreReviewPipelineInput {
 export async function runPreReviewPipeline(
   input: RunPreReviewPipelineInput,
 ): Promise<ReviewSessionPayload> {
+  const assertActive = () => {
+    input.signal?.throwIfAborted();
+    if (input.isCurrent && !input.isCurrent()) throw new DOMException('Import cancelled', 'AbortError');
+  };
+  assertActive();
   const extractedBundle = await extractStatementBundleFromFile({
     file: input.file,
     defaultCurrency: input.defaultCurrency,
     password: input.password,
     statementType: input.statementType,
-    onProgress: input.onProgress,
+    onProgress: status => { assertActive(); input.onProgress?.(status); },
     signal: input.signal,
     llmConfig: {
       provider: input.provider,
@@ -41,7 +49,9 @@ export async function runPreReviewPipeline(
     },
   });
 
+  assertActive();
   input.onProgress?.("Classifying transactions...");
+  assertActive();
   const classified = await enrichImportedTransactions(extractedBundle.transactions, {
     provider: input.provider,
     baseUrl: input.baseUrl,
@@ -49,6 +59,8 @@ export async function runPreReviewPipeline(
     statementType: extractedBundle.statementType || undefined,
     signal: input.signal,
   });
+  assertActive();
+  logCurrencyEvidence('classified transactions', classified);
 
   // Verify AFTER classification (D3): CC subtype reconciliation consumes subtype, so subtype
   // must exist before verification runs. Classification (above) is now the subtype authority.
@@ -65,19 +77,17 @@ export async function runPreReviewPipeline(
   const reviewed = applyVerificationReviewReasons(
     verifiedBundle.transactions,
     verifiedBundle.verificationReport,
+    verifiedBundle,
   );
-
-  // Advisory flag for PDF rows that never got a line number (row-identity spec §6).
-  const stamped = stampMissingSourceLines(reviewed, verifiedBundle.format);
 
   // Log unresolved-transfer transactions for observability. The self_transfer_unresolved
   // reason is stamped deterministically by the classification pass when subtype = self_transfer.
-  const unresolvedTransferCount = stamped.filter((t) => t.reviewReasons.includes('self_transfer_unresolved')).length;
+  const unresolvedTransferCount = reviewed.filter((t) => t.reviewReasons.includes('self_transfer_unresolved')).length;
   if (unresolvedTransferCount > 0) {
-    debugLog('Suspense', `${unresolvedTransferCount} transaction(s) flagged as unresolved transfer`);
-    for (const txn of stamped) {
+    debugLog({ file: 'lib/pipelines/preReviewPipeline.ts', method: 'runPreReviewPipeline' }, 'Suspense', `${unresolvedTransferCount} transaction(s) flagged as unresolved transfer`);
+    for (const txn of reviewed) {
       if (txn.reviewReasons.includes('self_transfer_unresolved')) {
-        debugLog('Suspense', 'Flagged transaction', {
+        debugLog({ file: 'lib/pipelines/preReviewPipeline.ts', method: 'runPreReviewPipeline', sensitive: true }, 'Suspense: flagged transaction', {
           description: txn.description?.substring(0, 80),
           subType: txn.transactionSubType,
           suggestedCategory: txn.category?.id,
@@ -88,7 +98,7 @@ export async function runPreReviewPipeline(
   }
 
   const reviewSessionPayload: ReviewSessionPayload = {
-    transactions: stamped,
+    transactions: reviewed,
     currency: verifiedBundle.currency ?? input.defaultCurrency,
     format: verifiedBundle.format,
     statementType: verifiedBundle.statementType,
@@ -99,11 +109,17 @@ export async function runPreReviewPipeline(
     warnings: verifiedBundle.warnings,
     sourceMetadata: {
       ...verifiedBundle.sourceMetadata,
+      extractionFailures: [
+        ...(verifiedBundle.sourceMetadata?.extractionFailures ?? []),
+        ...failuresFromParsingErrors(verifiedBundle.parsingErrors, verifiedBundle.format),
+      ],
       sourceFileHash: input.sourceFileHash,
       isDuplicateImport: input.isDuplicateImport,
     },
   };
 
+  assertActive();
   reviewSessionRepository.save(reviewSessionPayload);
+  logCurrencyEvidence('review staged', reviewSessionPayload.transactions);
   return reviewSessionPayload;
 }

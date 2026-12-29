@@ -39,19 +39,6 @@ export function validateFile(file: { name: string; type: string; size: number })
   return { valid: true, error: null };
 }
 
-export function isAbortError(error: unknown): boolean {
-  if (!error || typeof error !== 'object') return false;
-
-  const err = error as Record<string, unknown>;
-  const message = typeof err.message === 'string' ? (err.message as string).toLowerCase() : '';
-
-  return (
-    err.name === 'AbortError' ||
-    message.includes('cancelled') ||
-    message.includes('canceled')
-  );
-}
-
 export function formatElapsedSeconds(startTime: number, now?: number): string {
   const ref = now ?? Date.now();
   return ((ref - startTime) / 1000).toFixed(2);

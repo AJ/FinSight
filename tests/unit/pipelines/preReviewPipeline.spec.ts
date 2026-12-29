@@ -49,12 +49,17 @@ describe('runPreReviewPipeline', () => {
     expect(result.transactions[1].description).toBe('Coffee Shop');
     expect(result.transactions[1].amount).toBe(250);
     expect(result.transactions[1].type).toBe('debit');
+    expect(result.transactions.map(t => t.sourceType)).toEqual(['bank', 'bank']);
 
     // Session saved to sessionStorage
     const saved = reviewSessionRepository.load();
     expect(saved).toBeDefined();
     expect(saved!.transactions).toHaveLength(2);
+    expect(saved!.transactions.map(t => t.sourceType)).toEqual(['bank', 'bank']);
     expect(saved!.fileName).toBe('test.csv');
+    expect(saved!.originalCategoryIds).toEqual(Object.fromEntries(
+      result.transactions.map(transaction => [transaction.id, transaction.category.id]),
+    ));
   });
 
   it('reports rows with unparseable dates as warnings', async () => {

@@ -1,7 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import {
   handlePasswordRetryResult,
-  classifyProcessingError,
   isAutoDetectAvailable,
   resolveDuplicateStatementType,
   formatProcessingSuccess,
@@ -31,21 +30,6 @@ describe('handlePasswordRetryResult', () => {
     const result = handlePasswordRetryResult(3, 5);
     expect(result.maxReached).toBe(false);
     expect(result.remaining).toBe(1);
-  });
-});
-
-describe('classifyProcessingError', () => {
-  it('returns cancelled when wasCancelled is true', () => {
-    expect(classifyProcessingError(new Error('boom'), true)).toBe('cancelled');
-  });
-
-  it('extracts message from Error instances', () => {
-    expect(classifyProcessingError(new Error('network timeout'), false)).toBe('network timeout');
-  });
-
-  it('returns default message for non-Error values', () => {
-    expect(classifyProcessingError('string error', false)).toBe('Failed to process file');
-    expect(classifyProcessingError(null, false)).toBe('Failed to process file');
   });
 });
 

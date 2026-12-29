@@ -10,30 +10,26 @@ import { XIcon } from 'lucide-react';
 interface UploadDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  isProcessing?: boolean;
 }
 
-export function UploadDialog({ open, onOpenChange, isProcessing = false }: UploadDialogProps) {
-  const [localProcessing, setLocalProcessing] = useState(false);
-  const [showCancelConfirm, setShowCancelConfirm] = useState(false);
+export function UploadDialog({ open, onOpenChange }: UploadDialogProps) {
+  const [operation, setOperation] = useState<number | null>(null);
+  const [cancelTarget, setCancelTarget] = useState<number | null>(null);
   const processor = useRef<FileProcessorHandle>(null);
 
-  // Use local state if parent doesn't provide isProcessing
-  const effectiveProcessing = isProcessing || localProcessing;
-
   const handleRequestClose = () => {
-    if (effectiveProcessing) {
-      setShowCancelConfirm(true);
+    if (operation !== null) {
+      setCancelTarget(operation);
       return;
     }
-    processor.current?.cancel();
+    setCancelTarget(null);
     onOpenChange(false);
   };
 
   const handleConfirmCancel = () => {
-    processor.current?.cancel();
-    setLocalProcessing(false);
-    setShowCancelConfirm(false);
+    if (cancelTarget === null || !processor.current?.cancel(cancelTarget)) return;
+    setOperation(null);
+    setCancelTarget(null);
     onOpenChange(false);
   };
 
@@ -69,11 +65,12 @@ export function UploadDialog({ open, onOpenChange, isProcessing = false }: Uploa
             <XIcon className="h-4 w-4" />
           </Button>
           <div className="min-w-0 space-y-4 overflow-y-auto overscroll-contain px-1 py-1">
-            <AIConnectionBar disabled={effectiveProcessing}>
+            <AIConnectionBar disabled={operation !== null}>
               <FileProcessor
                 cancelRef={processor}
-                onSuccess={() => onOpenChange(false)}
-                onProcessingChange={setLocalProcessing}
+                isProcessing={operation !== null}
+                onClose={() => { setCancelTarget(null); onOpenChange(false); }}
+                onProcessingChange={setOperation}
               />
             </AIConnectionBar>
             <DialogDescription className="text-xs text-muted-foreground text-center">
@@ -83,7 +80,9 @@ export function UploadDialog({ open, onOpenChange, isProcessing = false }: Uploa
         </DialogContent>
       </Dialog>
 
-      <Dialog open={showCancelConfirm} onOpenChange={setShowCancelConfirm}>
+      {/* A hash check or extraction can finish while the user is deciding. */}
+      <Dialog open={open && operation !== null && cancelTarget === operation}
+        onOpenChange={visible => { if (!visible) setCancelTarget(null); }}>
         <DialogContent className="sm:max-w-md" onPointerDownOutside={(e) => e.preventDefault()}>
           <DialogHeader>
             <DialogTitle>Cancel Processing?</DialogTitle>
@@ -93,7 +92,7 @@ export function UploadDialog({ open, onOpenChange, isProcessing = false }: Uploa
               Statement processing is still in progress. If you cancel now, the current run will be aborted and any in-progress results will be discarded.
             </DialogDescription>
             <div className="flex justify-end gap-2">
-              <Button variant="outline" onClick={() => setShowCancelConfirm(false)}>
+              <Button variant="outline" onClick={() => setCancelTarget(null)}>
                 Continue Processing
               </Button>
               <Button variant="destructive" onClick={handleConfirmCancel}>

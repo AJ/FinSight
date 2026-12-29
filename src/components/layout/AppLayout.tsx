@@ -8,7 +8,7 @@ import { useOnboardingStore } from '@/lib/store/onboardingStore';
 import { usePersistHydrated } from '@/lib/store/usePersistHydrated';
 
 function AppLayoutInner({ children }: { children: React.ReactNode }) {
-  const { isUploadOpen, closeUpload, isProcessing } = useUpload();
+  const { isUploadOpen, closeUpload } = useUpload();
   const isOnboardingHydrated = usePersistHydrated(useOnboardingStore);
   const hasCompletedOnboarding = useOnboardingStore((state) => state.hasCompletedOnboarding);
 
@@ -16,7 +16,7 @@ function AppLayoutInner({ children }: { children: React.ReactNode }) {
     <div className="flex h-screen bg-background">
       <Sidebar />
       {children}
-      <UploadDialog open={isUploadOpen} onOpenChange={closeUpload} isProcessing={isProcessing} />
+      <UploadDialog open={isUploadOpen} onOpenChange={closeUpload} />
       {isOnboardingHydrated && <OnboardingWizard open={!hasCompletedOnboarding} onOpenChange={() => {}} />}
     </div>
   );

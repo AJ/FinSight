@@ -5,7 +5,6 @@ import {
   ALLOWED_MIME_TYPES,
   getFileExtension,
   validateFile,
-  isAbortError,
   formatElapsedSeconds,
 } from '@/components/upload/fileUploadValidation';
 
@@ -93,57 +92,6 @@ describe('validateFile', () => {
   it('accepts text/plain as valid CSV MIME', () => {
     const result = validateFile(mockFile('export.csv', 'text/plain'));
     expect(result.valid).toBe(true);
-  });
-});
-
-describe('isAbortError', () => {
-  it('recognizes DOMException AbortError', () => {
-    const err = new DOMException('The operation was aborted', 'AbortError');
-    expect(isAbortError(err)).toBe(true);
-  });
-
-  it('recognizes error with name AbortError', () => {
-    expect(isAbortError({ name: 'AbortError', message: 'aborted' })).toBe(true);
-  });
-
-  it('recognizes cancelled (British spelling) in message', () => {
-    expect(isAbortError({ name: 'Error', message: 'Request cancelled' })).toBe(true);
-  });
-
-  it('recognizes canceled (American spelling) in message', () => {
-    expect(isAbortError({ name: 'Error', message: 'Request canceled' })).toBe(true);
-  });
-
-  it('recognizes case-insensitive cancellation', () => {
-    expect(isAbortError({ name: 'Error', message: 'CANCELLED BY USER' })).toBe(true);
-  });
-
-  it('returns false for null', () => {
-    expect(isAbortError(null)).toBe(false);
-  });
-
-  it('returns false for undefined', () => {
-    expect(isAbortError(undefined)).toBe(false);
-  });
-
-  it('returns false for non-abort error', () => {
-    expect(isAbortError(new Error('Network timeout'))).toBe(false);
-  });
-
-  it('returns false for string', () => {
-    expect(isAbortError('something')).toBe(false);
-  });
-
-  it('returns false for object without abort indicators', () => {
-    expect(isAbortError({ name: 'TypeError', message: 'not a function' })).toBe(false);
-  });
-
-  it('handles non-string message property', () => {
-    expect(isAbortError({ name: 'Error', message: 42 })).toBe(false);
-  });
-
-  it('handles object with undefined message', () => {
-    expect(isAbortError({ name: 'Error', message: undefined })).toBe(false);
   });
 });
 

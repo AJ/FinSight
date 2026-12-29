@@ -20,12 +20,6 @@ export function handlePasswordRetryResult(
   };
 }
 
-export function classifyProcessingError(err: unknown, wasCancelled: boolean): string {
-  if (wasCancelled) return 'cancelled';
-  if (err instanceof Error) return err.message;
-  return 'Failed to process file';
-}
-
 export function isAutoDetectAvailable(fileName: string | null): boolean {
   return !!fileName && getFileExtension(fileName) === '.pdf';
 }

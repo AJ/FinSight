@@ -1,21 +1,21 @@
 "use client";
 
-import { useState, useEffect, useCallback, useRef } from "react";
-import { motion, AnimatePresence } from "framer-motion";
+import { useState, useEffect, useCallback, useRef, useImperativeHandle, type Ref } from "react";
 import { FileUpload } from "./FileUpload";
 import { PasswordDialog } from "./PasswordDialog";
-import { isPasswordError } from "@/lib/parsers/documentExtraction";
+import { isPasswordError, PASSWORD_REASON } from "@/lib/parsers/documentExtraction";
 import { isManualTypeSelectionError } from "@/lib/parsers/typeDetection";
 import { runPreReviewPipeline } from "@/lib/pipelines/preReviewPipeline";
+import { reviewSessionRepository } from '@/lib/review/reviewSessionRepository';
+import type { ReviewSessionPayload } from '@/lib/pipelines/types';
+import { getExtractionFailures, extractionRecoveryInstruction } from '@/lib/review/extractionFailures';
 import { AbortManager } from '@/lib/utils/AbortManager';
-import { subscribeToLLMConnection } from '@/lib/store/llmConnectionStore';
+import { canNavigateTo } from '@/lib/utils/appNavigation';
 import { useSettingsStore } from "@/lib/store/settingsStore";
-import { useChatStore } from "@/lib/store/chatStore";
-import { LLMStatus, SourceType } from "@/types";
-import { useRouter } from "next/navigation";
+import { usePathname, useRouter } from "next/navigation";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Card, CardContent } from "@/components/ui/card";
-import { CheckCircle2, XCircle, Loader2 } from "lucide-react";
+import { XCircle, Loader2 } from "lucide-react";
 import { toast } from "sonner";
 import {
   Dialog,
@@ -31,90 +31,114 @@ import { Label } from "@/components/ui/label";
 import { debugLog, debugWarn } from "@/lib/utils/debug";
 import { computeFileHash } from "@/lib/utils/fileHash";
 import { useTransactionStore } from "@/lib/store/transactionStore";
-import { isAbortError, formatElapsedSeconds, getFileExtension } from "./fileUploadValidation";
-import { handlePasswordRetryResult, isAutoDetectAvailable, resolveDuplicateStatementType } from "./fileProcessorCompanions";
+import { formatElapsedSeconds, getFileExtension } from "./fileUploadValidation";
+import { formatProcessingSuccess, handlePasswordRetryResult, isAutoDetectAvailable, resolveDuplicateStatementType } from "./fileProcessorCompanions";
 
 interface FileProcessorProps {
-  onSuccess?: () => void;
-  onProcessingChange?: (isProcessing: boolean) => void;
+  onClose: () => void;
+  isProcessing: boolean;
+  onProcessingChange: (operation: number | null) => void;
+  cancelRef?: Ref<FileProcessorHandle>;
 }
 
-export function FileProcessor({ onSuccess, onProcessingChange }: FileProcessorProps) {
-  const [isProcessing, setIsProcessing] = useState(false);
-  const processingStartTime = useRef<number>(0);
+export interface FileProcessorHandle { cancel: (runId: number) => boolean }
+
+type StatementSelection = 'auto' | 'bank' | 'credit_card';
+
+interface PendingImportRequest {
+  readonly file: File;
+  readonly sourceFileHash: string;
+  readonly statementType?: StatementSelection;
+  readonly password?: string;
+  readonly isDuplicateImport: boolean;
+}
+
+export function FileProcessor({ onClose, isProcessing, onProcessingChange, cancelRef }: FileProcessorProps) {
+  const activeOperation = useRef<{ phase: 'file-check' | 'extraction'; startedAt: number } | null>(null);
   const abortManager = useRef<AbortManager>(new AbortManager());
   const isMountedRef = useRef(true);
   const wasCancelledRef = useRef(false);
+  const activeRun = useRef(0);
+  const cancelProcessing = useCallback((reportCancellation = false) => {
+    const operation = activeOperation.current;
+    activeOperation.current = null;
+    if (reportCancellation && operation) {
+      debugLog({ file: 'components/upload/FileProcessor.tsx', method: 'cancelProcessing' }, 'File processing cancelled', {
+        phase: operation.phase, elapsedMilliseconds: Date.now() - operation.startedAt,
+      });
+    }
+    activeRun.current++;
+    wasCancelledRef.current = true;
+    abortManager.current.abortAll('Import cancelled');
+  }, []);
+  useImperativeHandle(cancelRef, () => ({
+    cancel(runId) {
+      if (!activeOperation.current || activeRun.current !== runId) return false;
+      cancelProcessing(true);
+      return true;
+    },
+  }), [cancelProcessing]);
 
   useEffect(() => {
+    // Strict Mode replays setup after cleanup without recreating these refs.
+    isMountedRef.current = true;
     return () => {
       isMountedRef.current = false;
-      wasCancelledRef.current = true;
-      abortManager.current.abortAll('Component unmounted');
+      cancelProcessing();
     };
-  }, []);
-
-  // Notify parent when processing state changes
-  useEffect(() => {
-    if (isProcessing) {
-      processingStartTime.current = Date.now();
-    } else {
-      // Log processing time when done
-      if (processingStartTime.current > 0) {
-        const elapsed = formatElapsedSeconds(processingStartTime.current);
-        debugLog(`[FileProcessor] Processing completed in ${elapsed}s`);
-        processingStartTime.current = 0;
-      }
-    }
-    onProcessingChange?.(isProcessing);
-  }, [isProcessing, onProcessingChange]);
+  }, [cancelProcessing]);
 
   const [error, setError] = useState<string | null>(null);
-  const [success, setSuccess] = useState<string | null>(null);
   const [progress, setProgress] = useState<string | null>(null);
-  const [llmStatus, setLlmStatus] = useState<LLMStatus | null>(null);
 
   // Password dialog state
   const [passwordDialogOpen, setPasswordDialogOpen] = useState(false);
   const [passwordError, setPasswordError] = useState<string | null>(null);
   const [passwordAttempts, setPasswordAttempts] = useState(0);
-  const [pendingFile, setPendingFile] = useState<File | null>(null);
+  const [pendingRequest, setPendingRequest] = useState<PendingImportRequest | null>(null);
+  const [draftReplacementDialogOpen, setDraftReplacementDialogOpen] = useState(false);
 
   // Statement type selector state
   // For PDFs: 'auto' | 'bank' | 'credit_card', defaulting to 'auto'
   // For CSV/XLSX: 'bank' | 'credit_card', defaulting to undefined (no selection)
   const [statementTypeDialogOpen, setStatementTypeDialogOpen] = useState(false);
-  const [statementType, setStatementType] = useState<'auto' | 'bank' | 'credit_card' | undefined>(undefined);
-  const [pendingTypeFile, setPendingTypeFile] = useState<File | null>(null);
-  const [pendingTypePassword, setPendingTypePassword] = useState<string | undefined>();
+  const statementType = pendingRequest?.statementType;
   // True when auto-detection already failed for the pending file — the dialog
   // re-opens with auto-detect withdrawn so the user must pick a type explicitly.
   const [typeDetectionFailed, setTypeDetectionFailed] = useState(false);
 
   // Duplicate file detection state
   const [duplicateDialogOpen, setDuplicateDialogOpen] = useState(false);
-  const [duplicateSourceType, setDuplicateSourceType] = useState<SourceType | null>(null);
-  const [pendingHash, setPendingHash] = useState<string | null>(null);
 
-  const setCurrency = useSettingsStore((state) => state.setCurrency);
-  const llmModel = useSettingsStore((state) => state.llmModel);
-  const setModel = useChatStore((state) => state.setModel);
   const hasFileImported = useTransactionStore((state) => state.hasFileImported);
   const router = useRouter();
+  const pathname = usePathname();
 
-  // Subscribe to LLM connection status (uses centralized cache)
-  useEffect(() => {
-    return subscribeToLLMConnection((status) => {
-      setLlmStatus(status);
-    });
-  }, []);
+  const openReview = useCallback(() => {
+    onClose();
+    if (canNavigateTo('/review')) {
+      router.push('/review');
+    } else {
+      toast.info('Your statement is ready for review.', {
+        duration: Infinity,
+        action: {
+          label: 'Open Review',
+          onClick: event => {
+            if (canNavigateTo('/review')) router.push('/review');
+            else event.preventDefault();
+          },
+        },
+      });
+    }
+  }, [onClose, router]);
 
   // Common processing logic for staged review sessions
-  const processReviewSession = useCallback((
-    transactionCount: number,
-    detectedCurrencyCode?: string,
-    failedChunks?: string[],
-  ) => {
+  const processReviewSession = useCallback((reviewSession: ReviewSessionPayload, startedAt: number) => {
+    const transactionCount = reviewSession.transactions.length;
+    const detectedCurrencyCode = reviewSession.currency.code;
+    const failedChunks = reviewSession.sourceMetadata?.failedChunks;
+    const failures = getExtractionFailures(reviewSession);
+    const incomplete = failures.length > 0;
     if (wasCancelledRef.current) {
       return;
     }
@@ -122,361 +146,217 @@ export function FileProcessor({ onSuccess, onProcessingChange }: FileProcessorPr
     // Successful parse — clear any prior auto-detection failure flag.
     setTypeDetectionFailed(false);
 
-    if (transactionCount === 0) {
+    if (transactionCount === 0 && !incomplete) {
+      reviewSessionRepository.clear();
       throw new Error(
-        "No transactions found. Check if the file format is supported or try enabling AI parsing in Settings.",
+        "No transactions found. Check that the statement contains transactions and that you selected the correct statement type.",
       );
     }
 
-    // Warn about failed chunks
-    if (failedChunks && failedChunks.length > 0) {
-      toast.warning(`${failedChunks.length} sections could not be parsed`, {
-        description: "Some transactions are missing from your statement. " +
-          "Try re-uploading with a different AI model, or check the browser console for details.",
+    const summary = formatProcessingSuccess(transactionCount, detectedCurrencyCode);
+    if (incomplete) {
+      toast.warning(failedChunks?.length ? `${failedChunks.length} sections could not be parsed`
+        : `${failures.length} extraction ${failures.length === 1 ? 'issue requires' : 'issues require'} attention`, {
+        description: `Recovered ${summary}. Source data could not be read reliably. You can inspect the recovered rows, but this import cannot be saved. ${extractionRecoveryInstruction(reviewSession.format)}`,
         duration: 10000,
       });
-      debugWarn(
+      debugWarn({ file: 'components/upload/FileProcessor.tsx', method: 'FileProcessor', sensitive: true },
         'parser',
-        `${failedChunks.length} chunks failed to parse. Transactions from these sections are missing:`,
-        failedChunks
+        'Unresolved extraction issues:',
+        failures
       );
     }
 
-    // Store the model used for chat
-    const activeModel = llmModel || llmStatus?.selectedModel;
-    if (activeModel) {
-      setModel(activeModel);
-    }
-
-    const currencyInfo = detectedCurrencyCode
-      ? ` (${detectedCurrencyCode})`
-      : "";
-    const successMessage = `Parsed ${transactionCount} transactions${currencyInfo}! Redirecting to review…`;
-    setSuccess(successMessage);
-
-    // Show processing time toast
-    if (processingStartTime.current > 0) {
-      const elapsed = formatElapsedSeconds(processingStartTime.current);
+    const finishedAt = Date.now();
+    if (!incomplete) {
       toast.success('Statement processed successfully', {
-        description: `Completed in ${elapsed} seconds`,
+        description: `${summary} processed in ${formatElapsedSeconds(startedAt, finishedAt)} seconds`,
         duration: 5000,
       });
-      debugLog(`[FileProcessor] Processing completed in ${elapsed}s`);
-      processingStartTime.current = 0;
     }
+    debugLog({ file: 'components/upload/FileProcessor.tsx', method: 'processReviewSession' },
+      incomplete ? 'Partial extraction; opening Review' : 'Extraction finished; opening Review',
+      { elapsedMilliseconds: finishedAt - startedAt, transactionCount, extractionFailureCount: failures.length });
 
-    // Close password dialog if open
+    openReview();
+  }, [openReview]);
+
+  // The request owns all retry options. Dialogs only change the field the user
+  // supplies; they must not reconstruct an upload and lose Import Anyway.
+  const clearPendingImport = useCallback(() => {
+    setPendingRequest(null);
+    setDraftReplacementDialogOpen(false);
     setPasswordDialogOpen(false);
-
-    // Close dialog before redirect to prevent unmount issues
-    onSuccess?.();
-
-    setTimeout(() => router.push("/review"), 1000);
-  }, [llmModel, llmStatus?.selectedModel, setModel, onSuccess, router]);
-
-  // Recovery for failed auto type-detection: re-open the statement-type dialog
-  // with auto-detect withdrawn (typeDetectionFailed) so the user must pick an
-  // explicit type. The pending file is retained for the re-run.
-  const reopenTypeDialogForManualSelection = useCallback(() => {
-    setTypeDetectionFailed(true);
-    setStatementType(undefined);
-    setStatementTypeDialogOpen(true);
-    setIsProcessing(false);
-    setProgress(null);
+    setStatementTypeDialogOpen(false);
+    setDuplicateDialogOpen(false);
+    setPasswordAttempts(0);
+    setPasswordError(null);
+    setTypeDetectionFailed(false);
   }, []);
 
-  // Process file after statement type is selected
-  const processFileWithStatementType = useCallback(async (
-    file: File,
-    selectedType: 'auto' | 'bank' | 'credit_card',
-    password?: string,
-    sourceFileHash?: string,
-    isDuplicateImport?: boolean,
-  ) => {
-    abortManager.current = new AbortManager();
-    const signal = abortManager.current.signal();
-    wasCancelledRef.current = false;
+  const processPendingRequest = useCallback(async (request: PendingImportRequest, replaceDraft = false) => {
+    if (!request.statementType) return;
+    try {
+      if (replaceDraft) {
+        // Confirmation discards the previous review before any extraction begins,
+        // including when the new import later fails, is cancelled, or yields no rows.
+        reviewSessionRepository.clear();
+        if (pathname === '/review') router.replace('/');
+      } else {
+        const existingReview = reviewSessionRepository.load();
+        if (existingReview) {
+          setPendingRequest(request);
+          setStatementTypeDialogOpen(false);
+          setDuplicateDialogOpen(false);
+          setPasswordDialogOpen(false);
+          setDraftReplacementDialogOpen(true);
+          return;
+        }
+      }
+    } catch {
+      clearPendingImport();
+      setError(replaceDraft
+        ? 'Could not discard the unfinished review. The new import did not start.'
+        : 'Could not check for an unfinished review. The new import did not start.');
+      return;
+    }
+    const runId = ++activeRun.current;
+    const startedAt = Date.now();
+    activeOperation.current = { phase: 'extraction', startedAt };
+    abortManager.current.abortAll('Import replaced');
+    setPendingRequest(request);
+    setPasswordDialogOpen(false);
+    setStatementTypeDialogOpen(false);
+    setDuplicateDialogOpen(false);
+    onProcessingChange(runId);
+    setError(null);
+    setPasswordError(null);
+    setProgress(request.password ? "Parsing PDF with password..." : null);
 
+    const manager = new AbortManager();
+    abortManager.current = manager;
+    const signal = manager.signal();
+    wasCancelledRef.current = false;
+    const isCurrent = () => isMountedRef.current && activeRun.current === runId
+      && !signal.aborted && !wasCancelledRef.current;
     try {
       const settings = useSettingsStore.getState();
       const reviewSession = await runPreReviewPipeline({
-        file,
+        file: request.file,
         provider: settings.llmProvider,
         baseUrl: settings.llmServerUrl,
         model: settings.llmModel || undefined,
         defaultCurrency: settings.currency,
-        password,
-        statementType: selectedType === 'auto' ? undefined : selectedType,
-        onProgress: setProgress,
+        password: request.password,
+        statementType: request.statementType === 'auto' ? undefined : request.statementType,
+        onProgress: status => { if (isCurrent()) setProgress(status); },
         signal,
-        sourceFileHash,
-        isDuplicateImport,
+        isCurrent,
+        sourceFileHash: request.sourceFileHash,
+        isDuplicateImport: request.isDuplicateImport,
       });
-
-      if (wasCancelledRef.current || signal.aborted) {
-        return;
-      }
-
-      setCurrency(reviewSession.currency);
-      processReviewSession(
-        reviewSession.transactions.length,
-        reviewSession.currency.code,
-        reviewSession.sourceMetadata?.failedChunks,
-      );
+      if (!isCurrent()) return;
+      processReviewSession(reviewSession, startedAt);
+      clearPendingImport();
     } catch (err) {
-      if (signal.aborted || wasCancelledRef.current || isAbortError(err)) {
-        return;
-      }
-
-      if (isPasswordError(err)) {
-        setPendingFile(file);
-        setPendingTypeFile(file);
-        setPendingTypePassword(password);
-        setStatementType(selectedType);
-        setIsProcessing(false);
-        setProgress(null);
-        setPasswordDialogOpen(true);
-        throw err;
-      }
-
-      debugLog('[FileProcessor][PreReviewPipeline] Error:', err);
-      throw err;
-    }
-
-    abortManager.current.abortAll();
-  }, [processReviewSession, setCurrency]);
-
-  // Process a file with optional password (for PDFs)
-  const processFile = useCallback((file: File, password?: string) => {
-    const isPDF = getFileExtension(file.name) === '.pdf';
-
-    // Show statement type selector for ALL file types
-    setPendingTypeFile(file);
-    setPendingTypePassword(password);
-    // PDFs default to 'auto-detect'; CSV/XLSX have no default (user must choose)
-    setStatementType(isPDF ? 'auto' : undefined);
-    setStatementTypeDialogOpen(true);
-    // Wait for user selection
-  }, []);
-
-  // Handle password submission - retry with password
-  const handlePasswordSubmit = useCallback(async (password: string) => {
-    // Try pendingFile first (from old flow), fall back to pendingTypeFile (from statement type flow)
-    const fileToProcess = pendingFile ?? pendingTypeFile;
-    if (!fileToProcess) return;
-
-    // Close the dialog immediately on submit. The parse pipeline (PDF decrypt + LLM
-    // extraction + categorization) is slow, so awaiting it before closing left the dialog
-    // stuck in "Unlocking..." for the whole parse. The dialog is reopened below ONLY when
-    // the password turns out to be wrong.
-    setPasswordDialogOpen(false);
-    setIsProcessing(true);
-    setProgress("Parsing PDF with password...");
-    setPasswordError(null);
-
-    try {
-      // Use the saved statement type from the type dialog (or 'auto' if coming from old flow)
-      const typeToUse = statementType ?? 'auto';
-      // Forward the hash so postReviewPipeline stamps it on every transaction.
-      // Without it, re-uploading the same password-protected file later can't be
-      // matched (transactions have no sourceFileHash), so duplicate detection fails.
-      await processFileWithStatementType(fileToProcess, typeToUse, password, pendingHash ?? undefined);
-      // Success - clear password state (dialog already closed above)
-      setPendingFile(null);
-      setPasswordAttempts(0);
-      setPendingTypeFile(null);
-      setPendingTypePassword(undefined);
-      setStatementType('auto');
-    } catch (err) {
-      if (isPasswordError(err)) {
-        const newAttempts = passwordAttempts + 1;
-        const retry = handlePasswordRetryResult(passwordAttempts);
-        setPasswordAttempts(newAttempts);
-        if (retry.maxReached) {
-          setPendingFile(null);
-          setPasswordAttempts(0);
-          setPendingTypeFile(null);
-          setPendingTypePassword(undefined);
-          setError("Too many failed password attempts. Please try uploading again.");
-        } else {
-          setIsProcessing(false);
-          setProgress(null);
+      if (!isCurrent()) return;
+      const origin = { file: 'components/upload/FileProcessor.tsx', method: 'processPendingRequest' };
+      const elapsedMilliseconds = Date.now() - startedAt;
+      if (request.file.name.toLowerCase().endsWith('.pdf') && isPasswordError(err)) {
+        if (request.password !== undefined && err.code === PASSWORD_REASON.INCORRECT_PASSWORD) {
+          const retry = handlePasswordRetryResult(passwordAttempts);
+          if (retry.maxReached) {
+            debugWarn(origin, 'PDF password attempts exhausted', { elapsedMilliseconds });
+            clearPendingImport();
+            setError("Too many failed password attempts. Please try uploading again.");
+            return;
+          }
+          debugWarn(origin, 'PDF password rejected; retry available', { elapsedMilliseconds, remainingAttempts: retry.remaining });
+          setPasswordAttempts(passwordAttempts + 1);
           setPasswordError(`Incorrect password. ${retry.remaining} attempt${retry.remaining > 1 ? "s" : ""} remaining.`);
-          setPasswordDialogOpen(true);
+        } else {
+          debugLog(origin, 'PDF password required', { elapsedMilliseconds });
         }
+        setPasswordDialogOpen(true);
       } else if (isManualTypeSelectionError(err)) {
-        // Detection failed after the password succeeded — re-prompt for type.
-        // Retain the password so the re-run with an explicit type can reuse it.
-        setPendingFile(null);
+        debugLog(origin, 'Statement type selection required', { elapsedMilliseconds });
+        setPendingRequest({ ...request, statementType: undefined });
         setPasswordAttempts(0);
-        setPendingTypePassword(password);
-        reopenTypeDialogForManualSelection();
+        setTypeDetectionFailed(true);
+        setStatementTypeDialogOpen(true);
       } else {
-        setPendingFile(null);
-        setPasswordAttempts(0);
-        setPendingTypeFile(null);
-        setPendingTypePassword(undefined);
-        setError(err instanceof Error ? err.message : "Failed to parse PDF file");
+        debugWarn(origin, 'File extraction failed', { elapsedMilliseconds });
+        clearPendingImport();
+        setError(err instanceof Error ? err.message : "Failed to process file");
       }
     } finally {
-      setIsProcessing(false);
-      setProgress(null);
-    }
-  }, [pendingFile, passwordAttempts, processFileWithStatementType, pendingTypeFile, statementType, reopenTypeDialogForManualSelection, pendingHash]);
-
-  // Handle password dialog cancel
-  const handlePasswordCancel = useCallback(() => {
-    setPasswordDialogOpen(false);
-    debugLog('[FileProcessor][PasswordCancel] Password dialog cancelled. Clearing pending file and password state. pendingFile:', pendingFile ? pendingFile.name : 'null');
-    setPendingFile(null);
-    setPasswordAttempts(0);
-    setPasswordError(null);
-    setIsProcessing(false);
-    setProgress(null);
-    setPendingTypeFile(null);
-    setPendingTypePassword(undefined);
-  }, [pendingFile]);
-
-  // Handle statement type dialog continue
-  // ========== FIX (2026-03-16) START ==========
-  // Changed to async/await with try-catch to handle password errors.
-  // Password errors are handled inside processFileWithStatementType (shows dialog),
-  // so we swallow those errors here. Non-password errors are re-thrown.
-  const handleStatementTypeContinue = useCallback(async () => {
-    setStatementTypeDialogOpen(false);
-    if (pendingTypeFile && statementType) {
-      setIsProcessing(true);
-      try {
-        await processFileWithStatementType(pendingTypeFile, statementType, pendingTypePassword, pendingHash ?? undefined);
-        setPendingTypeFile(null);
-        setPendingTypePassword(undefined);
-      } catch (err) {
-        if (isPasswordError(err)) {
-          // Password error — set pendingFile so handlePasswordSubmit can retry
-          setPendingFile(pendingTypeFile);
-          // Clear password attempt state since this is the first password attempt
-          setPasswordAttempts(0);
-          setPasswordError(null);
-        } else if (isManualTypeSelectionError(err)) {
-          // Auto-detection failed — re-prompt for an explicit type. Keep
-          // pendingTypeFile so the re-opened dialog can re-process it.
-          reopenTypeDialogForManualSelection();
-        } else {
-          const errorMessage = err instanceof Error ? err.message : "Failed to process file";
-          setError(errorMessage);
-          setIsProcessing(false);
-          setProgress(null);
-          setPendingTypeFile(null);
-          setPendingTypePassword(undefined);
-        }
+      manager.abortAll();
+      if (isMountedRef.current && activeRun.current === runId) {
+        activeOperation.current = null;
+        onProcessingChange(null);
+        setProgress(null);
       }
     }
-  }, [pendingTypeFile, statementType, pendingTypePassword, pendingHash, processFileWithStatementType, reopenTypeDialogForManualSelection]);
+  }, [passwordAttempts, processReviewSession, onProcessingChange, clearPendingImport, pathname, router]);
 
-  // Handle statement type dialog cancel
-  const handleStatementTypeCancel = useCallback(() => {
-    setStatementTypeDialogOpen(false);
-    setPendingTypeFile(null);
-    setPendingTypePassword(undefined);
-    setIsProcessing(false);
+  const handlePasswordSubmit = useCallback(async (password: string) => {
+    if (pendingRequest) await processPendingRequest({ ...pendingRequest, password });
+  }, [pendingRequest, processPendingRequest]);
+
+  const handlePendingCancel = useCallback(() => {
+    cancelProcessing(true);
+    clearPendingImport();
+    onProcessingChange(null);
     setProgress(null);
-  }, []);
+  }, [clearPendingImport, cancelProcessing, onProcessingChange]);
+
+  const handleStatementTypeContinue = useCallback(async () => {
+    if (pendingRequest) await processPendingRequest(pendingRequest);
+  }, [pendingRequest, processPendingRequest]);
 
   const handleDuplicateContinue = useCallback(async () => {
-    setDuplicateDialogOpen(false);
-    if (pendingTypeFile) {
-      setIsProcessing(true);
-      const type = duplicateSourceType
-        ? resolveDuplicateStatementType(duplicateSourceType)
-        : 'bank';
-      try {
-        await processFileWithStatementType(
-          pendingTypeFile,
-          type,
-          undefined,
-          pendingHash ?? undefined,
-          true, // isDuplicateImport — user explicitly chose "Import Anyway"
-        );
-      } catch (err) {
-        if (isPasswordError(err)) {
-          setPendingFile(pendingTypeFile);
-          setPasswordDialogOpen(true);
-        } else if (!isAbortError(err) && !wasCancelledRef.current) {
-          setError(err instanceof Error ? err.message : "Failed to process file");
-        }
-      } finally {
-        if (!passwordDialogOpen) {
-          setIsProcessing(false);
-          setProgress(null);
-        }
-      }
-    }
-  }, [pendingTypeFile, duplicateSourceType, pendingHash, processFileWithStatementType, passwordDialogOpen]);
-
-  const handleDuplicateCancel = useCallback(() => {
-    setDuplicateDialogOpen(false);
-    setPendingTypeFile(null);
-    setPendingHash(null);
-    setDuplicateSourceType(null);
-    setIsProcessing(false);
-    setProgress(null);
-  }, []);
+    if (pendingRequest) await processPendingRequest({ ...pendingRequest, isDuplicateImport: true });
+  }, [pendingRequest, processPendingRequest]);
 
   const handleFileSelect = async (file: File) => {
+    const runId = ++activeRun.current;
+    const startedAt = Date.now();
+    activeOperation.current = { phase: 'file-check', startedAt };
+    abortManager.current.abortAll('File selection replaced');
+    clearPendingImport();
     wasCancelledRef.current = false;
-    setIsProcessing(true);
+    onProcessingChange(runId);
     setError(null);
-    setSuccess(null);
     setProgress(null);
-    setPasswordAttempts(0);
-    setPasswordError(null);
-    setTypeDetectionFailed(false);
-
     try {
-      // Check for duplicate file
       const hash = await computeFileHash(file);
+      if (!isMountedRef.current || wasCancelledRef.current || activeRun.current !== runId) return;
       const check = hasFileImported(hash);
-      if (check.alreadyImported) {
-        setDuplicateSourceType(check.sourceType ?? null);
-        setPendingHash(hash);
-        setPendingTypeFile(file);
-        setDuplicateDialogOpen(true);
-        setIsProcessing(false);
-        return;
-      }
-
-      // Store hash for pipeline — handleStatementTypeContinue passes it to
-      // processFileWithStatementType so postReviewPipeline stamps sourceFileHash
-      // on every transaction. Without this, duplicate detection can't work on
-      // re-upload because transactions have no hash to compare against.
-      setPendingHash(hash);
-
-      // First attempt - no password
-      await processFile(file);
+      const request: PendingImportRequest = {
+        file,
+        sourceFileHash: hash,
+        statementType: check.alreadyImported
+          ? (check.sourceType ? resolveDuplicateStatementType(check.sourceType) : 'bank')
+          : (getFileExtension(file.name) === '.pdf' ? 'auto' : undefined),
+        isDuplicateImport: false,
+      };
+      setPendingRequest(request);
+      if (check.alreadyImported) setDuplicateDialogOpen(true);
+      else setStatementTypeDialogOpen(true);
+      debugLog({ file: 'components/upload/FileProcessor.tsx', method: 'handleFileSelect' }, 'File checked for previous imports', {
+        alreadyImported: check.alreadyImported, elapsedMilliseconds: Date.now() - startedAt,
+      });
     } catch (err) {
-      if (wasCancelledRef.current || isAbortError(err)) {
-        return;
-      }
-      if (isPasswordError(err)) {
-        // PDF needs password - show dialog
-        setPendingFile(file);
-        setPasswordDialogOpen(true);
-        setIsProcessing(false);
-        setProgress(null);
-      } else {
-        const errorMessage = err instanceof Error ? err.message : "Failed to process file";
-        setError(errorMessage);
-        
-        // Log processing time even on error
-        if (processingStartTime.current > 0) {
-          const elapsed = formatElapsedSeconds(processingStartTime.current);
-          debugLog(`[FileProcessor] Processing failed after ${elapsed}s: ${errorMessage}`);
-          processingStartTime.current = 0;
-        }
-      }
+      if (!isMountedRef.current || wasCancelledRef.current || activeRun.current !== runId) return;
+      debugWarn({ file: 'components/upload/FileProcessor.tsx', method: 'handleFileSelect' }, 'File check failed', {
+        elapsedMilliseconds: Date.now() - startedAt,
+      });
+      clearPendingImport();
+      setError(err instanceof Error ? err.message : "Failed to process file");
     } finally {
-      if (isMountedRef.current) {
-        setIsProcessing(false);
+      if (isMountedRef.current && activeRun.current === runId) {
+        activeOperation.current = null;
+        onProcessingChange(null);
         setProgress(null);
       }
     }
@@ -484,54 +364,33 @@ export function FileProcessor({ onSuccess, onProcessingChange }: FileProcessorPr
 
   return (
     <div className="space-y-4">
-      <AnimatePresence mode="wait">
-        {/* Show upload form OR processing indicator, not both */}
-        {isProcessing ? (
-          <motion.div
-            key="processing"
-            initial={{ opacity: 0, height: 0 }}
-            animate={{ opacity: 1, height: 'auto' }}
-            exit={{ opacity: 0, height: 0 }}
-            transition={{ duration: 0.3, ease: 'easeInOut' }}
-            className="overflow-hidden"
-          >
-            <Card className="bg-muted/50 border-primary/20">
-              <CardContent className="flex flex-col items-center justify-center py-12 gap-4">
-                <Loader2 className="h-12 w-12 animate-spin text-primary" />
-                <div className="text-center">
-                  <p className="text-lg font-semibold">
-                    {progress || 'Processing your statement...'}
-                  </p>
-                  {!progress && (
-                    <p className="text-sm text-muted-foreground">
-                      This may take a few moments depending on file size
-                    </p>
-                  )}
-                </div>
-              </CardContent>
-            </Card>
-          </motion.div>
-        ) : (
-          <motion.div
-            key="upload"
-            initial={{ opacity: 0, height: 0 }}
-            animate={{ opacity: 1, height: 'auto' }}
-            exit={{ opacity: 0, height: 0 }}
-            transition={{ duration: 0.3, ease: 'easeInOut' }}
-            className="overflow-hidden"
-          >
-            <FileUpload onFileSelect={handleFileSelect} isProcessing={false} />
-          </motion.div>
-        )}
-      </AnimatePresence>
+      {isProcessing ? (
+        <Card className="bg-muted/50 border-primary/20">
+          <CardContent className="flex flex-col items-center justify-center py-12 gap-4">
+            <Loader2 className="h-12 w-12 animate-spin text-primary" />
+            <div className="text-center">
+              <p className="text-lg font-semibold">
+                {progress || 'Processing your statement...'}
+              </p>
+              {!progress && (
+                <p className="text-sm text-muted-foreground">
+                  This may take a few moments depending on file size
+                </p>
+              )}
+            </div>
+          </CardContent>
+        </Card>
+      ) : (
+        <FileUpload onFileSelect={handleFileSelect} />
+      )}
 
       {/* Password Dialog */}
       <PasswordDialog
         open={passwordDialogOpen}
         onOpenChange={(open) => {
-          debugLog('[FileProcessor][PasswordDialog] onOpenChange called with open:', open);
+          debugLog({ file: 'components/upload/FileProcessor.tsx', method: 'FileProcessor' }, '[FileProcessor][PasswordDialog] onOpenChange called with open:', open);
           if (!open) {
-            handlePasswordCancel();
+            handlePendingCancel();
           }
         }}
         onSubmit={handlePasswordSubmit}
@@ -545,22 +404,7 @@ export function FileProcessor({ onSuccess, onProcessingChange }: FileProcessorPr
           <AlertDescription>
             <div className="space-y-2">
               <p className="font-semibold">Error: {error}</p>
-              {!llmStatus?.connected && (
-                <p className="text-xs">
-                  <strong>Tip:</strong> Go to Settings → AI Connection to
-                  configure Ollama and select a model for best results.
-                </p>
-              )}
             </div>
-          </AlertDescription>
-        </Alert>
-      )}
-
-      {success && (
-        <Alert className="border-success bg-success/20">
-          <CheckCircle2 className="h-4 w-4 text-success" />
-          <AlertDescription className="text-success font-medium">
-            {success}
           </AlertDescription>
         </Alert>
       )}
@@ -571,7 +415,7 @@ export function FileProcessor({ onSuccess, onProcessingChange }: FileProcessorPr
         onOpenChange={(open) => {
           // Prevent closing while processing
           if (!open && isProcessing) return;
-          setStatementTypeDialogOpen(open);
+          if (!open) handlePendingCancel();
         }}
       >
         <DialogContent
@@ -581,7 +425,7 @@ export function FileProcessor({ onSuccess, onProcessingChange }: FileProcessorPr
               e.preventDefault();
               return;
             }
-            handleStatementTypeCancel();
+            handlePendingCancel();
           }}
         >
           <DialogHeader>
@@ -593,8 +437,12 @@ export function FileProcessor({ onSuccess, onProcessingChange }: FileProcessorPr
             </DialogDescription>
           </DialogHeader>
           <RadioGroup
-            value={statementType}
-            onValueChange={(v) => setStatementType(v as 'auto' | 'bank' | 'credit_card')}
+            value={statementType ?? ''}
+            onValueChange={(value) => {
+              if (value === 'auto' || value === 'bank' || value === 'credit_card') {
+                setPendingRequest(request => request ? { ...request, statementType: value } : null);
+              }
+            }}
             onKeyDown={(e) => {
               if (e.key === 'Enter' && statementType) {
                 e.preventDefault();
@@ -603,7 +451,7 @@ export function FileProcessor({ onSuccess, onProcessingChange }: FileProcessorPr
             }}
           >
             {/* Auto-detect is only available for PDFs */}
-            {isAutoDetectAvailable(pendingTypeFile?.name ?? null) && !typeDetectionFailed && (
+            {isAutoDetectAvailable(pendingRequest?.file.name ?? null) && !typeDetectionFailed && (
               <div className="flex items-start space-x-2">
                 <RadioGroupItem value="auto" id="auto-detect" />
                 <Label htmlFor="auto-detect" className="flex-1">
@@ -634,7 +482,7 @@ export function FileProcessor({ onSuccess, onProcessingChange }: FileProcessorPr
             </div>
           </RadioGroup>
           <DialogFooter>
-            <Button variant="outline" onClick={handleStatementTypeCancel}>
+            <Button variant="outline" onClick={handlePendingCancel}>
               Cancel
             </Button>
             <Button onClick={handleStatementTypeContinue} disabled={!statementType}>
@@ -645,7 +493,7 @@ export function FileProcessor({ onSuccess, onProcessingChange }: FileProcessorPr
       </Dialog>
 
       {/* Duplicate File Warning Dialog */}
-      <Dialog open={duplicateDialogOpen} onOpenChange={setDuplicateDialogOpen}>
+      <Dialog open={duplicateDialogOpen} onOpenChange={(open) => { if (!open) handlePendingCancel(); }}>
         <DialogContent>
           <DialogHeader>
             <DialogTitle>Duplicate Statement Detected</DialogTitle>
@@ -655,12 +503,35 @@ export function FileProcessor({ onSuccess, onProcessingChange }: FileProcessorPr
             </DialogDescription>
           </DialogHeader>
           <DialogFooter className="gap-2">
-            <Button variant="outline" onClick={handleDuplicateCancel}>
+            <Button variant="outline" onClick={handlePendingCancel}>
               Cancel
             </Button>
             <Button onClick={handleDuplicateContinue}>
               Import Anyway
             </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={draftReplacementDialogOpen} onOpenChange={(open) => { if (!open) handlePendingCancel(); }}>
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>Replace unfinished review?</DialogTitle>
+            <DialogDescription>
+              You have an unfinished review. Importing this statement will replace it and discard your unsaved changes.
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter className="gap-2">
+            <Button variant="outline" onClick={() => {
+              handlePendingCancel();
+              if (pathname === '/review') onClose();
+              else openReview();
+            }}>Continue reviewing</Button>
+            <Button onClick={() => {
+              if (!pendingRequest) return;
+              setDraftReplacementDialogOpen(false);
+              void processPendingRequest(pendingRequest, true);
+            }}>Import anyway</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>

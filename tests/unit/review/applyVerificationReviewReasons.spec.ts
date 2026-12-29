@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { applyVerificationReviewReasons } from '@/lib/review/applyVerificationReviewReasons';
+import { applyVerificationReviewReasons } from '@/lib/review/reviewReasons';
 import { sortedForDisplay } from '@/lib/review/reviewReasons';
 import { Transaction } from '@/models/Transaction';
 import { TransactionType } from '@/models/TransactionType';
@@ -8,6 +8,9 @@ import { SourceType } from '@/types';
 import { makeTransaction } from '@tests/unit/factories';
 import type { ReviewReason } from '@/lib/review/reviewReasons';
 import type { VerificationReport, VerifiedTransaction } from '@/lib/verification/verificationEngine';
+import { verifyStatement } from '@/lib/verification/verificationEngine';
+import { identifyStatementDateOrder } from '@/lib/parsers/dateParser';
+import { buildReviewFlagChange } from '@/lib/review/reviewReasons';
 import '@/lib/categorization/categories';
 
 // Mirrors how csvParser/xlsParser build transactions positionally WITHOUT a subtype —
@@ -15,7 +18,7 @@ import '@/lib/categorization/categories';
 function makeTxnWithoutSubtype(id: string): Transaction {
   return new Transaction(
     id, new Date('2026-01-01'), 'd', 100, TransactionType.Debit, Category.fromId('other')!,
-    undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+    undefined, undefined, undefined, undefined, undefined,
     SourceType.Bank, undefined, undefined, undefined, undefined,
     { code: 'INR', symbol: '₹', name: 'Indian Rupee' }, undefined, undefined, false,
   );
@@ -44,7 +47,46 @@ const baseReport = (over: Partial<VerificationReport> = {}): VerificationReport 
 // itself is order-independent (collect-all), so we normalize before comparing.
 const reasons = (t: Transaction): ReviewReason[] => sortedForDisplay(t.reviewReasons);
 
+describe('classification certainty is independent of verification', () => {
+  it('does not resolve an uncertain purpose or infer from zero extraction confidence', () => {
+    const unresolved = makeTransaction({ transactionSubType: 'income', type: 'credit', confidence: 0, reviewReasons: ['classification_unresolved'] });
+    const out = applyVerificationReviewReasons([unresolved], baseReport())[0];
+    expect(out.reviewReasons).toEqual(['classification_unresolved']);
+    const confirmed = unresolved.cloneWith({ reviewReasons: [] });
+    expect(applyVerificationReviewReasons([confirmed], baseReport())[0].reviewReasons).toEqual([]);
+  });
+});
+
 describe('applyVerificationReviewReasons (collect-all, spec §6.4)', () => {
+  it('adds a missing source reference only to PDF rows and respects its dismissal', () => {
+    const unnumbered = makeTransaction({ id: 'unnumbered', transactionSubType: 'purchase' });
+    const numbered = makeTransaction({ id: 'numbered', sourceLine: 2, transactionSubType: 'purchase' });
+    const [flagged, clean] = applyVerificationReviewReasons([unnumbered, numbered], undefined, { format: 'pdf' });
+    expect(flagged.reviewReasons).toContain('source_line_missing');
+    expect(clean).toBe(numbered);
+    for (const format of ['csv', 'xls', 'xlsx'] as const) {
+      expect(applyVerificationReviewReasons([unnumbered], undefined, { format })[0]).toBe(unnumbered);
+    }
+    const acknowledged = flagged.cloneWith({ reviewReasons: [], dismissedReviewReasons: ['source_line_missing'] });
+    expect(applyVerificationReviewReasons([acknowledged], undefined, { format: 'pdf' })[0]).toBe(acknowledged);
+  });
+
+  it('creates one date flag from interpretation evidence and preserves dismissal alongside other flags', () => {
+    const text = '04/07/2025 Example merchant 100.00';
+    const dateOrderEvidence = identifyStatementDateOrder(text);
+    const row = makeTransaction({ date: '2025-07-04', description: 'Example merchant', amount: 100,
+      sourceLine: 1, transactionSubType: 'purchase', categoryConfidence: 0.5 })
+      .cloneWith({ category: 'groceries', sourceDateText: '04/07/2025' });
+    const report = verifyStatement(text, [row], { kind: 'bank' }, dateOrderEvidence);
+    const [flagged] = applyVerificationReviewReasons([row], report, { format: 'pdf', dateOrderEvidence });
+    expect(report.rejected[0].verification.dateCheck).toBe('inconclusive');
+    expect(reasons(flagged)).toEqual(['low_confidence', 'date_interpretation_uncertain']);
+    const dismissed = buildReviewFlagChange(flagged, true, 'import');
+    expect(applyVerificationReviewReasons([dismissed], report, { format: 'pdf', dateOrderEvidence })[0]).toBe(dismissed);
+    expect(applyVerificationReviewReasons([row], undefined, { format: 'pdf', dateOrderEvidence })[0].reviewReasons)
+      .toContain('date_interpretation_uncertain');
+  });
+
   it('flags fingerprint_collision for duplicates', () => {
     const dup = makeTransaction({ id: 't1', transactionSubType: 'purchase' });
     const out = applyVerificationReviewReasons([dup], baseReport({ duplicates: [dup] }));
@@ -54,7 +96,7 @@ describe('applyVerificationReviewReasons (collect-all, spec §6.4)', () => {
   it('flags missing_or_invalid_field when subtype is absent (CSV/XLS path)', () => {
     const t = makeTxnWithoutSubtype('t1');
     const out = applyVerificationReviewReasons([t], baseReport());
-    expect(reasons(out[0])).toEqual(['missing_or_invalid_field']);
+    expect(reasons(out[0])).toEqual(['missing_or_invalid_field', 'subtype_inferred']);
   });
 
   it('flags missing_or_invalid_field when amount is NaN', () => {
@@ -70,21 +112,21 @@ describe('applyVerificationReviewReasons (collect-all, spec §6.4)', () => {
     expect(reasons(out[0])).toEqual(['subtype_direction_mismatch']);
   });
 
-  it('flags low_confidence when verified confidence < 85', () => {
-    const t = makeTransaction({ id: 't1', transactionSubType: 'purchase' });
-    const out = applyVerificationReviewReasons([t], baseReport({ verified: [makeVerified('t1', 70)] }));
-    expect(reasons(out[0])).toEqual(['low_confidence']);
+  it('does not flag a matching date, amount and merchant solely because direction was unmarked', () => {
+    const t = makeTransaction({ date: '2025-07-15', amount: 100, description: 'Example merchant',
+      sourceLine: 1, transactionSubType: 'purchase' });
+    const report = verifyStatement('15/07/2025 Example merchant 100.00', [t], { kind: 'bank' });
+    expect(report.verified[0].confidence).toBeLessThan(85);
+    expect(reasons(applyVerificationReviewReasons([t], report)[0])).toEqual([]);
   });
 
-  it('flags low_confidence for a transaction the engine REJECTED (not only verified-but-soft)', () => {
-    // Rejection (< MIN_CONFIDENCE_ACCEPT 75) is a STRONGER signal than verified-but-soft
-    // (< 85), yet it surfaced nowhere on the row: rejected rows are absent from
-    // report.verified, so the confidence lookup returned undefined and low_confidence
-    // never fired. A fully-rejected row must still flag — otherwise it renders clean
-    // while the VerificationSummary counts it as "flagged".
-    const t = makeTransaction({ id: 't1', transactionSubType: 'purchase' });
-    const out = applyVerificationReviewReasons([t], baseReport({ rejected: [makeVerified('t1', 40)] }));
-    expect(reasons(out[0])).toEqual(['low_confidence']);
+  it('flags the unconfirmed date specifically even when the other source evidence is strong', () => {
+    const t = makeTransaction({ date: '2025-07-16', amount: 100, description: 'Example merchant',
+      sourceLine: 1, transactionSubType: 'purchase' });
+    const report = verifyStatement('15/07/2025 Example merchant 100.00 DR', [t], { kind: 'bank' });
+    expect(reasons(applyVerificationReviewReasons([t], report)[0])).toEqual(['date_unchecked']);
+    const dismissed = t.cloneWith({ dismissedReviewReasons: ['date_unchecked'] });
+    expect(reasons(applyVerificationReviewReasons([dismissed], report)[0])).toEqual([]);
   });
 
   it('flags low_confidence when CATEGORY confidence < 0.85 (relocated from categorizer, spec §6.3)', () => {
@@ -103,9 +145,9 @@ describe('applyVerificationReviewReasons (collect-all, spec §6.4)', () => {
     expect(reasons(out[0])).toEqual([]);
   });
 
-  it('flags subtype_inferred when the subtype is a direction default (llmConfidence 0)', () => {
+  it('flags subtype_inferred when the subtype is a direction default (explicit reason)', () => {
     const t = makeTransaction({ id: 't1' });
-    expect(t.llmConfidence).toBe(0);
+    expect(t.reviewReasons).toContain('subtype_inferred');
     const out = applyVerificationReviewReasons([t], baseReport());
     expect(reasons(out[0])).toEqual(['subtype_inferred']);
   });
@@ -121,8 +163,8 @@ describe('applyVerificationReviewReasons (collect-all, spec §6.4)', () => {
   it('collect-all: an inferred low-confidence row carries BOTH subtype_inferred and low_confidence', () => {
     // Hard and advisory coexist — advisory low_confidence is NOT suppressed by the hard reason.
     const t = makeTransaction({ id: 't1' }); // inferred, llmConfidence 0
-    const out = applyVerificationReviewReasons([t], baseReport({ verified: [makeVerified('t1', 70)] }));
-    expect(reasons(out[0])).toEqual(['subtype_inferred', 'low_confidence']);
+    const out = applyVerificationReviewReasons([t], verifyStatement('No matching transaction', [t], { kind: 'bank' }));
+    expect(reasons(out[0])).toEqual(['subtype_inferred', 'low_confidence', 'date_unchecked']);
   });
 
   it('unions onto reasons already set by the categorizer (does not overwrite)', () => {
@@ -132,14 +174,12 @@ describe('applyVerificationReviewReasons (collect-all, spec §6.4)', () => {
       .cloneWith({ reviewReasons: ['self_transfer_unresolved'] });
     const out = applyVerificationReviewReasons(
       [t],
-      baseReport({
-        verified: [makeVerified('t1', 10)],
-        reconciliation: { passed: false, difference: 999 },
-      }),
+      verifyStatement('No matching transaction', [t], { kind: 'bank' }),
     );
     expect(reasons(out[0])).toEqual([
       'self_transfer_unresolved',
       'low_confidence',
+      'date_unchecked',
     ]);
   });
 
@@ -204,5 +244,28 @@ describe('applyVerificationReviewReasons (collect-all, spec §6.4)', () => {
     const out = applyVerificationReviewReasons([t1, t2], baseReport({ verified: malformed }));
     expect(reasons(out[0])).toEqual([]);   // t1: valid 95 → not flagged
     expect(reasons(out[1])).toEqual([]);   // t2: string-'70' entry dropped → not flagged
+  });
+});
+
+describe('legacy verification reports without field evidence', () => {
+  it.each([[84, true], [85, false], [100, false]] as const)('handles confidence %i at the original boundary', (score, flagged) => {
+    const legacy = makeVerified('legacy', score);
+    Reflect.deleteProperty(legacy, 'verification');
+    const row = makeTransaction({ id: 'legacy', transactionSubType: 'purchase' });
+    const [result] = applyVerificationReviewReasons([row], baseReport({ verified: [legacy] }));
+    expect(reasons(result)).toEqual(flagged ? ['low_confidence'] : []);
+  });
+
+  it('retains a rejection with no score and combines it with a missing PDF line only once', () => {
+    const legacy = makeVerified('legacy', 100);
+    Reflect.deleteProperty(legacy, 'verification');
+    Reflect.deleteProperty(legacy, 'confidence');
+    const row = makeTransaction({ id: 'legacy', transactionSubType: 'purchase', reviewReasons: ['classification_unresolved'] });
+    const report = baseReport({ rejected: [legacy] });
+    const once = applyVerificationReviewReasons([row], report, { format: 'pdf' });
+    const [twice] = applyVerificationReviewReasons(once, report, { format: 'pdf' });
+    expect([...twice.reviewReasons].sort()).toEqual(['classification_unresolved', 'low_confidence', 'source_line_missing']);
+    const dismissed = row.cloneWith({ dismissedReviewReasons: ['low_confidence'] });
+    expect(applyVerificationReviewReasons([dismissed], report)[0].reviewReasons).toEqual(['classification_unresolved']);
   });
 });
