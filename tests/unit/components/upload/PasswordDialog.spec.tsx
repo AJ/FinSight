@@ -4,21 +4,20 @@ import { PasswordDialog } from '@/components/upload/PasswordDialog';
 import { PASSWORD_REASON } from '@/lib/parsers/documentExtraction';
 
 const onSubmit = vi.fn();
+const onOpenChange = vi.fn();
 
 function renderDialog(overrides: {
   open?: boolean;
   reason?: number;
   error?: string;
-  isProcessing?: boolean;
 } = {}) {
   return render(
     <PasswordDialog
       open={overrides.open ?? true}
-      onOpenChange={() => {}}
+      onOpenChange={onOpenChange}
       onSubmit={onSubmit}
       reason={overrides.reason}
       error={overrides.error}
-      isProcessing={overrides.isProcessing}
     />,
   );
 }
@@ -28,6 +27,7 @@ const passwordInput = () => screen.getByLabelText('Password') as HTMLInputElemen
 describe('PasswordDialog', () => {
   beforeEach(() => {
     onSubmit.mockReset();
+    onOpenChange.mockReset();
   });
 
   describe('open / closed', () => {
@@ -80,10 +80,12 @@ describe('PasswordDialog', () => {
       expect(onSubmit).not.toHaveBeenCalled();
     });
 
-    it('Cancel invokes onSubmit with an empty string', () => {
+    it.each(['Cancel', 'Escape', 'Close'])('%s dismisses without submitting a password', action => {
       renderDialog({});
-      fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
-      expect(onSubmit).toHaveBeenCalledWith('');
+      if (action === 'Escape') fireEvent.keyDown(screen.getByRole('dialog'), { key: 'Escape' });
+      else fireEvent.click(screen.getByRole('button', { name: action }));
+      expect(onOpenChange).toHaveBeenCalledExactlyOnceWith(false);
+      expect(onSubmit).not.toHaveBeenCalled();
     });
   });
 
@@ -105,19 +107,6 @@ describe('PasswordDialog', () => {
     });
   });
 
-  describe('processing state', () => {
-    it('disables the input and both buttons and shows the spinner label', () => {
-      renderDialog({ isProcessing: true });
-
-      expect(passwordInput().disabled).toBe(true);
-      // Submit button becomes "Unlocking..." and is disabled.
-      const submit = screen.getByRole('button', { name: /Unlocking/i });
-      expect(submit.hasAttribute('disabled')).toBe(true);
-      // Cancel is also disabled.
-      expect(screen.getByRole('button', { name: 'Cancel' }).hasAttribute('disabled')).toBe(true);
-    });
-  });
-
   describe('error display', () => {
     it('renders the error message', () => {
       renderDialog({ error: 'That password did not work.' });
@@ -133,8 +122,7 @@ describe('PasswordDialog', () => {
 
   describe('reason change while open resets the typed password', () => {
     it('remounts the form (key change) and clears the field on INCORRECT_PASSWORD', () => {
-      // On a wrong password the dialog stays open but the reason flips to
-      // INCORRECT_PASSWORD; the form remounts via key so the stale entry is wiped.
+      // Also reset if a parent changes the reason without closing the dialog.
       const { rerender } = renderDialog({ reason: PASSWORD_REASON.NEED_PASSWORD });
       fireEvent.change(passwordInput(), { target: { value: 'wrong-old-entry' } });
       expect(passwordInput().value).toBe('wrong-old-entry');

@@ -11,7 +11,7 @@ import {
 } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { Lock, Eye, EyeOff, AlertCircle, Loader2 } from "lucide-react";
+import { Lock, Eye, EyeOff, AlertCircle } from "lucide-react";
 import { PASSWORD_REASON } from "@/lib/parsers/documentExtraction";
 
 interface PasswordDialogProps {
@@ -19,19 +19,18 @@ interface PasswordDialogProps {
   onOpenChange: (open: boolean) => void;
   onSubmit: (password: string) => void;
   error?: string;
-  isProcessing?: boolean;
   /** Password reason code: 1 = NEED_PASSWORD, 2 = INCORRECT_PASSWORD */
   reason?: number;
 }
 
 function PasswordForm({
   onSubmit,
+  onCancel,
   error,
-  isProcessing,
 }: {
   onSubmit: (password: string) => void;
+  onCancel: () => void;
   error?: string;
-  isProcessing: boolean;
 }) {
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
@@ -60,7 +59,6 @@ function PasswordForm({
               className="pr-10"
               autoFocus
               autoComplete="off"
-              disabled={isProcessing}
             />
             <Button
               type="button"
@@ -68,7 +66,6 @@ function PasswordForm({
               size="icon-xs"
               className="absolute right-1 top-1/2 -translate-y-1/2 h-7 w-7"
               onClick={() => setShowPassword(!showPassword)}
-              tabIndex={-1}
             >
               {showPassword ? (
                 <EyeOff className="h-4 w-4" />
@@ -94,23 +91,15 @@ function PasswordForm({
         <Button
           type="button"
           variant="outline"
-          onClick={() => onSubmit("")}
-          disabled={isProcessing}
+          onClick={onCancel}
         >
           Cancel
         </Button>
         <Button
           type="submit"
-          disabled={!password.trim() || isProcessing}
+          disabled={!password.trim()}
         >
-          {isProcessing ? (
-            <>
-              <Loader2 className="h-4 w-4 animate-spin" />
-              Unlocking...
-            </>
-          ) : (
-            "Unlock & Parse"
-          )}
+          Unlock & Parse
         </Button>
       </DialogFooter>
     </form>
@@ -122,7 +111,6 @@ export function PasswordDialog({
   onOpenChange,
   onSubmit,
   error,
-  isProcessing = false,
   reason = PASSWORD_REASON.NEED_PASSWORD,
 }: PasswordDialogProps) {
   const handleOpenChange = (newOpen: boolean) => {
@@ -159,8 +147,8 @@ export function PasswordDialog({
           <PasswordForm
             key={formKey}
             onSubmit={onSubmit}
+            onCancel={() => handleOpenChange(false)}
             error={error}
-            isProcessing={isProcessing}
           />
         )}
       </DialogContent>

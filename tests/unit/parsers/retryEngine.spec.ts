@@ -639,6 +639,20 @@ describe('runWithRetry', () => {
     expect(result.attempts).toBe(0);
   });
 
+  it.each(['lmstudio', 'ollama'] as const)('offers connection help for an unreachable %s server', async provider => {
+    mockFetch.mockRejectedValue(new TypeError('Connection refused'));
+    const result = await runWithRetry(
+      '{RAW_TEXT}', 'text', () => { throw new Error('No response to validate'); },
+      { maxRetries: 1, stage: 'cc_summary', contextWindowTokens: 16384,
+        responseSchema: RETRY_SCHEMA, schemaName: 'test',
+        llmConfig: { provider, baseUrl: 'http://localhost:1234', model: 'test' } },
+    );
+    expect(result.success).toBe(false);
+    expect(result.errors).toHaveLength(1);
+    expect(result.errors[0]).toContain('Connection refused');
+    expect(result.errors[0]).toContain('Settings → AI Connection');
+  });
+
   it('records a server-error as a generic LLM call failure (no context-size string-match)', async () => {
     // Task 12 deleted the "context size" string-match. A 500 (even one whose body mentions
     // "Context size") is now a server-error LLMError, recorded as "LLM call failed: …" —
@@ -667,6 +681,7 @@ describe('runWithRetry', () => {
     expect(result.success).toBe(false);
     expect(result.errors).toHaveLength(1);
     expect(result.errors[0]).toContain('LLM call failed:');
+    expect(result.errors[0]).not.toContain('Settings → AI Connection');
     expect(result.contextOverflow).toBeFalsy();
   });
 

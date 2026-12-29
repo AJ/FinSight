@@ -1,45 +1,44 @@
-import { test, expect } from '@playwright/test';
-import { mockLLMResponse } from '@tests/mocks/llmMocker';
-import { uploadFile, setupTestContext } from '@tests/e2e/helpers/e2eHelpers';
-import { clearAllStorage } from '@tests/utils/storageHelpers';
-import * as path from 'path';
+import { expect, test } from '@playwright/test';
+import path from 'node:path';
+import { setupTestContext, uploadFile, waitForUploadCompletion } from '../e2e/helpers/e2eHelpers';
+import { expectReviewRows } from '../e2e/helpers/importContracts';
+import { installLLMBoundary } from '../mocks/browserLlmBoundary';
+import { getTransactionsFromStorage } from '../utils/storageHelpers';
 
-// PDF fixture — CSV files bypass LLM extraction entirely (direct parseCSV path),
-// so we need a PDF to actually trigger the LLM retry loop. Uses the synthetic
-// encrypted fixture (created with jspdf, password "correctpass") — never a real
-// statement. See tests/e2e/pdfPassword.spec.ts for the same fixture's origin.
-const PDF_FIXTURE = path.resolve(__dirname, '../fixtures/bank_encrypted.pdf');
-const PDF_PASSWORD = 'correctpass';
+const fixture = path.resolve('tests/fixtures/debit-marker-statement.pdf');
+const sourceRows = [
+  { date: '2025-10-03', description: 'RIVER CAFE', amount: 10, type: 'debit' },
+];
 
-test.describe('retryEngine Prompt Evolution', () => {
-  test.beforeEach(async ({ page, context }) => {
-    await clearAllStorage(context);
-    await setupTestContext(context);
-    await page.goto('/');
-  });
+test('a rejected source reference produces targeted retry feedback and stages only the corrected rows', async ({ context, page }) => {
+  test.setTimeout(90000);
+  await setupTestContext(context);
+  const transactionPrompts: string[] = [];
+  await installLLMBoundary(page, (stage, prompt) => {
+    if (stage === 'summary') return JSON.stringify({ openingBalance: 100, closingBalance: 90 });
+    if (stage === 'categorization') return '[]';
+    if (stage !== 'transactions') throw new Error(`Unexpected stage: ${stage}`);
 
-  test('should inject validation error into retry prompt', async ({ page }) => {
-    test.slow(); // PDF + LLM retries can take a while
+    transactionPrompts.push(prompt);
+    if (transactionPrompts.length === 1) {
+      return JSON.stringify({ transactions: [{ ...sourceRows[0], sourceLine: -1 }] });
+    }
+    const transactions = sourceRows.map(row => {
+      const marker = row.description;
+      const source = prompt.split('\n').find(line => /^\d+\|\|/.test(line) && line.includes(marker));
+      if (!source) throw new Error(`Missing numbered fixture posting: ${marker}`);
+      return { ...row, sourceLine: Number(source.split('||')[0]) };
+    });
+    return JSON.stringify({ transactions });
+  }, 16384);
 
-    const mockResult = await mockLLMResponse(page, 'wrong_schema');
-
-    await uploadFile(page, PDF_FIXTURE, { password: PDF_PASSWORD });
-
-    // The PDF + LLM retry flow can take a while. Wait for any sign of completion:
-    // URL change, error toast, or sufficient page content
-    await Promise.race([
-      page.waitForURL('**/review', { timeout: 120000 }),
-      page.waitForSelector('[role="status"], [role="alert"]', { timeout: 120000 }),
-      page.waitForFunction(() => {
-        const text = document.body.innerText;
-        return text.includes('error') || text.includes('Error') || text.length > 500;
-      }, { timeout: 120000 }),
-    ]);
-
-    // Check all captured prompts for retry context
-    const prompts = mockResult.getCapturedPrompts();
-    const retryPrompt = prompts.find((p: string) => p.includes('VALIDATION ERRORS TO FIX'));
-
-    expect(retryPrompt).toBeDefined();
-  });
+  await page.goto('/');
+  await uploadFile(page, fixture, { statementType: 'bank' });
+  await waitForUploadCompletion(page);
+  expect(transactionPrompts).toHaveLength(2);
+  expect(transactionPrompts[0]).not.toContain('VALIDATION ERRORS TO FIX');
+  expect(transactionPrompts[1]).toContain('VALIDATION ERRORS TO FIX');
+  expect(transactionPrompts[1]).toContain('sourceLine must identify a non-header source-body line');
+  await expectReviewRows(page, sourceRows.map(row => [row.description, row.amount, row.type]), 'bank');
+  expect(await getTransactionsFromStorage(page, { allowMissing: true })).toEqual([]);
 });

@@ -265,7 +265,13 @@ export async function runWithRetry<T>(
       // JSON/validation failures with actual output are handled above instead.
       errors.length = 0;
       const msg = extractErr instanceof Error ? extractErr.message : 'Unknown error';
-      errors.push(`LLM call failed: ${msg}`);
+      // The upload screen also handles file errors. Add connection advice
+      // here while the provider's failure type is still available.
+      const hint = extractErr instanceof LLMError &&
+        (extractErr.kind === 'server-unreachable' || extractErr.kind === 'model-missing')
+        ? ' Check your AI server connection and selected model in Settings → AI Connection.'
+        : '';
+      errors.push(`LLM call failed: ${msg}${hint}`);
       debugWarn({ file: 'lib/parsers/retryEngine.ts', method: 'runWithRetry' }, 'generation failed',
         { ...trace, attempt, retryAvailable: false, kind: extractErr instanceof LLMError ? extractErr.kind : 'unknown' });
       debugWarn({ file: 'lib/parsers/retryEngine.ts', method: 'runWithRetry', sensitive: true }, `${config.stage}: generation failed`, { ...trace, attempt, retryAvailable: false, errors });

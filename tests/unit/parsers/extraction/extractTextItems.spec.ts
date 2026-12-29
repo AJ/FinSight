@@ -20,13 +20,14 @@ describe('isPasswordError', () => {
     expect(isPasswordError(new PDFPasswordError())).toBe(true);
   });
 
-  it('recognizes PasswordException name', () => {
+  it('does not accept an exception name alone from another stage', () => {
     const err = { name: 'PasswordException', message: 'pwd needed' };
-    expect(isPasswordError(err)).toBe(true);
+    expect(isPasswordError(err)).toBe(false);
   });
 
-  it('recognizes password in message', () => {
-    expect(isPasswordError(new Error('PDF requires a password'))).toBe(true);
+  it('does not prompt on password text from another stage', () => {
+    expect(isPasswordError(new Error('Incorrect password for provider'))).toBe(false);
+    expect(isPasswordError(new Error('PDF requires a password'))).toBe(false);
   });
 
   it('returns false for unrelated errors', () => {

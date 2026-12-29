@@ -2,7 +2,6 @@ import { processStatement } from "./pipeline";
 import { parseCSV } from "./csvParser";
 import { parseXLS } from "./xlsParser";
 import { extractTextFromPDF } from "./documentExtraction";
-import { ensureModelCalibrated } from "@/lib/llm/calibrationProbe";
 import type {
   ExtractStatementBundleFromFileInput,
   ExtractStatementBundleFromRawTextInput,
@@ -12,6 +11,7 @@ import type {
 export async function extractStatementBundleFromRawText(
   input: ExtractStatementBundleFromRawTextInput,
 ): Promise<ExtractionBundle> {
+  input.signal?.throwIfAborted();
   const pipelineResult = await processStatement(input.rawText, {
     format: input.format,
     defaultCurrency: input.defaultCurrency,
@@ -20,6 +20,7 @@ export async function extractStatementBundleFromRawText(
     signal: input.signal,
     llmConfig: input.llmConfig,
   }, input.tables);
+  input.signal?.throwIfAborted();
 
   if (!pipelineResult.success || !pipelineResult.data) {
     throw new Error(`Pipeline failed: ${pipelineResult.errors.join(", ")}`);
@@ -31,6 +32,7 @@ export async function extractStatementBundleFromRawText(
 export async function extractStatementBundleFromFile(
   input: ExtractStatementBundleFromFileInput,
 ): Promise<ExtractionBundle> {
+  input.signal?.throwIfAborted();
   const ext = input.file.name.toLowerCase();
 
   if (ext.endsWith(".pdf")) {
@@ -40,17 +42,9 @@ export async function extractStatementBundleFromFile(
 
     input.onProgress?.("Extracting text from document...");
 
-    // Run the calibration probe alongside PDF text extraction. The two share no resource —
-    // pdfjs-dist is local CPU/memory work, the probe hits the network model — so concurrency is
-    // free. But the probe dominates wall-clock: it asks the model to extract a ~40-line sample
-    // (~3,900 completion tokens), which takes ~65-195s on local 1-4B hardware (180s timeout),
-    // while PDF text extraction is only ~1-3s. The import blocks until both finish because the
-    // transactions pass reads the cached ratios to size its chunks. On cache hit the probe is a
-    // no-op, so already-calibrated imports pay nothing.
-    const pdfPromise = extractTextFromPDF(input.file, input.password);
-    const calibratePromise = ensureModelCalibrated(input.llmConfig, input.signal);
-
-    const [{ text: rawText, tables }] = await Promise.all([pdfPromise, calibratePromise]);
+    // Ordinary requests supply token measurements; import does not generate a calibration sample.
+    const { text: rawText, tables } = await extractTextFromPDF(input.file, input.password, input.signal);
+    input.signal?.throwIfAborted();
 
     if (!rawText.trim()) {
       throw new Error(
@@ -73,12 +67,12 @@ export async function extractStatementBundleFromFile(
 
   if (ext.endsWith(".csv")) {
     input.onProgress?.("Parsing CSV...");
-    return parseCSV(input.file, { statementType: input.statementType });
+    return parseCSV(input.file, { statementType: input.statementType, defaultCurrency: input.defaultCurrency });
   }
 
   if (ext.endsWith(".xls") || ext.endsWith(".xlsx")) {
     input.onProgress?.("Parsing Excel file...");
-    return parseXLS(input.file, { statementType: input.statementType });
+    return parseXLS(input.file, { statementType: input.statementType, defaultCurrency: input.defaultCurrency });
   }
 
   throw new Error("Unsupported file format. Please upload a PDF, CSV, XLS, or XLSX file.");

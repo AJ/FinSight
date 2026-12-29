@@ -5,18 +5,6 @@ import {
   PDFPasswordError,
 } from '@/lib/parsers/documentExtraction';
 
-// The debug module's env gate evaluates at module load — after this file's
-// static imports, so stubbing DEBUG_LOGGING here is too late. The
-// measurement-summary test observes the pipeline's debug logging, so route
-// debug through an always-on passthrough (the log output IS the feature
-// under test; capturing it via console is the observation point).
-vi.mock('@/lib/utils/debug', () => ({
-  debugLog: (...args: unknown[]) => { console.log(...args); },
-  debugError: (...args: unknown[]) => { console.error(...args); },
-  debugWarn: (...args: unknown[]) => { console.warn(...args); },
-  default: { debugLog: (...args: unknown[]) => { console.log(...args); }, debugError: (...args: unknown[]) => { console.error(...args); }, debugWarn: (...args: unknown[]) => { console.warn(...args); } },
-}));
-
 // ── pdfjs-dist mock ───────────────────────────────────────────────────────────
 // pdfjs-dist requires DOMMatrix (canvas API) which jsdom doesn't provide.
 // This is a legitimate external boundary — pdfjs is a binary format parser
@@ -237,11 +225,17 @@ describe('documentExtraction password helpers', () => {
     expect(isPasswordError(error)).toBe(true);
   });
 
-  it('generic password-shaped errors are recognized', () => {
+  it('recognizes a direct PDF.js password failure only at the loading boundary', async () => {
+    const { extractTextFromPDF } = await import('@/lib/parsers/documentExtraction');
+    const error = Object.assign(new Error('Password needed'), {
+      name: 'PasswordException', code: PASSWORD_REASON.NEED_PASSWORD,
+    });
+    mockGetDocument.mockReturnValue({ promise: Promise.reject(error), destroy: vi.fn() });
+    await expect(extractTextFromPDF(makePdfFile())).rejects.toBeInstanceOf(PDFPasswordError);
     expect(
       isPasswordError({ name: 'PasswordException', code: PASSWORD_REASON.NEED_PASSWORD }),
-    ).toBe(true);
-    expect(isPasswordError({ message: 'PDF requires a password' })).toBe(true);
+    ).toBe(false);
+    expect(isPasswordError({ message: 'PDF requires a password' })).toBe(false);
     expect(isPasswordError(new PDFPasswordError('test', PASSWORD_REASON.INCORRECT_PASSWORD))).toBe(true);
   });
 
@@ -257,7 +251,7 @@ describe('documentExtraction password helpers', () => {
 describe('extractTextFromPDF', () => {
   it('extracts text from a multi-page noisy bank statement', async () => {
     const { extractTextFromPDF } = await import('@/lib/parsers/documentExtraction');
-    setupPdfMock(noisyPdfPages);
+    const task = setupPdfMock(noisyPdfPages);
 
     const { text } = await extractTextFromPDF(makePdfFile());
 
@@ -274,6 +268,7 @@ describe('extractTextFromPDF', () => {
     expect(text).toContain('Opening Balance');
     expect(text).toContain('Closing Balance');
     expect(text).toContain('computer-generated statement');
+    expect(task.destroy).toHaveBeenCalledOnce();
   });
 
   it('inserts page break markers between pages', async () => {
@@ -312,15 +307,12 @@ describe('extractTextFromPDF', () => {
   });
 
   it('filters out empty and whitespace-only text items', async () => {
-    const { extractTextFromPDF } = await import('@/lib/parsers/documentExtraction');
+    const { extractTextItems } = await import('@/lib/parsers/extraction/extractTextItems');
     setupPdfMock(noisyPdfPages);
-
-    const { text } = await extractTextFromPDF(makePdfFile());
-
-    // The empty items at y=500 should not produce any output lines
-    const lines = text.split('\n').filter(l => l.trim().length > 0);
-    // No line should consist only of whitespace
-    expect(lines.every(l => l.trim().length > 0)).toBe(true);
+    const items = await extractTextItems(makePdfFile());
+    expect(items.some(item => item.text === 'ACME BANK')).toBe(true);
+    expect(items.filter(item => item.text.trim() === '')).toEqual([]);
+    expect(items.filter(item => item.y === 500)).toEqual([]);
   });
 
   it('sorts lines by y-coordinate descending (top of page first)', async () => {
@@ -337,25 +329,28 @@ describe('extractTextFromPDF', () => {
 
   it('rejects with PDFPasswordError when password needed and not provided', async () => {
     const { extractTextFromPDF } = await import('@/lib/parsers/documentExtraction');
-    setupPasswordPdf(PASSWORD_REASON.NEED_PASSWORD);
+    const task = setupPasswordPdf(PASSWORD_REASON.NEED_PASSWORD);
 
     await expect(extractTextFromPDF(makePdfFile())).rejects.toThrow('PDF requires a password');
+    expect(task.destroy).toHaveBeenCalledOnce();
   });
 
   it('provides password when prompted and continues extraction', async () => {
     const { extractTextFromPDF } = await import('@/lib/parsers/documentExtraction');
-    setupPasswordPdfWithCorrectPassword();
+    const task = setupPasswordPdfWithCorrectPassword();
 
     const { text } = await extractTextFromPDF(makePdfFile(), 'my-password');
 
     expect(text).toContain('Secret Content');
+    expect(task.destroy).toHaveBeenCalledOnce();
   });
 
   it('rejects with PDFPasswordError for incorrect password', async () => {
     const { extractTextFromPDF } = await import('@/lib/parsers/documentExtraction');
-    setupPasswordPdf(PASSWORD_REASON.INCORRECT_PASSWORD);
+    const task = setupPasswordPdf(PASSWORD_REASON.INCORRECT_PASSWORD);
 
     await expect(extractTextFromPDF(makePdfFile(), 'wrong')).rejects.toThrow('Incorrect password');
+    expect(task.destroy).toHaveBeenCalledOnce();
   });
 
   it('propagates errors from PDF parsing', async () => {
@@ -369,6 +364,7 @@ describe('extractTextFromPDF', () => {
     mockGetDocument.mockReturnValue(loadingTask);
 
     await expect(extractTextFromPDF(makePdfFile())).rejects.toThrow('Corrupt PDF data');
+    expect(loadingTask.destroy).toHaveBeenCalledOnce();
   });
 
   it('extracts from a single-page PDF', async () => {
@@ -401,63 +397,6 @@ describe('extractTextFromPDF', () => {
   });
 });
 
-// ── extractTextFromTabular ────────────────────────────────────────────────────
-
-describe('extractTextFromTabular', () => {
-  it('returns file text for CSV files', async () => {
-    const { extractTextFromTabular } = await import('@/lib/parsers/documentExtraction');
-
-    const csvContent = 'Date,Description,Amount\n01/01/2024,Grocery,500';
-    const file = new File([csvContent], 'data.csv', { type: 'text/csv' });
-
-    const text = await extractTextFromTabular(file);
-
-    expect(text).toBe(csvContent);
-  });
-
-  it('parses XLSX files using xlsx library', async () => {
-    const { extractTextFromTabular } = await import('@/lib/parsers/documentExtraction');
-
-    const XLSX = await import('xlsx');
-    const wb = XLSX.utils.book_new();
-    const ws = XLSX.utils.aoa_to_sheet([
-      ['Date', 'Description', 'Amount'],
-      ['01/01/2024', 'Grocery', 500],
-    ]);
-    XLSX.utils.book_append_sheet(wb, ws, 'Transactions');
-    const xlsBuffer = XLSX.write(wb, { type: 'array', bookType: 'xlsx' });
-
-    const file = new File([xlsBuffer], 'data.xlsx', {
-      type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-    });
-
-    const text = await extractTextFromTabular(file);
-
-    expect(text).toContain('Sheet: Transactions');
-    expect(text).toContain('Date');
-    expect(text).toContain('Grocery');
-  });
-
-  it('handles multi-sheet XLSX files', async () => {
-    const { extractTextFromTabular } = await import('@/lib/parsers/documentExtraction');
-
-    const XLSX = await import('xlsx');
-    const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([['A', 'B']]), 'Sheet1');
-    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([['C', 'D']]), 'Sheet2');
-    const xlsBuffer = XLSX.write(wb, { type: 'array', bookType: 'xlsx' });
-
-    const file = new File([xlsBuffer], 'multi.xlsx', {
-      type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-    });
-
-    const text = await extractTextFromTabular(file);
-
-    expect(text).toContain('Sheet: Sheet1');
-    expect(text).toContain('Sheet: Sheet2');
-  });
-});
-
 // ── Measurement summary (row-content-hygiene spec Part E) ────────────────────
 // The content-free numbers log: per-region column extents, inter-column gaps,
 // dateless-line heights, row-gap rhythm. Numbers only — never item text.
@@ -469,10 +408,17 @@ describe('measurement summary log', () => {
       const { extractTextFromPDF } = await import('@/lib/parsers/documentExtraction');
       setupPdfMock(noisyPdfPages);
 
+      vi.stubEnv('DEBUG_LOGGING', 'false');
+      vi.stubEnv('SENSITIVE_DEBUG_LOGGING', 'false');
+      await extractTextFromPDF(makePdfFile());
+      expect(JSON.stringify(consoleSpy.mock.calls)).not.toContain('STACKS region=');
+      consoleSpy.mockClear();
+
+      vi.stubEnv('SENSITIVE_DEBUG_LOGGING', 'true');
       await extractTextFromPDF(makePdfFile());
 
       const measureEntries = consoleSpy.mock.calls
-        .map((call) => call.map((a) => String(a)).join(' '))
+        .map((call) => JSON.stringify(call))
         .filter((s) => s.includes('STACKS region='));
 
       // The noisy fixture's transaction table is detected, so at least one
@@ -493,6 +439,7 @@ describe('measurement summary log', () => {
       expect(measureEntries.join(' ')).not.toContain('ZOMATO');
     } finally {
       consoleSpy.mockRestore();
+      vi.unstubAllEnvs();
     }
   });
 });
