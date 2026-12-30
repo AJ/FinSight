@@ -129,10 +129,12 @@ describe('detectColumnStacks', () => {
     expect(r.stacks).toHaveLength(2);
   });
 
-  it('returns no stacks for fewer than two date rows', () => {
+  it('builds named stacks from the header and one accepted date row', () => {
     const { header, rows } = makeRows(1);
     const r = detectColumnStacks(header, rows);
-    expect(r.stacks).toEqual([]);
+    expect(r.stacks.map(stack => stack.concept)).toEqual(['date', 'description', 'amount']);
+    expect(r.detectionRows).toBe(2);
+    expect(detectColumnStacks(header, []).stacks).toEqual([]);
   });
 
   it('two date columns: both typed date, headerless stacks need MIN_HEADERLESS_ROWS', () => {

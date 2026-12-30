@@ -8,13 +8,25 @@ function item(text: string, x: number, y: number, page: number = 1): RawTextItem
 
 function makeLines(itemGrid: RawTextItem[][]): Line[] {
   return itemGrid.map((items, i) => ({
-    y: 100 - i * 20,
+    y: items[0]?.y ?? 100 - i * 20,
     items,
     page: items[0]?.page ?? 1,
   }));
 }
 
 describe('detectTableRegions', () => {
+  it('retains a real table when summary zeros and a distant state code are not dates', () => {
+    const lines = makeLines([
+      [item('Date', 10, 100), item('Description', 100, 100), item('Amount', 250, 100)],
+      [item('18/11/2025', 10, 80), item('Merchant A', 100, 80), item('100.00', 250, 80)],
+      [item('19/11/2025', 10, 60), item('Merchant B', 100, 60), item('200.00', 250, 60)],
+      [item('20/11/2025', 10, 40), item('Merchant C', 100, 40), item('300.00', 250, 40)],
+      [item('Tax totals', 10, 20), item('65.19', 100, 20), item('0', 250, 20)],
+      ...Array.from({ length: 17 }, () => [item('Explanatory text', 100, 0)]),
+      [item('GST State Code', 10, 0), item('33', 250, 0)],
+    ]);
+    expect(detectTableRegions(lines).tableRegions).toHaveLength(1);
+  });
   it('detects a single table region with valid header and data', () => {
     const lines = makeLines([
       [item('Date', 10, 100), item('Description', 100, 100), item('Debit', 250, 100), item('Credit', 350, 100)],
@@ -322,12 +334,98 @@ describe('detectTableRegions', () => {
     expect(result.tableRegions).toHaveLength(1);
   });
 
-  it('rejects a single-row region (anchor minimum is 2)', () => {
+  it('accepts a single-row region with an aligned transaction header and cells', () => {
     const lines = makeLines([
       [item('Date', 10, 100), item('Description', 100, 100), item('Amount', 250, 100)],
       [item('01-Jan', 10, 80), item('Amazon', 100, 80), item('500.00', 250, 80)],
     ]);
     const result = detectTableRegions(lines);
-    expect(result.tableRegions).toHaveLength(0);
+    expect(result.tableRegions).toHaveLength(1);
+  });
+
+  it.each(['Amount', 'Debit', 'Credit'])('accepts single-row %s tables at different coordinates', heading => {
+    for (const shift of [0, 400]) {
+      const lines = makeLines([
+        [item('Date', 10 + shift, 100), item('Narration', 150 + shift, 100), item(heading, 400 + shift, 100)],
+        [item('02/09/2025', 10 + shift, 80), item('Merchant', 150 + shift, 80), item('852.58', 400 + shift, 80)],
+      ]);
+      expect(detectTableRegions(lines).tableRegions).toHaveLength(1);
+    }
+  });
+
+  it.each(['date', 'amount', 'description', 'numeric description', 'prose'])('rejects single-row blocks with misplaced or absent %s evidence', failure => {
+    const grid = [
+      [item('Date', 10, 100), item('Description', 150, 100), item('Amount', 400, 100)],
+      [item('02/09/2025', failure === 'date' ? 180 : 10, 80),
+        item(failure === 'numeric description' ? '123456' : 'Merchant', failure === 'description' ? 480 : 150, 80),
+        item('852.58', failure === 'amount' ? 210 : 400, 80)],
+    ];
+    if (failure === 'prose') grid[1] = [item('On 02/09/2025 Merchant paid 852.58', 10, 80)];
+    expect(detectTableRegions(makeLines(grid)).tableRegions).toHaveLength(0);
+  });
+
+  it('rejects one-row balance summaries without a narrative header', () => {
+    const lines = makeLines([
+      [item('Date', 10, 100), item('Balance', 150, 100), item('Amount', 400, 100)],
+      [item('02/09/2025', 10, 80), item('900.00', 150, 80), item('852.58', 400, 80)],
+    ]);
+    expect(detectTableRegions(lines).tableRegions).toHaveLength(0);
+  });
+});
+
+describe('Evidence in the assigned transaction columns', () => {
+  const header = [item('Date', 10, 100), item('Description', 100, 100), item('Amount', 250, 100)];
+  function candidate(value: string, date = '17/10/2025') {
+    return makeLines([header, [item(date, 10, 80), item('Coffee', 100, 80), item(value, 250, 80)]]);
+  }
+
+  it.each(['250', '250,50', '0.123', '¥250', '1,250.00 Cr', '250 Dr', '+ 250', 'CHF 250.00'])(
+    'recognizes a complete amount %s', value => {
+      expect(detectTableRegions(candidate(value)).tableRegions).toHaveLength(1);
+    });
+  it.each(['12.50%', 'ref12.50', '12.34.56', '250.50 400.00', '--', '1/2'])(
+    'rejects %s as monetary evidence', value => {
+      expect(detectTableRegions(candidate(value)).tableRegions).toHaveLength(0);
+    });
+
+  it('recognizes short dates without deciding the year', () => {
+    expect(detectTableRegions(candidate('250.00', '15/01')).tableRegions).toHaveLength(1);
+    expect(detectTableRegions(candidate('250.00', '31/02')).tableRegions).toHaveLength(0);
+  });
+  it('does not treat a fraction in the description as a date', () => {
+    const rows = [80, 60].map(y => [item('1/2', 100, y), item('99.00', 250, y)]);
+    expect(detectTableRegions(makeLines([header, ...rows])).tableRegions).toHaveLength(0);
+  });
+  it('does not count references and reward points in place of missing amounts', () => {
+    const rows = [80, 60].map(y => [item('15/01/2025', 10, y), item('Coffee', 100, y),
+      item('12345', 400, y), item('+25', 500, y)]);
+    expect(detectTableRegions(makeLines([[...header, item('Ref', 400, 100), item('Rewards', 500, 100)], ...rows])).tableRegions).toHaveLength(0);
+  });
+  it('does not join independent amounts', () => {
+    const lines = candidate('125.00');
+    lines[1].items.push(item('456.00', 286, 80));
+    expect(detectTableRegions(lines).tableRegions).toHaveLength(0);
+  });
+  it('keeps independent numbers in separate geometric columns', () => {
+    const lines = candidate('125.00');
+    lines[1].items.push(item('456.00', 287, 80));
+    expect(detectTableRegions(lines).assignedLines[1].assignments).toEqual([0, 1, 2, 3]);
+  });
+  it('reconnects a split decimal but rejects a separate percent sign', () => {
+    const lines = candidate('1,234.');
+    lines[1].items.push(item('50', 287, 80));
+    const result = detectTableRegions(lines);
+    expect(result.assignedLines[1].assignments).toEqual([0, 1, 2, 2]);
+    const percentage = candidate('250.00');
+    percentage[1].items.push(item('%', 287, 80));
+    expect(detectTableRegions(percentage).tableRegions).toHaveLength(0);
+  });
+  it('keeps consecutive prose blocks on their physical pages', () => {
+    const lines = [1, 1, 2, 3].map((page, i) => ({ page, y: 100 - i, items: [item('notes', 10, 100 - i, page)] }));
+    expect(detectTableRegions(lines).proseRegions).toEqual([
+      { page: 1, startLineIndex: 0, endLineIndex: 2 },
+      { page: 2, startLineIndex: 2, endLineIndex: 3 },
+      { page: 3, startLineIndex: 3, endLineIndex: 4 },
+    ]);
   });
 });

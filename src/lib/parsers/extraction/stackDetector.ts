@@ -103,7 +103,9 @@ export function detectColumnStacks(
   anchorRows: Line[],
 ): StackDetectionResult {
   const detectionRows = (headerLine ? 1 : 0) + anchorRows.length;
-  if (!headerLine || anchorRows.length < 2) {
+  // Detection validates single-row tables before schema construction. Their
+  // header and one anchor still provide column spans; do not discard them here.
+  if (!headerLine || anchorRows.length === 0) {
     return { stacks: [], detectionRows, tolerance: 0, twoHeaderCollision: false };
   }
 

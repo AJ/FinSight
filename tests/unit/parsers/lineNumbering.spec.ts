@@ -1,5 +1,14 @@
 import { describe, it, expect } from 'vitest';
-import { numberStatementLines, formatCreditCardTransactionInput } from '@/lib/parsers/lineNumbering';
+import { numberStatementLines, formatCreditCardTransactionInput, transactionSourceReferences } from '@/lib/parsers/lineNumbering';
+
+describe('numbered request references', () => {
+  it('keeps absolute body IDs and excludes known headers, blank lines and context outside the chunk', () => {
+    const lines = ['पुराना शीर्षक', 'Date||Amount', '', '15/07/2025 दुकान 12', 'wrapped reference'];
+    expect([...transactionSourceReferences(lines, 1, 4, [1])]).toEqual([4, 5]);
+    expect([...transactionSourceReferences(lines, 4, 4)]).toEqual([5]);
+    expect([...transactionSourceReferences(lines, 99, 100)]).toEqual([]);
+  });
+});
 
 describe('numberStatementLines', () => {
   it('prefixes every line with its 1-based number and ||', () => {

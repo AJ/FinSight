@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { formatOutput } from '@/lib/parsers/extraction/outputFormatter';
+import { formatOutputWithSegments } from '@/lib/parsers/extraction/outputFormatter';
 import type { LogicalRow, ProseRegion, Line, ColumnSchema, AssignedLine } from '@/lib/parsers/extraction/extractionTypes';
 
 function makeRow(values: string[], regionIndex: number = 0, y: number = 100, page: number = 1): LogicalRow {
@@ -55,13 +55,13 @@ function makeSchema(regionIndex: number, headerTexts: string[]): ColumnSchema {
   };
 }
 
-describe('formatOutput', () => {
+describe('formatted text', () => {
   it('formats table rows as ||-delimited text', () => {
     const rows = [
       makeRow(['Date', 'Description', 'Amount'], 0),
       makeRow(['01-Jan', 'Amazon', '500.00'], 0),
     ];
-    const result = formatOutput({ rows, proseRegions: [], allLines: [], schemas: [] });
+    const result = formatOutputWithSegments({ rows, proseRegions: [], allLines: [], schemas: [] }).text;
     expect(result).toContain('Date||Description||Amount');
     expect(result).toContain('01-Jan||Amazon||500.00');
   });
@@ -77,7 +77,7 @@ describe('formatOutput', () => {
       makeSchema(0, ['Date', 'Description', 'Debit', 'Credit']),
       makeSchema(1, ['Date', 'Description', 'Amount']),
     ];
-    const result = formatOutput({ rows, proseRegions: [], allLines: [], schemas });
+    const result = formatOutputWithSegments({ rows, proseRegions: [], allLines: [], schemas }).text;
     const parts = result.split('\n\n');
     expect(parts).toHaveLength(2);
   });
@@ -89,7 +89,7 @@ describe('formatOutput', () => {
     const allLines: Line[] = [
       makeLine(['Bank Statement', 'Account: 12345'], 100, 1),
     ];
-    const result = formatOutput({ rows: [], proseRegions, allLines, schemas: [] });
+    const result = formatOutputWithSegments({ rows: [], proseRegions, allLines, schemas: [] }).text;
     expect(result).toContain('Bank Statement');
     expect(result).toContain('Account: 12345');
   });
@@ -98,7 +98,7 @@ describe('formatOutput', () => {
     const rows = [makeRow(['01-Jan', 'Test'], 0, 100, 1)];
     const proseRegions: ProseRegion[] = [{ startLineIndex: 0, endLineIndex: 1, page: 2 }];
     const allLines = [makeLine(['Footer'], 10, 2)];
-    const result = formatOutput({ rows, proseRegions, allLines, schemas: [] });
+    const result = formatOutputWithSegments({ rows, proseRegions, allLines, schemas: [] }).text;
     expect(result).toContain('--- PAGE BREAK ---');
   });
 
@@ -113,14 +113,14 @@ describe('formatOutput', () => {
       makeSchema(0, ['Date', 'Description', 'Amount']),
       makeSchema(1, ['Date', 'Description', 'Debit']),
     ];
-    const result = formatOutput({ rows, proseRegions: [], allLines: [], schemas });
+    const result = formatOutputWithSegments({ rows, proseRegions: [], allLines: [], schemas }).text;
     // Same column count (3) but different header text → schemasDiffer triggers via .some()
     const parts = result.split('\n\n');
     expect(parts).toHaveLength(2);
   });
 
   it('handles empty input', () => {
-    const result = formatOutput({ rows: [], proseRegions: [], allLines: [], schemas: [] });
+    const result = formatOutputWithSegments({ rows: [], proseRegions: [], allLines: [], schemas: [] }).text;
     expect(result).toBe('');
   });
 
@@ -144,13 +144,13 @@ describe('formatOutput', () => {
       },
     ];
 
-    const result = formatOutput({ rows, proseRegions: [], allLines: [], schemas: [], postTableLines });
+    const result = formatOutputWithSegments({ rows, proseRegions: [], allLines: [], schemas: [], postTableLines }).text;
     expect(result).toContain('Statement generated');
     expect(result).toContain('01-Jan||Transaction||100');
   });
 
   it('returns empty string when only postTableLines present but empty', () => {
-    const result = formatOutput({ rows: [], proseRegions: [], allLines: [], schemas: [], postTableLines: [] });
+    const result = formatOutputWithSegments({ rows: [], proseRegions: [], allLines: [], schemas: [], postTableLines: [] }).text;
     expect(result).toBe('');
   });
 
@@ -172,15 +172,13 @@ describe('formatOutput', () => {
       },
     ];
 
-    const result = formatOutput({ rows, proseRegions: [], allLines: [], schemas: [], postTableLines });
+    const result = formatOutputWithSegments({ rows, proseRegions: [], allLines: [], schemas: [], postTableLines }).text;
     expect(result).toContain('--- PAGE BREAK ---');
     expect(result).toContain('Footer');
   });
 });
 
 // ─── Row identity: row segments with line indexes ────────────────────────────
-
-import { formatOutputWithSegments } from '@/lib/parsers/extraction/outputFormatter';
 
 describe('formatOutputWithSegments — row segments', () => {
   const headerRow = (values: string[], regionIndex: number, y: number): LogicalRow => {
@@ -237,10 +235,4 @@ describe('formatOutputWithSegments — row segments', () => {
     ]);
   });
 
-  it('formatOutput (wrapper) returns just the text, unchanged', () => {
-    const rows = [makeRow(['02/04/2025', 'AMAZON', '5000'], 0, 100)];
-    const viaWrapper = formatOutput({ rows, proseRegions: [], allLines: [], schemas: [] });
-    const viaFull = formatOutputWithSegments({ rows, proseRegions: [], allLines: [], schemas: [] });
-    expect(viaWrapper).toBe(viaFull.text);
-  });
 });

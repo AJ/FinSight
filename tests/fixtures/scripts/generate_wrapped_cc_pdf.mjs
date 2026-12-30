@@ -1,13 +1,17 @@
 /**
  * Generates tests/fixtures/cc_wrapped.pdf — a synthetic 2-page credit card
  * statement whose transaction rows WRAP across three physical lines (issuer
- * geometry): description half / date+rewards+amount / description half. All
- * data is synthetic. Run once and commit the fixture:
+ * geometry): description half / date+rewards+amount / description half. Every
+ * 5th row also carries an EMI badge at x=140, in the blank space between the
+ * date column (~40-112) and the description column (180+) — the headerless
+ * badge stack the column-stack detection must give its own column. All data
+ * is synthetic. Run once and commit the fixture:
  *
  *   node tests/fixtures/scripts/generate_wrapped_cc_pdf.mjs
  */
 import * as fs from 'fs';
 import * as path from 'path';
+import { fileURLToPath } from 'node:url';
 
 const ROWS_PER_PAGE = 30; // last row y = 740 - 29*22 - 4 = 98 > 0 (pdfjs drops y<0 items)
 
@@ -42,6 +46,7 @@ function pageContent(pageIndex) {
     ops.push(show(`+${n}`, 400, y));
     ops.push(show(amount, 480, y));
     ops.push(show(`VT25278007500000000${String(n).padStart(4, '0')})`, 180, y - 4));
+    if (n % 5 === 0) ops.push(show('EMI', 140, y));
   }
   return ops.join('\n');
 }
@@ -79,6 +84,6 @@ function buildPdf(contentStreams) {
 }
 
 const streams = [pageContent(0), pageContent(1)];
-const out = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')), '..', 'cc_wrapped.pdf');
+const out = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'cc_wrapped.pdf');
 fs.writeFileSync(out, buildPdf(streams), 'latin1');
 console.log('wrote', out, fs.statSync(out).size, 'bytes');

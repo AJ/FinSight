@@ -1,2 +1,2 @@
 # PDF cross-reference entries use byte offsets. Preserve fixture bytes on checkout and add.
-tests/fixtures/*.pdf -text
+tests/fixtures/*.pdf -text -diff

@@ -61,12 +61,6 @@ export interface StatementTableColumnInfo {
   type: ColumnDef['type'];
 }
 
-export interface DetachedAmountSign {
-  sign: '+' | '-';
-  signColumnIndex: number;
-  amountColumnIndex: number;
-}
-
 /**
  * A transaction table located by the geometry path, with 0-based line indexes
  * into the text the geometry pipeline emitted (before normalization). The
@@ -77,7 +71,6 @@ export interface StatementTableInfo {
   headerLineIndex: number;
   dataRowLineIndexes: number[];
   columns: StatementTableColumnInfo[];
-  detachedAmountSigns?: Array<DetachedAmountSign & { lineIndex: number }>;
 }
 
 /** Tolerance in pixels for grouping items into the same y-line. */

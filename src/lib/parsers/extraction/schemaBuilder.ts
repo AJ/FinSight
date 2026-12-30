@@ -1,11 +1,18 @@
 import type { Line, TableRegion, ColumnSchema, ColumnDef } from './extractionTypes';
 import { detectColumnStacks } from './stackDetector';
-import { isAnchorLine } from './tableDetector';
+import { isDateLike } from '../dateParser';
 import { debugLog } from '@/lib/utils/debug';
+
+// Candidate dates guide the geometry pass. The detector then checks which
+// column contains the date, so a reference like 1/2 cannot qualify by itself.
+export function isAnchorLine(line: Line): boolean {
+  return line.items.some(item => isDateLike(item.text));
+}
 
 export function buildColumnSchemas(
   lines: Line[],
   regions: TableRegion[],
+  onCollision?: () => void,
 ): ColumnSchema[] {
   const schemas: ColumnSchema[] = [];
 
@@ -29,6 +36,7 @@ export function buildColumnSchemas(
     // Loud detection failure (spec Part 1): two headers in one stack group
     // means data items bridge a named-column gap — never silently patched.
     if (detection.twoHeaderCollision) {
+      onCollision?.();
       debugLog('schema_builder', `Region ${ri}: two header items in one stack group — data bridges a named-column gap`);
     }
 

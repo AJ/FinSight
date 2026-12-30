@@ -130,8 +130,3 @@ export function formatOutputWithSegments(input: FormatInput): FormatOutputResult
 
   return { text: parts.join('\n'), rowSegments };
 }
-
-/** Backwards-compatible string-only output (specs and any string consumers). */
-export function formatOutput(input: FormatInput): string {
-  return formatOutputWithSegments(input).text;
-}

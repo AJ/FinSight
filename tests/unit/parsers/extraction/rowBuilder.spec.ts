@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { buildTransactionRows, splitMergedLines } from '@/lib/parsers/extraction/rowBuilder';
-import { formatOutput } from '@/lib/parsers/extraction/outputFormatter';
+import { formatOutputWithSegments } from '@/lib/parsers/extraction/outputFormatter';
 import type { AssignedLine, ColumnSchema, ColumnDef } from '@/lib/parsers/extraction/extractionTypes';
 
 function makeAssignedLine(
@@ -225,6 +225,24 @@ describe('buildTransactionRows', () => {
   });
 });
 
+describe('date cells at PDF table boundaries', () => {
+  it.each(['20250115', '15 01 2025', 'Jan 15, 2025', '15-Jan24', '15 Jan', '15/01'])(
+    'keeps a payment without narration and its neighbour after %s', date => {
+      const result = buildTransactionRows([
+        makeAssignedLine([date, '', '120.00', '1000.00'], 100, 0),
+        makeAssignedLine(['16/01/2025', 'Shop', '50.00', '950.00'], 80, 0),
+      ], [makeSchema(4)]);
+      expect(result.rows.map(r => r.columnValues[0])).toEqual([date, '16/01/2025']);
+      expect(result.postTableLines).toHaveLength(0);
+      expect(formatOutputWithSegments({ rows: result.rows, schemas: [makeSchema(4)], proseRegions: [], allLines: [] }).text).toContain(date);
+    });
+  it.each(['18.50', '12.05', '49,154.62'])('does not turn %s into a transaction date', amount => {
+    const result = buildTransactionRows([makeAssignedLine([amount, '', '120.00', '1000.00'], 100, 0)], [makeSchema(4)]);
+    expect(result.rows).toHaveLength(0);
+    expect(result.postTableLines).toHaveLength(1);
+  });
+});
+
 describe('buildTransactionRows — continuation assignment', () => {
   it('assigns continuation above next anchor to the next row', () => {
     // Row A (y=100): date + "B/F" + balance
@@ -288,6 +306,46 @@ describe('buildTransactionRows — continuation assignment', () => {
     expect(rows[0].columnValues[1]).toBe('Amazon Marketplace');
     // Cont2 (y=93) and Cont3 (y=91) prepended to row B in top-to-bottom order
     expect(rows[1].columnValues[1]).toBe('UPI/CRED Club AXIS payment Groceries');
+  });
+
+  it.each([
+    { continuationY: 96, expectedOwner: 'first' },
+    { continuationY: 94, expectedOwner: 'second' },
+  ] as const)('keeps a continuation with the $expectedOwner transaction across a dateless opening balance', ({ continuationY, expectedOwner }) => {
+    const lines = [
+      makeAssignedLine(['01-Jan', 'First purchase', '100'], 100, 0),
+      makeAssignedLine(['', 'Description tail', ''], continuationY, 0),
+      makeAssignedLine(['', 'Opening Balance', '5000'], 92, 0),
+      makeAssignedLine(['02-Jan', 'Second purchase', '200'], 90, 0),
+    ];
+
+    const { rows } = buildTransactionRows(lines, [makeSchema(3)]);
+    const first = rows.find(row => row.columnValues[0] === '01-Jan');
+    const second = rows.find(row => row.columnValues[0] === '02-Jan');
+    const balance = rows.find(row => row.columnValues[1] === 'Opening Balance');
+
+    expect(first?.columnValues[1]).toBe(expectedOwner === 'first' ? 'First purchase Description tail' : 'First purchase');
+    expect(second?.columnValues[1]).toBe(expectedOwner === 'second' ? 'Description tail Second purchase' : 'Second purchase');
+    expect(balance?.columnValues[2]).toBe('5000');
+    expect(rows).toHaveLength(3);
+  });
+
+  it.each([
+    { continuationY: 96, expectedOwner: 'transaction' },
+    { continuationY: 94, expectedOwner: 'post-table' },
+  ] as const)('resolves a continuation on the $expectedOwner side of a closing balance', ({ continuationY, expectedOwner }) => {
+    const lines = [
+      makeAssignedLine(['01-Jan', 'Final purchase', '100'], 100, 0),
+      makeAssignedLine(['', 'Description tail', ''], continuationY, 0),
+      makeAssignedLine(['02-Jan', 'Closing Balance', '5000'], 90, 0),
+    ];
+
+    const { rows, postTableLines } = buildTransactionRows(lines, [makeSchema(3)]);
+    expect(rows).toHaveLength(1);
+    expect(rows[0].columnValues[1]).toBe(expectedOwner === 'transaction' ? 'Final purchase Description tail' : 'Final purchase');
+    expect(postTableLines.some(line => line.line.items.some(item => item.text === 'Description tail')))
+      .toBe(expectedOwner === 'post-table');
+    expect(postTableLines.some(line => line.line.items.some(item => item.text === 'Closing Balance'))).toBe(true);
   });
 });
 
@@ -368,7 +426,7 @@ describe('row assembly boundary regressions', () => {
     expect(fee.columnValues[2]).toBe('CONSOLIDATED FCY MARKUP FEE (Ref# VT252750075037470000024)');
     expect(fee.columnValues[6]).toBe('C 700.79');
     expect(fee.columnValues[1]).toBe('');
-    const output = formatOutput({ ...result, schemas: [schema], allLines: [], proseRegions: [] });
+    const output = formatOutputWithSegments({ ...result, schemas: [schema], allLines: [], proseRegions: [] }).text;
     for (const line of lines) for (const item of line.line.items) expect(output).toContain(item.text);
     expect(result.rows.flatMap(row => row.lines)).toHaveLength(lines.length);
   });
