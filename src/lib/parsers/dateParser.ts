@@ -144,7 +144,7 @@ export interface AmbiguousNumericDateToken extends DateToken {
   mdy: string;
 }
 
-function* scanDateTokens(text: string): Generator<DateToken> {
+export function* scanDateTokens(text: string): Generator<DateToken> {
   let through = 0;
   for (const match of text.matchAll(tokenStart)) {
     const start = match.index;
