@@ -283,6 +283,8 @@ export interface DateValidatedTransaction {
 }
 
 interface TransactionValidationResult extends ValidationResult<TransactionsOutput> {
+  /** Positions in the original reply, before removing balances and totals. */
+  readonly responseIndexes: readonly number[];
   /** Internal validation evidence, separate from the raw model-output DTO. */
   readonly datedTransactions: readonly DateValidatedTransaction[];
 }
@@ -300,6 +302,7 @@ export function validateTransactions(data: unknown): TransactionValidationResult
       warnings: [],
       data: { transactions: [] },
       datedTransactions: [],
+      responseIndexes: [],
     };
   }
 
@@ -307,6 +310,7 @@ export function validateTransactions(data: unknown): TransactionValidationResult
   const warnings: string[] = [];
   const validTxns: ExtractedTransaction[] = [];
   const datedTransactions: DateValidatedTransaction[] = [];
+  const responseIndexes: number[] = [];
 
   for (const field of ['openingBalance', 'closingBalance'] as const) {
     const value = isRecord(data) ? data[field] : undefined;
@@ -434,6 +438,7 @@ export function validateTransactions(data: unknown): TransactionValidationResult
       ? tx as ExtractedTransaction
       : { ...tx, type: fields.type, sourceDateText, confidence: fields.confidence } as ExtractedTransaction;
     validTxns.push(accepted);
+    responseIndexes.push(i);
     datedTransactions.push({ transaction: accepted, date: parsed });
   }
 
@@ -454,6 +459,7 @@ export function validateTransactions(data: unknown): TransactionValidationResult
     errors,
     warnings,
     datedTransactions,
+    responseIndexes,
     data: {
       transactions: validTxns,
       openingBalance: coerceNullableNumber((normalized as Record<string, unknown>).openingBalance),

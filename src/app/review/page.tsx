@@ -271,8 +271,10 @@ export default function ReviewPage() {
           <Alert variant="destructive" id="incomplete-extraction-notice">
             <AlertTitle>Extraction incomplete</AlertTitle>
             <AlertDescription>
-              {failedChunkCount > 0 ? `${failedChunkCount} ${failedChunkCount === 1 ? 'section failed' : 'sections failed'} to extract. ` : ''}
-              Source data could not be read reliably, so this import cannot be saved. Recovered rows are shown below for inspection.
+              {failedChunkCount > 0 && session?.format === 'pdf'
+                ? 'FinSight could not extract all transactions from this statement. This import cannot be saved.'
+                : 'Source data could not be read reliably, so this import cannot be saved.'}
+              {' '}Recovered rows are shown below for inspection.
               {' '}{extractionRecoveryInstruction(session?.format ?? 'pdf')}
               <details className="mt-2">
                 <summary className="cursor-pointer underline underline-offset-4">Show extraction issues ({extractionFailures.length})</summary>

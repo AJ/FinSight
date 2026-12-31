@@ -104,7 +104,7 @@ describe('runWithRetry', () => {
       ]]);
       expect(log.mock.calls.find(([, event]) => event === `${stage}: response received`)?.[2]).toEqual({
         runId: undefined, workId: expect.stringMatching(/^usage-logging-test-/),
-        attempt: 1, generationId, finishReason: 'stop',
+        stage, cause: 'initial', attempt: 1, generationId, finishReason: 'stop',
       });
 
       log.mockClear();
@@ -254,6 +254,8 @@ describe('runWithRetry', () => {
       const origin = '[lib/parsers/retryEngine.ts:runWithRetry]';
       expect(warn).toHaveBeenCalledWith(origin, 'test: could not parse model response as JSON', {
         runId: undefined, workId: expect.stringMatching(/^test-/), attempt: 1, retryAvailable: true,
+        stage: 'test', cause: 'initial',
+        generationId: decodeURIComponent(new Headers(mockFetch.mock.calls[0][1].headers).get('X-Extraction-Generation')!),
       });
       expect(warn).toHaveBeenCalledWith(origin, 'test: JSON parsing failed', expect.objectContaining({
         errors: [expect.stringContaining('Invalid JSON:')],

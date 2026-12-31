@@ -25,7 +25,7 @@ function code(value: unknown) {
 /** Scalar snapshots: no mutable console references, statement text, names or new storage. */
 export function logCurrencyEvidence(stage: string, rows: readonly unknown[], trace: CurrencyTrace = {}): void {
   if (!sensitiveLoggingEnabled()) return;
-  debugLog({ file: 'lib/parsers/currencyEvidence.ts', method: 'logCurrencyEvidence', sensitive: true }, 'currency evidence', JSON.stringify({ stage, ...trace, rows: rows.map((row, index) => {
+  debugLog({ file: 'lib/parsers/currencyEvidence.ts', method: 'logCurrencyEvidence', sensitive: true }, 'currency evidence', JSON.stringify({ ...trace, stage, rows: rows.map((row, index) => {
     const t = row && typeof row === 'object' ? row : {};
     const get = (key: string): unknown => key in t ? Reflect.get(t, key) : undefined;
     return { rowIndex: index, id: field(get('id')), sourceLine: field(get('sourceLine')),

@@ -88,15 +88,19 @@ export async function runWithRetry<T>(
   let needsSmallerRequest = false;
   const reportedOmissions: ReportedTransactionOmission[] = [];
   const omissionWarnings = new Set<string>();
-  const trace = { runId: config.diagnosticRunId, ...config.currencyTrace,
+  const work = { runId: config.diagnosticRunId, ...config.currencyTrace,
     workId: config.currencyTrace?.workId ?? `${config.stage}-${crypto.randomUUID()}` };
-  let cause = trace.cause ?? 'initial';
+  let cause = work.cause ?? 'initial';
+  let lastTrace: CurrencyTrace = work;
 
   const client = getClient(config.llmConfig.provider);
   const sourcePrompt = basePrompt === '{RAW_TEXT}' ? normalizedText : basePrompt;
   const demand = config.outputDemand ?? schemaOutputDemand(config.responseSchema);
 
   for (let attempt = 1; attempt <= config.maxRetries; attempt++) {
+    // Capture why this attempt started before a failure sets the next cause.
+    const trace = { ...work, stage: config.stage, cause, attempt, generationId: `${work.workId}:attempt-${attempt}` };
+    lastTrace = trace;
     try {
       config.signal?.throwIfAborted();
       const budgetContext = getBudgetContext(config.llmConfig, config.stage, 0, undefined, config.currencyTrace?.runId);
@@ -118,7 +122,7 @@ export async function runWithRetry<T>(
       //   > 0       → output budget to pass as maxOutputTokens
       const { budget: decision, prompt, systemPrompt } = prepared;
       const maxOutputTokens = decision.maxOutputTokens;
-      const requestLog = { ...trace, attempt, generationId: `${trace.workId}:attempt-${attempt}`,
+      const requestLog = { ...trace,
         feedbackCharacters: prompt.length - sourcePrompt.length, ...decision };
       if (decision.status === 'does-not-fit') {
         // Pre-flight overflow: the prompt does not fit the context window. Retrying
@@ -138,17 +142,17 @@ export async function runWithRetry<T>(
 
       attemptsMade = attempt;
       debugLog({ file: 'lib/parsers/retryEngine.ts', method: 'runWithRetry' }, `${config.stage}: request budget`, requestLog);
-      debugLog({ file: 'lib/parsers/retryEngine.ts', method: 'runWithRetry' }, `${config.stage}: generation started`, { ...trace, attempt, generationId: requestLog.generationId });
+      debugLog({ file: 'lib/parsers/retryEngine.ts', method: 'runWithRetry' }, `${config.stage}: generation started`, trace);
       const { text: rawResponse, finishReason, usage } = await client.generateWithUsage(
         config.llmConfig.baseUrl,
         config.llmConfig.model,
         prompt,
-        { stage: config.stage, diagnostics: { ...trace, stage: config.stage, attempt, cause, generationId: requestLog.generationId }, budgetSessionId: config.currencyTrace?.runId, maxOutputTokens, contextWindow: config.contextWindowTokens, responseFormat: 'json', responseSchema: config.responseSchema, schemaName: config.schemaName, systemPrompt, signal: config.signal },
+        { stage: config.stage, diagnostics: trace, budgetSessionId: config.currencyTrace?.runId, maxOutputTokens, contextWindow: config.contextWindowTokens, responseFormat: 'json', responseSchema: config.responseSchema, schemaName: config.schemaName, systemPrompt, signal: config.signal },
       );
       config.signal?.throwIfAborted();
       lastRawOutput = rawResponse;
-      debugLog({ file: 'lib/parsers/retryEngine.ts', method: 'runWithRetry' }, `${config.stage}: response received`, { ...trace, attempt, generationId: requestLog.generationId, finishReason });
-      debugSensitive({ file: 'lib/parsers/retryEngine.ts', method: 'runWithRetry', sensitive: true }, `${config.stage}: raw response`, { ...trace, attempt, response: rawResponse });
+      debugLog({ file: 'lib/parsers/retryEngine.ts', method: 'runWithRetry' }, `${config.stage}: response received`, { ...trace, finishReason });
+      debugSensitive({ file: 'lib/parsers/retryEngine.ts', method: 'runWithRetry', sensitive: true }, `${config.stage}: raw response`, { ...trace, response: rawResponse });
 
       // Output truncation (finish_reason "length"): the generation was cut at
       // the cap. Retry-same-size is doomed, and a repaired JSON prefix must
@@ -158,7 +162,7 @@ export async function runWithRetry<T>(
         outputTruncated = true;
         errors.length = 0;
         errors.push('Output truncated: the model hit its output-token cap before finishing the JSON');
-        debugWarn({ file: 'lib/parsers/retryEngine.ts', method: 'runWithRetry' }, `${config.stage}: output truncated`, { ...trace, attempt, willRetrySameRange: false });
+        debugWarn({ file: 'lib/parsers/retryEngine.ts', method: 'runWithRetry' }, `${config.stage}: output truncated`, { ...trace, willRetrySameRange: false });
         break;
       }
 
@@ -170,7 +174,7 @@ export async function runWithRetry<T>(
         if (config.stage === 'cc_transactions' || config.stage === 'bank_transactions') {
           const rows = Array.isArray(parsed) ? parsed : parsed && typeof parsed === 'object' && 'transactions' in parsed
             ? parsed.transactions : undefined;
-          if (Array.isArray(rows)) logCurrencyEvidence(`${config.stage}: parsed`, rows, { ...trace, attempt });
+          if (Array.isArray(rows)) logCurrencyEvidence(`${config.stage}: parsed`, rows, trace);
           const anyParsed = parsed as Record<string, unknown> & { _debug?: unknown };
           debugLog({ file: 'lib/parsers/retryEngine.ts', method: 'runWithRetry', sensitive: true }, config.stage, 'Parsed transaction response keys:', Object.keys(anyParsed));
           if (anyParsed._debug) {
@@ -187,12 +191,12 @@ export async function runWithRetry<T>(
       } catch (parseErr: unknown) {
         cause = 'json-retry';
         debugWarn({ file: 'lib/parsers/retryEngine.ts', method: 'runWithRetry' }, `${config.stage}: could not parse model response as JSON`,
-          { ...trace, attempt, retryAvailable: attempt < config.maxRetries });
+          { ...trace, retryAvailable: attempt < config.maxRetries });
         // Truncation with finish_reason reported is caught above before parsing
         // reaches here; this branch is a plain malformed-response retry.
         errors.length = 0;
         errors.push(`Invalid JSON: ${parseErr instanceof Error ? parseErr.message : 'Unknown error'}`);
-        debugWarn({ file: 'lib/parsers/retryEngine.ts', method: 'runWithRetry', sensitive: true }, `${config.stage}: JSON parsing failed`, { ...trace, attempt, retryAvailable: attempt < config.maxRetries, errors });
+        debugWarn({ file: 'lib/parsers/retryEngine.ts', method: 'runWithRetry', sensitive: true }, `${config.stage}: JSON parsing failed`, { ...trace, retryAvailable: attempt < config.maxRetries, errors: [...errors] });
         continue;
       }
 
@@ -221,10 +225,10 @@ export async function runWithRetry<T>(
           const data = validationResult.data;
           const rows = Array.isArray(data) ? data : data && typeof data === 'object' && 'transactions' in data
             ? data.transactions : undefined;
-          if (Array.isArray(rows)) logCurrencyEvidence(`${config.stage}: validated`, rows, { ...trace, attempt });
+          if (Array.isArray(rows)) logCurrencyEvidence(`${config.stage}: validated`, rows, trace);
         }
         debugLog({ file: 'lib/parsers/retryEngine.ts', method: 'runWithRetry' }, `${config.stage}: work completed`, { ...trace, success: true, generationAttempts: attempt, retryAttempts: Math.max(0, attempt - 1) });
-        if (validationResult.warnings.length) debugWarn({ file: 'lib/parsers/retryEngine.ts', method: 'runWithRetry', sensitive: true }, `${config.stage}: validation warnings`, { ...trace, attempt,
+        if (validationResult.warnings.length) debugWarn({ file: 'lib/parsers/retryEngine.ts', method: 'runWithRetry', sensitive: true }, `${config.stage}: validation warnings`, { ...trace,
           warnings: describeValidationMessages(validationResult.warnings, parsed) });
         if (config.stage === 'cc_summary' || config.stage === 'bank_summary') {
           debugLog({ file: 'lib/parsers/retryEngine.ts', method: 'runWithRetry', sensitive: true }, `${config.stage}: extracted summary`, validationResult.data);
@@ -249,10 +253,13 @@ export async function runWithRetry<T>(
       errors.push(...validationResult.errors);
       lastValidationWarnings = validationResult.warnings;
       cause = 'validation-retry';
+      const returnedRows = Array.isArray(parsed) ? parsed : parsed && typeof parsed === 'object'
+        && 'transactions' in parsed ? parsed.transactions : undefined;
       debugWarn({ file: 'lib/parsers/retryEngine.ts', method: 'runWithRetry' }, 'validation rejected response',
-        { ...trace, attempt, errorCount: validationResult.errors.length, retryAvailable: attempt < config.maxRetries });
+        { ...trace, errorCount: validationResult.errors.length, retryAvailable: attempt < config.maxRetries,
+          ...(Array.isArray(returnedRows) ? { transactionCount: returnedRows.length } : {}) });
 
-      debugWarn({ file: 'lib/parsers/retryEngine.ts', method: 'runWithRetry', sensitive: true }, `${config.stage}: validation failed`, { ...trace, attempt, retryAvailable: attempt < config.maxRetries,
+      debugWarn({ file: 'lib/parsers/retryEngine.ts', method: 'runWithRetry', sensitive: true }, `${config.stage}: validation failed`, { ...trace, retryAvailable: attempt < config.maxRetries,
         errors: describeValidationMessages(validationResult.errors, parsed) });
     } catch (extractErr: unknown) {
       if (config.signal?.aborted || (extractErr instanceof LLMError && extractErr.kind === 'cancelled')
@@ -273,13 +280,13 @@ export async function runWithRetry<T>(
         : '';
       errors.push(`LLM call failed: ${msg}${hint}`);
       debugWarn({ file: 'lib/parsers/retryEngine.ts', method: 'runWithRetry' }, 'generation failed',
-        { ...trace, attempt, retryAvailable: false, kind: extractErr instanceof LLMError ? extractErr.kind : 'unknown' });
-      debugWarn({ file: 'lib/parsers/retryEngine.ts', method: 'runWithRetry', sensitive: true }, `${config.stage}: generation failed`, { ...trace, attempt, retryAvailable: false, errors });
+        { ...trace, retryAvailable: false, kind: extractErr instanceof LLMError ? extractErr.kind : 'unknown' });
+      debugWarn({ file: 'lib/parsers/retryEngine.ts', method: 'runWithRetry', sensitive: true }, `${config.stage}: generation failed`, { ...trace, retryAvailable: false, errors });
       break;
     }
   }
 
-  debugLog({ file: 'lib/parsers/retryEngine.ts', method: 'runWithRetry' }, `${config.stage}: work completed`, { ...trace, success: false, generationAttempts: attemptsMade,
+  debugLog({ file: 'lib/parsers/retryEngine.ts', method: 'runWithRetry' }, `${config.stage}: work completed`, { ...lastTrace, success: false, generationAttempts: attemptsMade,
     retryAttempts: Math.max(0, attemptsMade - 1), preflightRejected: contextOverflow || needsSmallerRequest, outputTruncated });
   return {
     success: false,
