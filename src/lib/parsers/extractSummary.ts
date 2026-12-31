@@ -7,6 +7,7 @@
  */
 
 import { CC_SUMMARY_PROMPT, BANK_SUMMARY_PROMPT } from './prompts';
+import type { RewardPoints } from './extractRewards';
 
 export interface CCSummary {
   cardLastFour: string | null;
@@ -27,17 +28,13 @@ export interface CCSummary {
   lateFee: number | null;
   otherCharges: number | null;
   cashbackEarned: number | null;
-  rewardPoints: {
-    opening: number | null;
-    earned: number | null;
-    redeemed: number | null;
-    closing: number | null;
-  } | null;
+  rewardPoints: RewardPoints | null;
   previousBalanceCandidates?: Array<{ label: string; value: number }>;  // For debugging extraction strategy
 }
 
 export interface BankSummary {
   statementDate: string | null;
+  closingBalanceDate?: string | null;
   statementPeriodStart: string | null;
   statementPeriodEnd: string | null;
   accountNumber: string | null;
@@ -53,12 +50,9 @@ export type Summary = CCSummary | BankSummary;
 /**
  * Build summary extraction prompt.
  *
- * TODO(summary-chunking): this is a single-object pass with no chunking. The full statement
- * text is substituted into {RAW_TEXT}; if the summary section alone exceeds the model's context
- * window, extraction fails hard (pipeline treats summary failure as fatal). The fix is a
- * header-section extraction pass that feeds only the statement header, not the whole document.
- * Out of scope for the token-ratio-calibration work; tracked here. See
- * docs/superpowers/specs/2026-08-12-token-ratio-calibration-design.md.
+ * DW-22: Summary fields can appear between transactions. Keep the full text
+ * until extraction can preserve those fields across chunks. A summary that
+ * exceeds the model context still stops the import.
  */
 export function buildSummaryPrompt(
   normalizedText: string,
@@ -70,7 +64,7 @@ export function buildSummaryPrompt(
     ? CC_SUMMARY_PROMPT
     : BANK_SUMMARY_PROMPT;
 
-  return promptTemplate
-    .replace('{RAW_TEXT}', normalizedText)
-    .replace('{BANK_CONTEXT}', bankContext);
+  // Substitute once so dollar sequences and placeholder names in either input stay literal.
+  return promptTemplate.replace(/\{RAW_TEXT\}|\{BANK_CONTEXT\}/g,
+    token => token === '{RAW_TEXT}' ? normalizedText : bankContext);
 }

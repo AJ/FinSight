@@ -5,8 +5,9 @@
  */
 
 import { CC_REWARDS_PROMPT } from './prompts';
+import type { ReportedRewardDetails } from '@/types/rewards';
 
-export interface RewardPoints {
+export interface RewardPoints extends ReportedRewardDetails {
   opening: number | null;
   earned: number | null;
   redeemed: number | null;
@@ -21,11 +22,9 @@ export interface RewardsOutput {
 /**
  * Build rewards extraction prompt.
  *
- * TODO(rewards-chunking): single-object pass, no chunking — same shape as the summary pass. A
- * rewards section that alone overflows the window surfaces as a soft warning (pipeline treats
- * rewards failure as non-fatal). Fix path mirrors summary-chunking: header-section extraction.
- * Out of scope for the token-ratio-calibration work; tracked here. See
- * docs/superpowers/specs/2026-08-12-token-ratio-calibration-design.md.
+ * DW-22: Rewards can appear throughout the statement. This request still
+ * includes the full text. If it exceeds the model context, the import
+ * continues with a warning.
  */
 export function buildRewardsPrompt(normalizedText: string): string {
   // Check if statement has rewards section
@@ -35,5 +34,5 @@ export function buildRewardsPrompt(normalizedText: string): string {
     return '';  // Empty prompt signals no rewards section
   }
   
-  return CC_REWARDS_PROMPT.replace('{RAW_TEXT}', normalizedText);
+  return CC_REWARDS_PROMPT.replace('{RAW_TEXT}', () => normalizedText);
 }

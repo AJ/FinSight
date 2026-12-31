@@ -2,6 +2,11 @@ import { describe, it, expect } from 'vitest';
 import { buildRewardsPrompt } from '@/lib/parsers/extractRewards';
 
 describe('buildRewardsPrompt', () => {
+  it('preserves the exact rewards text even when currency marks resemble replacement instructions', () => {
+    const statement = "Rewards $$ STORE $100\n$&  $`  $'000  {RAW_TEXT}  {BANK_CONTEXT}";
+    expect(buildRewardsPrompt(statement).split(statement)).toHaveLength(2);
+  });
+
   it('returns prompt when rewards section present', () => {
     const result = buildRewardsPrompt('Reward Points: 500\nCashback: ₹100');
     expect(result.length).toBeGreaterThan(100);
