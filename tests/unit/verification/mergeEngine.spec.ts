@@ -372,39 +372,29 @@ describe('mergeOutputs — chunk overlap amount conflicts', () => {
     expect(result.meta.warnings.some(w => w.includes('potential duplicate'))).toBe(false);
   });
 
-  it('keeps both transactions when chunk overlap extracts different amounts', () => {
-    // Full pipeline: chunk merge → mergeOutputs. Different amounts across chunks are now treated
-    // as distinct transactions (no conflict resolution), so both survive. The verification layer's
-    // near-duplicate check requires equal amounts, so the pair is NOT flagged — this is the
-    // accepted different-amount phantom residual.
+  it('keeps both transactions from distinct lines with different amounts', () => {
     const chunk1Results = [
-      makeTxn({ description: 'AMAZON RETAIL', amount: 1299, type: 'debit', date: '2024-01-15', confidence: 0.7 }),
+      makeTxn({ sourceLine: 1, description: 'AMAZON RETAIL', amount: 1299, type: 'debit', date: '2024-01-15', confidence: 0.7 }),
     ];
     const chunk2Results = [
-      makeTxn({ description: 'AMAZON RETAIL', amount: 1399, type: 'debit', date: '2024-01-15', confidence: 0.9 }),
+      makeTxn({ sourceLine: 2, description: 'AMAZON RETAIL', amount: 1399, type: 'debit', date: '2024-01-15', confidence: 0.9 }),
     ];
 
-    // Layer 1: mergeChunkTransactions keeps both (different amounts → distinct signatures)
     const merged = mergeChunkTransactions([...chunk1Results, ...chunk2Results]);
     expect(merged.transactions).toHaveLength(2);
     expect(merged.duplicatesRemoved).toBe(0);
 
-    // Layer 2: mergeOutputs sees two transactions; different amounts → not a near-duplicate →
-    // both kept, no potential-duplicate warning.
     const result = mergeOutputs('bank', null, { transactions: merged.transactions }, null, []);
     expect(result.transactions).toHaveLength(2);
     expect(result.meta.warnings.some(w => w.includes('potential duplicate'))).toBe(false);
   });
 
-  it('flags same-amount chunk-overlap phantoms as potential duplicates (recovered by verification)', () => {
-    // Same row extracted with the SAME amount but diverging originalAmount: exact signatures
-    // differ, so chunk merge keeps both. The verification layer then catches them (equal amount,
-    // same date, identical description) and flags — not drops — the pair.
+  it('flags equal purchases on separate lines without dropping either', () => {
     const chunk1Results = [
-      makeTxn({ description: 'AMAZON RETAIL', amount: 1299, type: 'debit', date: '2024-01-15', originalAmount: 0, confidence: 0.7 }),
+      makeTxn({ sourceLine: 1, description: 'AMAZON RETAIL', amount: 1299, type: 'debit', date: '2024-01-15', originalAmount: 0, confidence: 0.7 }),
     ];
     const chunk2Results = [
-      makeTxn({ description: 'AMAZON RETAIL', amount: 1299, type: 'debit', date: '2024-01-15', confidence: 0.9 }),
+      makeTxn({ sourceLine: 2, description: 'AMAZON RETAIL', amount: 1299, type: 'debit', date: '2024-01-15', confidence: 0.9 }),
     ];
 
     const merged = mergeChunkTransactions([...chunk1Results, ...chunk2Results]);
@@ -416,12 +406,11 @@ describe('mergeOutputs — chunk overlap amount conflicts', () => {
   });
 
   it('identical overlap transactions are deduped at chunk level', () => {
-    // When both chunks agree on amount, chunk merge deduplicates correctly
     const chunk1Results = [
-      makeTxn({ description: 'AMAZON RETAIL', amount: 1299, type: 'debit', date: '2024-01-15', confidence: 0.7 }),
+      makeTxn({ sourceLine: 1, description: 'AMAZON RETAIL', amount: 1299, type: 'debit', date: '2024-01-15', confidence: 0.7 }),
     ];
     const chunk2Results = [
-      makeTxn({ description: 'AMAZON RETAIL', amount: 1299, type: 'debit', date: '2024-01-15', confidence: 0.9 }),
+      makeTxn({ sourceLine: 1, description: 'AMAZON RETAIL', amount: 1299, type: 'debit', date: '2024-01-15', confidence: 0.9 }),
     ];
 
     const merged = mergeChunkTransactions([...chunk1Results, ...chunk2Results]);

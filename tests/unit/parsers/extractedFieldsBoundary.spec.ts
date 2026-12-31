@@ -77,7 +77,7 @@ describe('PDF transaction details', () => {
     expect(raw).toMatchObject({ confidence });
     const good = untrusted(row({ sourceLine: 10, confidence: 0.95 }));
     for (const pair of [[...checked.data!.transactions, good], [good, ...checked.data!.transactions]]) {
-      expect(mergeChunkTransactions(pair, 'numbered').transactions).toEqual([good]);
+      expect(mergeChunkTransactions(pair).transactions).toEqual([good]);
     }
   });
 

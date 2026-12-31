@@ -10,27 +10,32 @@ export interface GeometryTable {
 }
 
 /**
- * Geometry path: the header line to prepend to `chunk`, or null when the chunk
- * already contains the header or covers none of the table's rows. Deterministic
- * source — the geometry pipeline detected the table, no model involvement.
+ * Prefer the heading identified by PDF geometry. A verified model echo
+ * is only a fallback when the section has no detected heading.
  */
 export function geometryHeaderForChunk(
   chunk: Pick<TransactionChunk, 'startLine' | 'endLine'>,
   tables: GeometryTable[],
   numberedLines: string[],
+  echoHeader: string | null = null,
 ): string | null {
+  let hasTableHeader = false;
   for (const table of tables) {
     const overlapsRows = table.dataRowLineIndexes.some(
       (idx) => idx >= chunk.startLine && idx <= chunk.endLine,
     );
     const containsHeader =
       table.headerLineIndex >= chunk.startLine && table.headerLineIndex <= chunk.endLine;
+    if (containsHeader) hasTableHeader = true;
     const headerLine = numberedLines[table.headerLineIndex];
     if (overlapsRows && !containsHeader && headerLine !== undefined) {
       return headerLine;
     }
   }
-  return null;
+  // Do not prepend an earlier table heading to a different table.
+  if (hasTableHeader || !echoHeader) return null;
+  const index = Number.parseInt(echoHeader, 10) - 1;
+  return index >= chunk.startLine && index <= chunk.endLine ? null : echoHeader;
 }
 
 /**

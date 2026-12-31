@@ -1,22 +1,24 @@
 import type { ExtractedTransaction } from '@/types/extractedTransaction';
 import { debugLog } from '@/lib/utils/debug';
-import { calculateMaxItems, estimateTokens, fitsSingleShot, getInputCharsPerToken, getOutputTokensPerInputLine } from '@/lib/llm/contextWindow';
+import { transactionOutputDemand, type BudgetDecision } from '@/lib/llm/contextWindow';
+import { prepareExtractionRequest } from '@/lib/llm/requestPreparation';
 
 // Static (guard-skipped) path: used when the context window is unknown, so there is no
 // overflow budget to honor — chunking here is purely for LLM attention/friendliness.
 const CHUNK_TRIGGER_CHAR_THRESHOLD = 12000;
 const CHUNK_TRIGGER_LINE_THRESHOLD = 250;
 const CHUNK_TARGET_LINE_COUNT = 180;
-// Overlap (both paths): consecutive chunks re-include this many tail lines so a transaction
-// split across a boundary is captured by both and de-duplicated by mergeChunkTransactions.
-const CHUNK_OVERLAP_LINE_COUNT = 12;
+// Re-include these source lines so either request can extract a boundary transaction.
+export const CHUNK_OVERLAP_LINE_COUNT = 5;
+const MIN_SHRINK_LINES = 24;
 
 export interface TransactionChunkPlan {
   chunkingUsed: boolean;
-  chunkTriggerReason: 'single_shot' | 'char_threshold' | 'line_threshold' | 'char_and_line_threshold';
+  chunkTriggerReason: 'single_shot' | 'char_threshold' | 'line_threshold' | 'char_and_line_threshold' | 'sequential_budget';
   normalizedTextLength: number;
   normalizedLineCount: number;
   contextWindowTokens?: number;
+  overlapBudgetInsufficient?: boolean;
   chunks: TransactionChunk[];
 }
 
@@ -54,12 +56,11 @@ export interface MergedChunkTransactions {
  * Plan how to split `normalizedText` into chunks for transaction extraction.
  *
  * Two regimes:
- *  - **Guard-aligned** (preferred): when `contextWindowTokens` AND `overheadText` are both
- *    supplied, chunks are sized in CHARACTERS against the same budget the pre-flight overflow
- *    guard enforces (`maxVariableInputChars`, the inverse of `calculateMaxOutputTokens`).
- *    Every chunk this regime emits is guaranteed to pass the guard — there is no parallel
- *    estimate to drift out of sync. `overheadText` is the fixed prompt prefix the guard sees
- *    minus the variable text (system prompt + transactions template with `{RAW_TEXT}` removed).
+ *  - **Budgeted** (preferred): the production caller builds the complete candidate
+ *    request, including prompt and headers. The common calculator assesses its input
+ *    and answer requirements. This module chooses source ranges, not token formulas.
+ *    An individually oversized line remains intact for an explicit dispatcher error;
+ *    a planning estimate cannot guarantee model output length or row completeness.
  *  - **Static** (guard skipped): when the context window is unknown, there is no overflow
  *    budget to honor, so chunking uses fixed char/line thresholds purely for LLM attention.
  *
@@ -73,6 +74,7 @@ export function createTransactionChunkPlan(
   contextWindowTokens?: number,
   overheadText?: string,
   transactionRowCount?: number,
+  budgetForRange?: (text: string, startLine: number, endLine: number) => BudgetDecision,
 ): TransactionChunkPlan {
   const lines = normalizedText.split('\n');
   const normalizedTextLength = normalizedText.length;
@@ -81,67 +83,35 @@ export function createTransactionChunkPlan(
   const guardAligned = !!contextWindowTokens && overheadText !== undefined;
 
   if (guardAligned) {
-    // Measure the REAL average chars/line from this statement's text, instead of assuming a
-    // fixed width. The overflow guard measures actual characters, so the per-chunk budget must
-    // too — a line-based budget keyed off an assumed chars/line drifts from the guard whenever
-    // real lines are longer (which they routinely are: merchant + city + amount + currency).
-    const avgCharsPerLine = normalizedLineCount > 0 ? normalizedTextLength / normalizedLineCount : 0;
-    const inputTokensPerLine = avgCharsPerLine / getInputCharsPerToken();
-
-    // Linear-coupled budget (i + o ≤ C): real per-pass overhead + per-line input + per-line
-    // output. This reserves output room (the guard returns 0 not only on input overflow but
-    // also when input leaves no generation room), which a pure input budget misses.
-    const overheadTokens = estimateTokens(overheadText!);
-
-    // Single-shot row budget (spec 2026-08-28): only transaction rows
-    // produce output, so with a known row count the whole text fits when
-    // overhead + full input + per-row output stay inside the window. The
-    // per-line reserve below over-counts ~3x on statements where most lines
-    // (headers, footers, wrapped fragments) emit no output. Falls through to
-    // per-line chunking when even this accounting overflows, and is skipped
-    // entirely when the row count is unknown.
-    if (transactionRowCount !== undefined) {
-      const inputTokens = estimateTokens(normalizedText);
-      const outputTokens = transactionRowCount * getOutputTokensPerInputLine();
-      // Non-null: guardAligned guarantees contextWindowTokens is defined.
-      if (fitsSingleShot(contextWindowTokens!, overheadTokens, inputTokens, outputTokens)) {
-        return singleShotPlan(normalizedText, lines, normalizedTextLength, normalizedLineCount, contextWindowTokens);
+    // Splitting cannot repair an overhead-only overflow. Keep one range so the
+    // dispatcher reports the capacity problem without generating tiny requests.
+    if (prepareExtractionRequest({ contextLimit: contextWindowTokens, systemPrompt: '', prompt: overheadText,
+      output: { kind: 'fixed', tokens: 0 } }).budget.status === 'does-not-fit') {
+      return singleShotPlan(normalizedText, lines, normalizedTextLength, normalizedLineCount, contextWindowTokens);
+    }
+    const budget = budgetForRange ?? ((text: string, start: number, end: number) => prepareExtractionRequest({
+      contextLimit: contextWindowTokens, systemPrompt: '', prompt: overheadText + text,
+      output: transactionOutputDemand(text, transactionRowCount !== undefined && start === 0 && end === lines.length - 1
+        ? transactionRowCount : end - start + 1),
+    }).budget);
+    if (budget(normalizedText, 0, lines.length - 1).status !== 'does-not-fit') {
+      return singleShotPlan(normalizedText, lines, normalizedTextLength, normalizedLineCount, contextWindowTokens);
+    }
+    const chunks = partitionLines(lines, (start) => {
+      let end = start + 1;
+      while (end < lines.length) {
+        const text = lines.slice(start, end + 1).join('\n');
+        if (budget(text, start, end).status === 'does-not-fit') break;
+        end++;
       }
+      return end;
+    });
+    if (!chunks) {
+      return {
+        ...singleShotPlan(normalizedText, lines, normalizedTextLength, normalizedLineCount, contextWindowTokens),
+        overlapBudgetInsufficient: true,
+      };
     }
-    const maxLines = calculateMaxItems(
-      contextWindowTokens,
-      overheadTokens,
-      inputTokensPerLine,
-      getOutputTokensPerInputLine(),
-    ) ?? 0;
-    const maxChars = Math.floor(maxLines * avgCharsPerLine);
-
-    // Reserve room for one header line injected into later chunks AFTER sizing
-    // (row-identity spec §1/§3): any single line of this statement plus its
-    // joining newline and a little slack. Without the reserve, a chunk sized
-    // exactly to budget plus a header line can trip the pre-flight overflow
-    // guard — a hard import failure that would not otherwise happen.
-    const longestLine = lines.reduce((max, l) => Math.max(max, l.length), 0);
-    const headerReserve = longestLine + 2;
-    const reservedMaxChars = Math.max(maxChars - headerReserve, Math.floor(avgCharsPerLine) || 1);
-
-    // Overhead alone exceeds the window (e.g. CC template ≈ 4.2K tokens vs a 4K window): no
-    // split can help. Emit one chunk; the guard will surface it as model-too-small.
-    if (maxChars <= 0) {
-      return singleShotPlan(normalizedText, lines, normalizedTextLength, normalizedLineCount, contextWindowTokens);
-    }
-
-    // Whole text fits the guard's variable budget → one shot. (A single chunk is
-    // never injected — the whole text already contains the header — so the
-    // reserve does not apply here.)
-    if (normalizedTextLength <= maxChars) {
-      return singleShotPlan(normalizedText, lines, normalizedTextLength, normalizedLineCount, contextWindowTokens);
-    }
-
-    // Char-budget chunking, snapped to line boundaries so transactions stay whole. Sizing by
-    // chars (not a fixed line count) keeps each chunk under the guard regardless of how line
-    // length varies within the statement. Overlap stays line-based for the dedup model.
-    const chunks = chunkByCharBudget(lines, reservedMaxChars);
     return {
       chunkingUsed: true,
       chunkTriggerReason: 'char_threshold',
@@ -169,22 +139,15 @@ export function createTransactionChunkPlan(
     return singleShotPlan(normalizedText, lines, normalizedTextLength, normalizedLineCount, contextWindowTokens);
   }
 
-  const chunks = chunkByLineCount(lines, CHUNK_TARGET_LINE_COUNT);
+  const chunks = partitionLines(lines, start => Math.min(start + CHUNK_TARGET_LINE_COUNT, lines.length));
   return {
     chunkingUsed: true,
     chunkTriggerReason,
     normalizedTextLength,
     normalizedLineCount,
     contextWindowTokens,
-    chunks: finalize(chunks),
+    chunks: finalize(chunks ?? []),
   };
-}
-
-// Cost of a line within a chunk: its chars + the '\n' that rejoins it to its neighbours.
-// (join uses one fewer separator than lines; counting one per line over-budgets by a single
-// char per chunk — the safe direction for a ceiling.)
-function lineCost(line: string): number {
-  return line.length + 1;
 }
 
 function singleShotPlan(
@@ -216,48 +179,39 @@ function singleShotPlan(
   };
 }
 
-/**
- * Greedily accumulate lines into each chunk while the running char cost stays at or below
- * `maxChars`. At least one line is always included — even a single line that alone exceeds
- * the budget (unavoidable; the guard surfaces it as input-too-large). Consecutive chunks
- * overlap by CHUNK_OVERLAP_LINE_COUNT lines.
- */
-function chunkByCharBudget(lines: string[], maxChars: number): TransactionChunk[] {
+/** Partition source lines while retaining enough overlap and advancing coverage. */
+function partitionLines(lines: string[], endFor: (start: number) => number): TransactionChunk[] | null {
   const chunks: TransactionChunk[] = [];
   let startLine = 0;
 
   while (startLine < lines.length) {
-    let endExclusive = startLine + 1;
-    let used = lineCost(lines[startLine]);
-    while (endExclusive < lines.length && used + lineCost(lines[endExclusive]) <= maxChars) {
-      used += lineCost(lines[endExclusive]);
-      endExclusive++;
-    }
-
+    const endExclusive = endFor(startLine);
+    if (endExclusive < lines.length && endExclusive - startLine <= CHUNK_OVERLAP_LINE_COUNT) return null;
     const chunkLines = lines.slice(startLine, endExclusive);
     chunks.push(buildChunk(chunks.length, startLine, endExclusive, chunkLines));
 
     if (endExclusive >= lines.length) break;
-    startLine = Math.max(endExclusive - CHUNK_OVERLAP_LINE_COUNT, startLine + 1);
+    startLine = endExclusive - CHUNK_OVERLAP_LINE_COUNT;
   }
 
   return chunks;
 }
 
-function chunkByLineCount(lines: string[], targetLineCount: number): TransactionChunk[] {
-  const chunks: TransactionChunk[] = [];
-  let startLine = 0;
-
-  while (startLine < lines.length) {
-    const endExclusive = Math.min(startLine + targetLineCount, lines.length);
-    const chunkLines = lines.slice(startLine, endExclusive);
-    chunks.push(buildChunk(chunks.length, startLine, endExclusive, chunkLines));
-
-    if (endExclusive >= lines.length) break;
-    startLine = Math.max(endExclusive - CHUNK_OVERLAP_LINE_COUNT, startLine + 1);
-  }
-
-  return chunks;
+export function splitTransactionChunk(chunk: TransactionChunk): TransactionChunk[] | null {
+  if (chunk.lineCount <= MIN_SHRINK_LINES) return null;
+  const lines = chunk.text.split('\n');
+  const target = Math.ceil((lines.length + CHUNK_OVERLAP_LINE_COUNT) / 2);
+  const children = partitionLines(lines, start => Math.min(start + target, lines.length));
+  return children?.map((child, index) => ({
+    ...chunk,
+    startLine: chunk.startLine + child.startLine,
+    endLine: chunk.startLine + child.endLine,
+    lineCount: child.lineCount,
+    text: child.text,
+    isFirst: index === 0 && chunk.isFirst,
+    isLast: index === children.length - 1 && chunk.isLast,
+    overlapStartLine: index === 0 ? chunk.overlapStartLine : chunk.startLine + child.startLine,
+  })) ?? null;
 }
 
 function buildChunk(
@@ -294,92 +248,95 @@ function normalizeDescription(description: string | undefined): string {
   return (description ?? '').trim().toLowerCase().replace(/\s+/g, ' ');
 }
 
-function buildTransactionSignature(tx: ExtractedTransaction): string {
-  return [
-    tx.date ?? '',
-    String(tx.amount ?? ''),
-    tx.type ?? '',
-    normalizeDescription(tx.description),
-    tx.originalCurrency ?? '',
-    tx.originalAmount !== undefined ? String(tx.originalAmount) : '',
-  ].join('|');
-}
-
 function getConfidence(tx: ExtractedTransaction): number {
   return typeof tx.confidence === 'number' ? tx.confidence : -1;
 }
 
-export function mergeChunkTransactions(transactions: ExtractedTransaction[]): MergedChunkTransactions {
-  // Two collapse keys, in order of authority (row-identity spec §5/§6):
-  // 1. sourceLine — two rows echoing the SAME line number are two reads of one
-  //    statement row (chunk overlap), even when their fields disagree (the
-  //    overlap copy mis-reads columns). Collapse to the higher-confidence read.
-  //    Numbered rows NEVER enter signature dedup: identical fields on different
-  //    lines are genuinely distinct rows (same-day same-merchant purchases).
-  // 2. Exact signature (date|amount|type|description|originalCurrency|originalAmount) —
-  //    the fallback for rows where the model echoed no number. Same semantics as
-  //    before: keep the higher-confidence read, count the rest as duplicates.
+const mergeConflictFields = [
+  'date', 'amount', 'type', 'localCurrency', 'isInternationalTransaction',
+  'originalCurrency', 'originalAmount', 'balance',
+] as const;
+
+function hasDomesticOriginalChargePlaceholder(tx: ExtractedTransaction): boolean {
+  return tx.isInternationalTransaction === false
+    && (tx.originalCurrency == null || (typeof tx.originalCurrency === 'string' && tx.originalCurrency.trim() === ''))
+    && (tx.originalAmount == null || tx.originalAmount === 0);
+}
+
+export function getMergeConflictFields(a: ExtractedTransaction, b: ExtractedTransaction): string[] {
+  const bothMissingOriginalCharge = hasDomesticOriginalChargePlaceholder(a) && hasDomesticOriginalChargePlaceholder(b);
+  const fields: string[] = mergeConflictFields.filter(field => {
+    if (bothMissingOriginalCharge && (field === 'originalCurrency' || field === 'originalAmount')) return false;
+    return (a[field] ?? null) !== (b[field] ?? null);
+  });
+  if (normalizeDescription(a.description) !== normalizeDescription(b.description)) fields.push('description');
+  return fields;
+}
+
+/** Validate references within this request; do not demand agreement with another model response. */
+export function validateNumberedTransactions(
+  rows: readonly ExtractedTransaction[], eligible: ReadonlySet<number>,
+  responseIndexes?: readonly number[],
+): string[] {
+  const seen = new Set<number>();
+  const errors: string[] = [];
+  rows.forEach((row, position) => {
+    const index = responseIndexes?.[position] ?? position;
+    const line = row.sourceLine;
+    if (typeof line !== 'number' || !Number.isSafeInteger(line) || line < 1 || !eligible.has(line)) {
+      errors.push(`Transaction[${index}]: sourceLine must identify a non-header source-body line supplied in this request. Re-read its printed line prefix; do not invent a reference or emit an unlinked transaction.`);
+      return;
+    }
+    if (seen.has(line)) {
+      errors.push(`Transaction[${index}]: sourceLine ${line} occurs more than once in this response. Re-read the source occurrence; original and billed amounts belong to one transaction, not separate records. Do not silently combine distinct transactions if this reference is ambiguous.`);
+    }
+    seen.add(line);
+  });
+  return errors;
+}
+
+export function mergeChunkTransactions(
+  transactions: ExtractedTransaction[],
+  runId?: string,
+): MergedChunkTransactions {
+  // Only repeated readings of the same source line overlap. A Map preserves
+  // the first position when a later, more confident read wins.
   const bySourceLine = new Map<number, ExtractedTransaction>();
-  const bySignature = new Map<string, ExtractedTransaction>();
-  // Keep the first-seen position of every surviving row. The previous
-  // implementation returned the two maps one after the other, which moved
-  // every numberless row to the end of the statement whenever even one row
-  // had a sourceLine.
-  const order: Array<
-    | { kind: 'sourceLine'; key: number }
-    | { kind: 'signature'; key: string }
-  > = [];
   let duplicatesRemoved = 0;
 
   const better = (a: ExtractedTransaction, b: ExtractedTransaction): ExtractedTransaction =>
     getConfidence(b) > getConfidence(a) ? b : a;
 
   for (const tx of transactions) {
-    if (typeof tx.sourceLine === 'number' && Number.isFinite(tx.sourceLine)) {
-      const existing = bySourceLine.get(tx.sourceLine);
-      if (!existing) {
-        bySourceLine.set(tx.sourceLine, tx);
-        order.push({ kind: 'sourceLine', key: tx.sourceLine });
-        continue;
-      }
-      duplicatesRemoved++;
-      const kept = better(existing, tx);
-      const dropped = kept === existing ? tx : existing;
-      debugLog('chunkMerge', [
-        'Same sourceLine extracted twice (chunk overlap) — collapsed by line number',
-        `  Kept:    ${kept.date} | ${kept.description} | ${kept.amount} ${kept.type} | confidence ${getConfidence(kept)}`,
-        `  Dropped: ${dropped.date} | ${dropped.description} | ${dropped.amount} ${dropped.type} | confidence ${getConfidence(dropped)}`,
-      ].join('\n'));
-      bySourceLine.set(tx.sourceLine, kept);
-      continue;
+    if (tx.sourceLine === undefined || !Number.isSafeInteger(tx.sourceLine) || tx.sourceLine < 1) {
+      throw new Error('Numbered extraction cannot merge a transaction without a valid sourceLine');
     }
-
-    const signature = buildTransactionSignature(tx);
-    const existing = bySignature.get(signature);
+    const existing = bySourceLine.get(tx.sourceLine);
     if (!existing) {
-      bySignature.set(signature, tx);
-      order.push({ kind: 'signature', key: signature });
+      bySourceLine.set(tx.sourceLine, tx);
       continue;
     }
     duplicatesRemoved++;
     const kept = better(existing, tx);
     const dropped = kept === existing ? tx : existing;
-    debugLog('chunkMerge', [
-      'Duplicate from chunk overlap: same transaction extracted by multiple chunks (signature match, no sourceLine)',
-      `  Kept:    ${kept.date} | ${kept.description} | ${kept.amount} ${kept.type} | confidence ${getConfidence(kept)}`,
-      `  Dropped: ${dropped.date} | ${dropped.description} | ${dropped.amount} ${dropped.type} | confidence ${getConfidence(dropped)}`,
-    ].join('\n'));
-    bySignature.set(signature, kept);
+    const differingFields = getMergeConflictFields(kept, dropped);
+    if (differingFields.length > 0) {
+      debugLog({ file: 'lib/parsers/transactionChunking.ts', method: 'mergeChunkTransactions' }, 'chunkMerge: conflict', {
+        runId,
+        sourceLine: tx.sourceLine,
+        differingFields,
+        keptConfidence: kept.confidence,
+        droppedConfidence: dropped.confidence,
+      });
+    }
+    debugLog({ file: 'lib/parsers/transactionChunking.ts', method: 'mergeChunkTransactions' }, 'chunkMerge', 'Same sourceLine extracted twice; collapsed by line number', {
+      runId,
+      sourceLine: tx.sourceLine,
+    });
+    debugLog({ file: 'lib/parsers/transactionChunking.ts', method: 'mergeChunkTransactions', sensitive: true }, 'chunkMerge: sourceLine duplicate details', { runId, kept, dropped });
+    bySourceLine.set(tx.sourceLine, kept);
   }
-
-  return {
-    transactions: order.map((entry) =>
-      entry.kind === 'sourceLine'
-        ? bySourceLine.get(entry.key)!
-        : bySignature.get(entry.key)!,
-    ),
-    duplicatesRemoved,
-  };
+  return { transactions: [...bySourceLine.values()], duplicatesRemoved };
 }
 
 export function getDroppedTransactionCount(debugInfo: unknown): number {

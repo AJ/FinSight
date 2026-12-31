@@ -41,11 +41,11 @@ describe('sequential candidate', () => {
     const remaining = sequentialRange(lines, 3, 19, 1);
     const next = selectSequentialRequest(lines, remaining, prepare(100));
     expect(next?.range.text.split('\n').slice(0, 5)).toEqual(first?.range.text.split('\n').slice(-5));
-    expect(selectSequentialRequest(lines, remaining, prepare(150))?.preferred).toBe(false);
+    expect(selectSequentialRequest(lines, remaining, prepare(150))?.selection).toBe('minimum-progress');
     expect(selectSequentialRequest(lines, remaining, prepare(170))).toBeNull();
   });
 
-  it('uses the largest admitted range only when the experimental fallback is enabled', () => {
+  it('still prefers minimum progress when it fits', () => {
     const lines = Array.from({ length: 20 }, () => 'x');
     const pending = sequentialRange(lines, 0, 19, 0);
     const prepare = (range: TransactionChunk) => ({
@@ -58,16 +58,22 @@ describe('sequential candidate', () => {
     expect(selectSequentialRequest(lines, pending, prepare)).toMatchObject({
       range: { endLine: 5 }, selection: 'minimum-progress',
     });
-    const selected = selectSequentialRequest(lines, pending, prepare, Infinity, true);
-    expect(selected).toMatchObject({
-      range: { endLine: 13 }, selection: 'largest-fitting-fallback',
-      request: { budget: { status: 'fits', outputReserve: 920 } },
-    });
-    const remainder = sequentialRange(lines, 14 - CHUNK_OVERLAP_LINE_COUNT, 19, 1);
-    expect(remainder.startLine).toBe(9);
-    expect(selectSequentialRequest(lines, pending, prepare, 910, true)).toMatchObject({
+    expect(selectSequentialRequest(lines, pending, prepare, 910)).toMatchObject({
       range: { endLine: 5 }, selection: 'minimum-progress',
     });
+  });
+
+  it('retains the shortest fit only when the minimum fails and respects recovery limits', () => {
+    const lines = Array.from({ length: 10 }, () => 'x');
+    const pending = sequentialRange(lines, 0, 9, 0);
+    const prepare = (range: TransactionChunk) => ({
+      budget: estimateRequestBudget({ contextLimit: 1000, messages: [{ role: 'user', content: range.text }],
+        output: { kind: 'fixed', tokens: range.lineCount === 6 ? 1200 : 920 } }),
+    });
+    expect(selectSequentialRequest(lines, pending, prepare)).toMatchObject({
+      range: { endLine: 6 }, selection: 'smallest-fitting', request: { budget: { status: 'fits' } },
+    });
+    expect(selectSequentialRequest(lines, pending, prepare, 910)).toBeNull();
   });
 
   it('continues looking for a preferred endpoint after a larger range fits without headroom', () => {
@@ -80,7 +86,7 @@ describe('sequential candidate', () => {
         output: { kind: 'fixed', tokens: range.lineCount === 11 ? 800 : 920 },
       }),
     });
-    expect(selectSequentialRequest(lines, pending, prepare, Infinity, true)).toMatchObject({
+    expect(selectSequentialRequest(lines, pending, prepare)).toMatchObject({
       range: { endLine: 10 }, selection: 'preferred',
     });
   });
@@ -136,17 +142,17 @@ describe('numbered candidate acceptance', () => {
     expect(validateNumberedTransactions([same], eligible)).toEqual([]);
     const other = { ...row, sourceLine: 104 };
     expect(validateNumberedTransactions([other], eligible)).toEqual([]);
-    const merged = mergeChunkTransactions([row, same, other], 'numbered');
+    const merged = mergeChunkTransactions([row, same, other]);
     expect(merged.transactions).toEqual([same, other]);
     expect(merged.transactions[0]).toBe(same);
     expect(merged.duplicatesRemoved).toBe(1);
     expect(row.confidence).toBe(0.5);
   });
   it('still refuses unlinked rows but no longer throws on a model disagreement', () => {
-    expect(() => mergeChunkTransactions([{ ...row, sourceLine: undefined }], 'numbered')).toThrow('valid sourceLine');
+    expect(() => mergeChunkTransactions([{ ...row, sourceLine: undefined }])).toThrow('valid sourceLine');
     const changed = { ...row, amount: 31.08, confidence: 1 };
     // Rollback behavior only: this does not establish that 31.08 is correct.
-    expect(mergeChunkTransactions([row, changed], 'numbered').transactions).toEqual([changed]);
+    expect(mergeChunkTransactions([row, changed]).transactions).toEqual([changed]);
   });
 });
 
@@ -511,232 +517,40 @@ describe('mergeChunkTransactions', () => {
     expect(result.duplicatesRemoved).toBe(0);
   });
 
-  it('preserves all unique transactions', () => {
-    const txns = [
-      makeTx({ date: '2024-01-01', description: 'Grocery', amount: 50, type: 'debit' }),
-      makeTx({ date: '2024-01-02', description: 'Salary', amount: 3000, type: 'credit' }),
-    ];
+  const first = makeTx({ date: '2024-01-15', description: 'Coffee Shop', amount: 50,
+    type: 'debit', sourceLine: 7, confidence: 0.8 });
 
-    const result = mergeChunkTransactions(txns);
+  it.each([undefined, 0, -1, NaN, Infinity, 1.5, Number.MAX_SAFE_INTEGER + 1])(
+    'rejects a mixed batch containing invalid line %s', sourceLine => {
+      expect(() => mergeChunkTransactions([first, { ...first, sourceLine }])).toThrow('valid sourceLine');
+    });
 
-    expect(result.transactions).toHaveLength(2);
-    expect(result.duplicatesRemoved).toBe(0);
+  it('retains the first reading on a tie and prefers scored readings over unscored ones', () => {
+    const later = { ...first, balance: 210 };
+    expect(mergeChunkTransactions([first, later]).transactions[0]).toBe(first);
+    expect(mergeChunkTransactions([{ ...first, confidence: undefined }, later]).transactions[0]).toBe(later);
   });
 
-  it('deduplicates identical transactions keeping higher confidence', () => {
-    const txA = makeTx({ date: '2024-01-15', description: 'Amazon', amount: 99.99, type: 'debit', confidence: 0.7 });
-    const txB = makeTx({ date: '2024-01-15', description: 'Amazon', amount: 99.99, type: 'debit', confidence: 0.95 });
-
-    const result = mergeChunkTransactions([txA, txB]);
-
-    expect(result.transactions).toHaveLength(1);
-    expect(result.duplicatesRemoved).toBe(1);
-    expect(result.transactions[0].confidence).toBe(0.95);
+  it('counts repeated reads and keeps original positions even when later readings win', () => {
+    const second = { ...first, sourceLine: 9, amount: 0 };
+    const third = { ...first, sourceLine: 10, type: 'credit' as const };
+    const better = { ...first, confidence: 0.99, originalCurrency: 'USD', originalAmount: 2 };
+    expect(mergeChunkTransactions([first, second, third, second, better, first])).toEqual({
+      transactions: [better, second, third], duplicatesRemoved: 3,
+    });
   });
 
-  it('keeps existing when confidences are equal', () => {
-    const txA = makeTx({ date: '2024-01-15', description: 'Amazon', amount: 99.99, type: 'debit', confidence: 0.8, balance: 100 });
-    const txB = makeTx({ date: '2024-01-15', description: 'Amazon', amount: 99.99, type: 'debit', confidence: 0.8, balance: 200 });
+  it.each([{ date: '2024-01-16' }, { amount: 49 }, { originalCurrency: 'USD' },
+    { originalAmount: 0 }, { originalAmount: 1 }, { description: 'Coffee Shop' }])(
+    'retains independently numbered rows with %o', change => {
+      const other = { ...first, sourceLine: 8, ...change };
+      expect(mergeChunkTransactions([first, other])).toEqual({ transactions: [first, other], duplicatesRemoved: 0 });
+    });
 
-    const result = mergeChunkTransactions([txA, txB]);
-
-    expect(result.transactions).toHaveLength(1);
-    expect(result.transactions[0].balance).toBe(100);
-  });
-
-  it('treats missing confidence as -1', () => {
-    const txA = makeTx({ date: '2024-01-15', description: 'Amazon', amount: 99.99, type: 'debit' });
-    const txB = makeTx({ date: '2024-01-15', description: 'Amazon', amount: 99.99, type: 'debit', confidence: 0.5 });
-
-    const result = mergeChunkTransactions([txA, txB]);
-
-    expect(result.transactions[0].confidence).toBe(0.5);
-  });
-
-  it('treats different dates as distinct', () => {
-    const txns = [
-      makeTx({ date: '2024-01-15', description: 'Coffee', amount: 5, type: 'debit' }),
-      makeTx({ date: '2024-01-16', description: 'Coffee', amount: 5, type: 'debit' }),
-    ];
-
-    expect(mergeChunkTransactions(txns).transactions).toHaveLength(2);
-  });
-
-  it('keeps both transactions when only the amount differs (distinct same-day transactions)', () => {
-    // Two genuinely distinct transactions: same date/type/description, different amount. The old
-    // pass-2 conflict resolution merged these into one (data loss). Exact-signature dedup treats
-    // different amounts as distinct and keeps both.
-    const txLow = makeTx({ date: '2024-01-15', description: 'Amazon', amount: 50, type: 'debit', confidence: 0.7 });
-    const txHigh = makeTx({ date: '2024-01-15', description: 'Amazon', amount: 75, type: 'debit', confidence: 0.95 });
-
-    const result = mergeChunkTransactions([txLow, txHigh]);
-
-    expect(result.transactions).toHaveLength(2);
-    expect(result.duplicatesRemoved).toBe(0);
-  });
-
-  it('normalizes description whitespace and case', () => {
-    const txA = makeTx({ date: '2024-01-15', description: 'AMAZON   MARKETPLACE', amount: 99.99, type: 'debit' });
-    const txB = makeTx({ date: '2024-01-15', description: 'amazon marketplace', amount: 99.99, type: 'debit' });
-
-    expect(mergeChunkTransactions([txA, txB]).duplicatesRemoved).toBe(1);
-  });
-
-  it('counts multiple duplicates correctly', () => {
-    const base = { date: '2024-01-15', description: 'Amazon', amount: 99.99, type: 'debit' as const };
-    const txns = [
-      makeTx({ ...base, confidence: 0.5 }),
-      makeTx({ ...base, confidence: 0.6 }),
-      makeTx({ ...base, confidence: 0.7 }),
-      makeTx({ ...base, confidence: 0.95 }),
-    ];
-
-    const result = mergeChunkTransactions(txns);
-
-    expect(result.transactions).toHaveLength(1);
-    expect(result.duplicatesRemoved).toBe(3);
-    expect(result.transactions[0].confidence).toBe(0.95);
-  });
-
-  it('treats different originalCurrency as distinct', () => {
-    const txA = makeTx({ date: '2024-01-15', description: 'Hotel', amount: 150, type: 'debit', originalCurrency: 'EUR', originalAmount: 140 });
-    const txB = makeTx({ date: '2024-01-15', description: 'Hotel', amount: 150, type: 'debit', originalCurrency: 'GBP', originalAmount: 140 });
-
-    expect(mergeChunkTransactions([txA, txB]).transactions).toHaveLength(2);
-  });
-
-  it('keeps both when amounts differ even with the same explicit originalCurrency', () => {
-    const txA = makeTx({ date: '2024-01-15', description: 'Hotel Paris', amount: 150, type: 'debit', originalCurrency: 'USD', originalAmount: 180, confidence: 0.6 });
-    const txB = makeTx({ date: '2024-01-15', description: 'Hotel Paris', amount: 175, type: 'debit', originalCurrency: 'USD', originalAmount: 210, confidence: 0.9 });
-
-    const result = mergeChunkTransactions([txA, txB]);
-    expect(result.transactions).toHaveLength(2);
-    expect(result.duplicatesRemoved).toBe(0);
-  });
-
-  it('keeps both when exact signatures differ only on originalAmount (0 vs missing)', () => {
-    // Exact signatures differ (originalAmount: '0' vs ''), so exact-signature dedup does NOT
-    // collapse them. They survive as two rows; the verification layer (deduplicateTransactions)
-    // then flags them as a potential duplicate because amount/date/description match — covered in
-    // mergeEngine.spec.ts. Chunk merge itself keeps both.
-    const txA = makeTx({ date: '2024-01-15', description: 'Hotel', amount: 150, type: 'debit', originalAmount: 0, confidence: 0.7 });
-    const txB = makeTx({ date: '2024-01-15', description: 'Hotel', amount: 150, type: 'debit', confidence: 0.9 });
-
-    const result = mergeChunkTransactions([txA, txB]);
-    expect(result.transactions).toHaveLength(2);
-    expect(result.duplicatesRemoved).toBe(0);
-  });
-
-  it('deduplicates transactions with same originalAmount', () => {
-    const txA = makeTx({ date: '2024-01-15', description: 'Hotel', amount: 150, type: 'debit', originalAmount: 140 });
-    const txB = makeTx({ date: '2024-01-15', description: 'Hotel', amount: 150, type: 'debit', originalAmount: 140, confidence: 0.9 });
-
-    const result = mergeChunkTransactions([txA, txB]);
-    expect(result.transactions).toHaveLength(1);
-    expect(result.duplicatesRemoved).toBe(1);
-    expect(result.transactions[0].confidence).toBe(0.9);
-  });
-
-  it('normalizes tabs in descriptions', () => {
-    const txA = makeTx({ date: '2024-01-15', description: 'AMAZON\t\tMARKETPLACE', amount: 99.99, type: 'debit' });
-    const txB = makeTx({ date: '2024-01-15', description: 'amazon marketplace', amount: 99.99, type: 'debit' });
-
-    expect(mergeChunkTransactions([txA, txB]).duplicatesRemoved).toBe(1);
-  });
-
-  it('normalizes non-breaking spaces in descriptions', () => {
-    const txA = makeTx({ date: '2024-01-15', description: 'AMAZON  MARKETPLACE', amount: 99.99, type: 'debit' });
-    const txB = makeTx({ date: '2024-01-15', description: 'amazon marketplace', amount: 99.99, type: 'debit' });
-
-    expect(mergeChunkTransactions([txA, txB]).duplicatesRemoved).toBe(1);
-  });
-
-  it('handles transactions with amount 0', () => {
-    const txA = makeTx({ date: '2024-01-15', description: 'Zero Txn', amount: 0, type: 'debit' });
-    const txB = makeTx({ date: '2024-01-15', description: 'Zero Txn', amount: 0, type: 'debit', confidence: 0.8 });
-
-    const result = mergeChunkTransactions([txA, txB]);
-    expect(result.transactions).toHaveLength(1);
-    expect(result.duplicatesRemoved).toBe(1);
-  });
-
-  it('handles transactions with undefined optional fields for signature matching', () => {
-    // Exercises the ?? '' and !== undefined branches in buildTransactionSignature
-    // and buildConflictKey by omitting optional fields
-    const txMinimal: ExtractedTransaction = {
-      date: '2024-01-15',
-      description: 'Test',
-      amount: 50,
-      type: 'debit',
-    };
-    // Second transaction with same core fields, one with confidence and one without
-    const txWithConf: ExtractedTransaction = {
-      date: '2024-01-15',
-      description: 'Test',
-      amount: 50,
-      type: 'debit',
-      confidence: 0.9,
-    };
-
-    const result = mergeChunkTransactions([txMinimal, txWithConf]);
-    expect(result.transactions).toHaveLength(1);
-    expect(result.duplicatesRemoved).toBe(1);
-    expect(result.transactions[0].confidence).toBe(0.9);
-  });
-
-  it('handles transactions with undefined date and type fields', () => {
-    // Exercises the ?? '' branches for date and type in buildTransactionSignature
-    const txA = {
-      date: undefined,
-      description: 'No Date',
-      amount: 100,
-      type: undefined,
-    } as unknown as ExtractedTransaction;
-    const txB = {
-      date: undefined,
-      description: 'No Date',
-      amount: 100,
-      type: undefined,
-      confidence: 0.8,
-    } as unknown as ExtractedTransaction;
-
-    const result = mergeChunkTransactions([txA, txB]);
-    expect(result.transactions).toHaveLength(1);
-    expect(result.duplicatesRemoved).toBe(1);
-  });
-
-  it('handles transactions with undefined description', () => {
-    // Exercises normalizeDescription with undefined input
-    const txA = {
-      date: '2024-01-15',
-      description: undefined,
-      amount: 50,
-      type: 'debit',
-    } as unknown as ExtractedTransaction;
-    const txB = {
-      date: '2024-01-15',
-      description: undefined,
-      amount: 50,
-      type: 'debit',
-      confidence: 0.9,
-    } as unknown as ExtractedTransaction;
-
-    const result = mergeChunkTransactions([txA, txB]);
-    expect(result.transactions).toHaveLength(1);
-    expect(result.duplicatesRemoved).toBe(1);
-  });
-
-  it('preserves insertion order for unique transactions', () => {
-    const txns = [
-      makeTx({ date: '2024-01-01', description: 'First', amount: 10, type: 'debit' }),
-      makeTx({ date: '2024-01-02', description: 'Second', amount: 20, type: 'debit' }),
-      makeTx({ date: '2024-01-03', description: 'Third', amount: 30, type: 'debit' }),
-    ];
-
-    const result = mergeChunkTransactions(txns);
-    const descs = result.transactions.map(t => t.description);
-    expect(descs).toEqual(['First', 'Second', 'Third']);
-  });
+  it.each([' coffee  SHOP ', 'Coffee	Shop', 'Coffee Shop'])(
+    'does not report a description conflict for spacing or case in %s', description => {
+      expect(getMergeConflictFields(first, { ...first, description })).toEqual([]);
+    });
 });
 
 describe('getDroppedTransactionCount', () => {
@@ -873,37 +687,6 @@ describe('mergeChunkTransactions — sourceLine collapse', () => {
     expect(merged.duplicatesRemoved).toBe(0);
   });
 
-  it('falls back to signature dedup for rows without a sourceLine', () => {
-    const a = makeTx({ date: '2024-01-15', description: 'AMAZON', amount: 99.99, type: 'debit', confidence: 0.9 });
-    const b = makeTx({ date: '2024-01-15', description: 'AMAZON', amount: 99.99, type: 'debit', confidence: 0.7 });
-    const merged = mergeChunkTransactions([a, b]);
-    expect(merged.transactions).toHaveLength(1);
-    expect(merged.duplicatesRemoved).toBe(1);
-  });
-
-  it('does not signature-dedup a numbered row against a numberless row', () => {
-    const a = makeTx({ date: '2024-01-15', description: 'AMAZON', amount: 99.99, type: 'debit', confidence: 0.9, sourceLine: 40 });
-    const b = makeTx({ date: '2024-01-15', description: 'AMAZON', amount: 99.99, type: 'debit', confidence: 0.7 });
-    const merged = mergeChunkTransactions([a, b]);
-    expect(merged.transactions).toHaveLength(2);
-  });
-
-  it('ignores a non-finite sourceLine (treats the row as numberless)', () => {
-    const a = makeTx({ date: '2024-01-15', description: 'AMAZON', amount: 99.99, type: 'debit', confidence: 0.9, sourceLine: Number.NaN });
-    const b = makeTx({ date: '2024-01-15', description: 'AMAZON', amount: 99.99, type: 'debit', confidence: 0.7 });
-    const merged = mergeChunkTransactions([a, b]);
-    expect(merged.transactions).toHaveLength(1); // signature fallback applies
-  });
-
-  it('preserves first-seen order when numbered and numberless rows are mixed', () => {
-    const first = makeTx({ date: '2024-01-01', description: 'First', amount: 10, type: 'debit', sourceLine: 10 });
-    const middle = makeTx({ date: '2024-01-02', description: 'Middle', amount: 20, type: 'debit' });
-    const last = makeTx({ date: '2024-01-03', description: 'Last', amount: 30, type: 'debit', sourceLine: 12 });
-
-    const merged = mergeChunkTransactions([first, middle, last]);
-
-    expect(merged.transactions.map((tx) => tx.description)).toEqual(['First', 'Middle', 'Last']);
-  });
 });
 
 describe('createTransactionChunkPlan — header injection reserve', () => {

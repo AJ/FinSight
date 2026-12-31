@@ -250,17 +250,10 @@ test('a dropped CSV reaches Review with exact rows and cancelling saves nothing'
   expect(await getTransactionsFromStorage(page, { allowMissing: true })).toEqual([]);
 });
 
-test('experimental source-only inventory identifies controlled omissions after a real PDF import', async ({ page }) => {
-  test.skip(process.env.NEXT_PUBLIC_PDF_TRANSACTION_INVENTORY_DIAGNOSTIC !== 'true',
-    'Requires an isolated development server built with the dedicated inventory diagnostic flag.');
+test('real PDF import preserves numbered bank postings without a second inventory pass', async ({ page }) => {
   test.setTimeout(360000);
   const sourceLines = new Map<number, string>();
-  const diagnosticLogs: string[] = [];
   let diagnosticRequests = 0;
-  page.on('console', message => {
-    const prefix = '[PDF transaction inventory diagnostic]';
-    if (message.text().startsWith(prefix)) diagnosticLogs.push(message.text().slice(prefix.length).trim());
-  });
   page.on('request', request => {
     if (!request.url().endsWith('/v1/chat/completions')) return;
     const body: unknown = request.postDataJSON();
@@ -287,27 +280,7 @@ test('experimental source-only inventory identifies controlled omissions after a
   expect(references.every(reference => typeof reference === 'number' && sourceLines.has(reference))).toBe(true);
   expect(new Set(references).size).toBe(3);
   expect(sourceLines.size).toBeGreaterThan(3);
-  expect(diagnosticRequests, JSON.stringify(diagnosticLogs)).toBe(1);
-  expect(diagnosticLogs).toHaveLength(1);
-  const report: unknown = JSON.parse(diagnosticLogs[0]);
-  expect(report).toMatchObject({ status: 'complete', inventoryCount: 3, extractedCount: 3,
-    requests: 1, inventoryOnlyStartLines: [], extractionOnlyStartLines: [] });
-  if (!report || typeof report !== 'object' || !('inventoryStartLines' in report) || !Array.isArray(report.inventoryStartLines)) throw new Error('Invalid diagnostic report');
-  const starts: unknown[] = report.inventoryStartLines;
-  expect(starts.every(reference => typeof reference === 'number' && Number.isSafeInteger(reference) && sourceLines.has(reference))).toBe(true);
-  expect(new Set(starts).size).toBe(starts.length);
-  expect([...starts].sort()).toEqual([...references].sort());
-  // Compare the same independent inventory with complete and deliberately incomplete lists.
-  expect(starts.filter(reference => !references.includes(Number(reference)))).toEqual([]);
-  for (const removed of references) {
-    const remaining = references.filter(reference => reference !== removed);
-    expect(starts.filter(reference => !remaining.includes(Number(reference)))).toEqual([removed]);
-  }
-  const wrongReferences = references.map(() => 999);
-  expect(starts.filter(reference => !wrongReferences.includes(Number(reference)))).toHaveLength(3);
-  console.log('Inventory experiment', { sourceLines: sourceLines.size, transactions: starts.length,
-    report, wrongReferenceFalseGaps: 3,
-    limitation: 'A reference difference alone cannot distinguish an omission from an incorrect extracted reference.' });
+  expect(diagnosticRequests).toBe(0);
 });
 
 test('real PDF import retains an ambiguous date and offers a soft Review advisory', async ({ page }) => {
@@ -402,8 +375,7 @@ test('real LM Studio bank auto-detection retains every known row and its wrapped
     expect(retry.cap).toBeGreaterThan(0);
   }
   if (process.env.PDF_COMPACT_RETRY_PROBE === 'true') {
-    const variant = process.env.NEXT_PUBLIC_PDF_BASELINE_CHUNKER === 'true' ? 'baseline' : 'sequential';
-    expect(plannerLogs.some(log => log.includes(variant) && !log.includes('unknown context capacity')), plannerLogs.join('\n')).toBe(true);
+    expect(plannerLogs.some(log => log.includes('sequential') && !log.includes('unknown context capacity')), plannerLogs.join('\n')).toBe(true);
   }
   const session = await getReviewSession(page);
   expect(session).not.toBeNull();
