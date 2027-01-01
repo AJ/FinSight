@@ -9,7 +9,7 @@ import type { StatementExtractionData } from '@/lib/parsers/extractionResult';
 import type { CCSummary, BankSummary } from '@/lib/parsers/extractSummary';
 import type { TransactionsOutput } from '@/lib/parsers/extractTransactions';
 import type { RewardsOutput } from '@/lib/parsers/extractRewards';
-import { debugLog } from '@/lib/utils/debug';
+import { debugLog, sensitiveLoggingEnabled } from '@/lib/utils/debug';
 import { checkExtractedTransactionFields } from '@/lib/validation/extractedTransactionFields';
 import { validateCCSummary, validateRewardsOutput } from './validationEngine';
 import { rewardCollectionSignature } from '@/lib/creditCard/rewardDetails';
@@ -54,11 +54,15 @@ function deduplicateTransactions(transactions: ExtractedTransaction[]): {
 
   if (potentialDuplicates.length > 0) {
     debugLog({ file: 'lib/verification/mergeEngine.ts', method: 'deduplicateTransactions' }, 'mergeEngine', `Found ${potentialDuplicates.length} potential duplicate(s) (keeping all transactions)`);
-    debugLog({ file: 'lib/verification/mergeEngine.ts', method: 'deduplicateTransactions', sensitive: true }, 'mergeEngine: potential duplicates', potentialDuplicates.map(({ tx, matchedWith }) => ({
-      transaction: tx,
-      matchedWith,
-      similarity: compareTwoStrings(tx.description.toLowerCase(), matchedWith.description.toLowerCase()),
-    })));
+    // Only the detailed report needs a second similarity calculation for each match.
+    if (sensitiveLoggingEnabled()) {
+      debugLog({ file: 'lib/verification/mergeEngine.ts', method: 'deduplicateTransactions', sensitive: true },
+        'mergeEngine: potential duplicates', potentialDuplicates.map(({ tx, matchedWith }) => ({
+          transaction: tx,
+          matchedWith,
+          similarity: compareTwoStrings(tx.description.toLowerCase(), matchedWith.description.toLowerCase()),
+        })));
+    }
   }
 
   return { deduped: result, duplicatesRemoved: 0, potentialDuplicates };

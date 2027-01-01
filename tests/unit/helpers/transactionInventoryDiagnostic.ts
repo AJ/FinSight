@@ -1,5 +1,5 @@
 
-import { debugInfo, debugSensitive } from '@/lib/utils/debug';
+import { debugSensitive } from '@/lib/utils/debug';
 import { isLLMError } from '@/lib/llm/types';
 import { getClient } from '@/lib/llm';
 import type { JSONSchema, LLMRuntimeConfig } from '@/lib/llm/types';
@@ -52,7 +52,8 @@ export async function runTransactionInventoryDiagnostic(input: {
   input.signal?.throwIfAborted();
   const started = Date.now();
   let requests = 0;
-  const log = (details: Record<string, unknown>) => debugInfo({ file: 'tests/unit/helpers/transactionInventoryDiagnostic.ts', method: 'runTransactionInventoryDiagnostic' }, 'PDF transaction inventory diagnostic',
+  const log = (details: Record<string, unknown>) => console.info(
+    '[tests/unit/helpers/transactionInventoryDiagnostic.ts:runTransactionInventoryDiagnostic]', 'PDF transaction inventory diagnostic',
     JSON.stringify({ runId: input.runId, ...details, requests, elapsedMilliseconds: Date.now() - started }));
   try {
     const lines = input.source.split('\n');

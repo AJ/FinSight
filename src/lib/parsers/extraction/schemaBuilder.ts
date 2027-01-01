@@ -37,7 +37,8 @@ export function buildColumnSchemas(
     // means data items bridge a named-column gap — never silently patched.
     if (detection.twoHeaderCollision) {
       onCollision?.();
-      debugLog('schema_builder', `Region ${ri}: two header items in one stack group — data bridges a named-column gap`);
+      debugLog({ file: 'lib/parsers/extraction/schemaBuilder.ts', method: 'buildColumnSchemas' },
+        'Data spans two named columns, grouping their headers together', { regionIndex: ri });
     }
 
     // Repeated headers identify roles, not physical coordinates. Keep this

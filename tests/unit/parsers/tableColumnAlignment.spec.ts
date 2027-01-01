@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { alignTableColumns } from '@/lib/parsers/tableColumnAlignment';
 import { formatCreditCardTransactionInput } from '@/lib/parsers/lineNumbering';
 import type { StatementTableInfo } from '@/lib/parsers/extraction/extractionTypes';
@@ -19,6 +19,30 @@ const source = rows.map(row => row.join('||')).join('\n');
 const tables = [table(0, first, [1]), table(2, second, [3])];
 
 describe('alignTableColumns', () => {
+  it('reports alignment and skipped tables in detailed production logs without printing purchases', () => {
+    vi.stubEnv('NODE_ENV', 'production');
+    vi.stubEnv('DEBUG_LOGGING', 'false');
+    vi.stubEnv('SENSITIVE_DEBUG_LOGGING', 'true');
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const origin = '[lib/parsers/tableColumnAlignment.ts:alignTableColumns]';
+      alignTableColumns(source, tables);
+      expect(log).toHaveBeenCalledWith(origin, 'Aligned repeated table headers',
+        { headerLineIndexes: [0, 2], sharedGaps: expect.any(Array) });
+      const overlap = structuredClone(tables);
+      overlap[1].dataRowLineIndexes.push(1);
+      expect(alignTableColumns(source, overlap)).toBe(source);
+      expect(warn).toHaveBeenCalledWith(origin, 'Retained original columns: inconsistent table metadata',
+        { headerLineIndexes: [0, 2] });
+      expect(JSON.stringify([log.mock.calls, warn.mock.calls])).not.toContain('SwiggyBengaluru');
+    } finally {
+      vi.unstubAllEnvs();
+      log.mockRestore();
+      warn.mockRestore();
+    }
+  });
+
   it('pads the first layout without changing the second or losing credit signs', () => {
     const aligned = alignTableColumns(source, tables).split('\n').map(line => line.split('||'));
     expect(aligned).toEqual([

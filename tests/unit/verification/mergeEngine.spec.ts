@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { mergeOutputs, validateCCCrossSection, validateBankCrossSection } from '@/lib/verification/mergeEngine';
 import { mergeChunkTransactions } from '@/lib/parsers/transactionChunking';
 import type { BankSummary, CCSummary } from '@/lib/parsers/extractSummary';
@@ -170,6 +170,37 @@ describe('mergeOutputs — credit card statement', () => {
 });
 
 describe('mergeOutputs — deduplication', () => {
+  it('does not read duplicate descriptions a second time for disabled diagnostics', () => {
+    vi.stubEnv('DEBUG_LOGGING', 'false');
+    vi.stubEnv('SENSITIVE_DEBUG_LOGGING', 'false');
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      const run = (description: string) => {
+        let reads = 0;
+        const row = { ...makeTxn({ amount: 25 }), get description() { reads++; return description; } };
+        const other = makeTxn({ amount: 25, date: row.date, description: 'City Cafe' });
+        const result = mergeOutputs('bank', null, { transactions: [row, other] }, null, []);
+        return { result, reads };
+      };
+      const baseline = run('Rail Company');
+      const duplicate = run('City Cafe');
+      expect(duplicate.reads).toBe(baseline.reads);
+      expect(duplicate.result.transactions).toHaveLength(2);
+      expect(duplicate.result.meta.warnings).toContainEqual(expect.stringContaining('1 potential duplicate'));
+      expect(JSON.stringify(log.mock.calls)).not.toContain('City Cafe');
+      vi.stubEnv('SENSITIVE_DEBUG_LOGGING', 'true');
+      const detailed = run('City Cafe');
+      expect(detailed.result.meta.warnings).toEqual(duplicate.result.meta.warnings);
+      expect(log).toHaveBeenCalledWith('[lib/verification/mergeEngine.ts:deduplicateTransactions]',
+        'mergeEngine: potential duplicates', [expect.objectContaining({ similarity: 1,
+          transaction: expect.objectContaining({ description: 'City Cafe' }),
+          matchedWith: expect.objectContaining({ description: 'City Cafe' }) })]);
+    } finally {
+      log.mockRestore();
+      vi.unstubAllEnvs();
+    }
+  });
+
   it('flags potential duplicates but keeps all transactions', () => {
     const transactions = [
       makeTxn({ description: 'AMAZON IN', amount: 1299, type: 'debit' }),

@@ -3,6 +3,10 @@ import type { NextConfig } from "next";
 const isProduction = process.env.NODE_ENV === "production";
 
 const nextConfig: NextConfig = {
+  // The browser logger needs this build-time boolean without the NEXT_PUBLIC_ name.
+  env: {
+    SENSITIVE_DEBUG_LOGGING: process.env.SENSITIVE_DEBUG_LOGGING === 'true' ? 'true' : 'false',
+  },
   turbopack: {
     root: __dirname,
   },

@@ -39,14 +39,15 @@ export function alignTableColumns(text: string, tables: StatementTableInfo[]): s
   const lines = text.split('\n');
   const ownership = new Map<number, number>();
   const groups = new Map<string, StatementTableInfo[]>();
-  debugLog('cc_column_alignment', 'Input metadata', { tableCount: tables.length });
+  const origin = { file: 'lib/parsers/tableColumnAlignment.ts', method: 'alignTableColumns' };
+  debugLog(origin, 'Checking table layouts', { tableCount: tables.length });
   for (const table of tables) {
     for (const index of [table.headerLineIndex, ...table.dataRowLineIndexes]) {
       ownership.set(index, (ownership.get(index) ?? 0) + 1);
     }
     const { names } = headerLayout(table.columns.map(column => column.headerText));
     if (names.length === 0 || new Set(names).size !== names.length) {
-      debugLog('cc_column_alignment', 'Skipped unnamed or ambiguous header', { headerLineIndex: table.headerLineIndex });
+      debugLog(origin, 'Skipped unnamed or ambiguous header', { headerLineIndex: table.headerLineIndex });
       continue;
     }
     const key = JSON.stringify(names);
@@ -54,13 +55,13 @@ export function alignTableColumns(text: string, tables: StatementTableInfo[]): s
   }
   for (const group of groups.values()) {
     if (group.length < 2) {
-      debugLog('cc_column_alignment', 'No matching repeated header', { headerLineIndex: group[0].headerLineIndex });
+      debugLog(origin, 'No matching repeated header', { headerLineIndex: group[0].headerLineIndex });
       continue;
     }
     // A mismatched header or overlapping ownership makes the whole family unsafe
     // to align. Retain its original representation rather than guess cell roles.
     if (!group.every(table => validTable(table, lines, ownership))) {
-      debugWarn('cc_column_alignment', 'Retained original columns: inconsistent table metadata',
+      debugWarn(origin, 'Retained original columns: inconsistent table metadata',
         { headerLineIndexes: group.map(table => table.headerLineIndex) });
       continue;
     }
@@ -74,7 +75,7 @@ export function alignTableColumns(text: string, tables: StatementTableInfo[]): s
     });
     const sharedGaps = layouts[0].gaps.map((_, gap) =>
       Math.max(...layouts.map(layout => layout.gaps[gap])));
-    debugLog('cc_column_alignment', {
+    debugLog(origin, 'Aligned repeated table headers', {
       headerLineIndexes: group.map(table => table.headerLineIndex), sharedGaps,
     });
     for (const { indexes, gaps } of layouts) {

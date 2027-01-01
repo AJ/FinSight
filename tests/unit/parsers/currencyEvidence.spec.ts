@@ -1,7 +1,11 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { logCurrencyEvidence } from '@/lib/parsers/currencyEvidence';
-const output = vi.spyOn(console, 'log');
-afterEach(() => { vi.unstubAllEnvs(); vi.clearAllMocks(); });
+beforeEach(() => {
+  vi.stubEnv('DEBUG_LOGGING', 'false');
+  vi.stubEnv('SENSITIVE_DEBUG_LOGGING', 'false');
+  vi.spyOn(console, 'log').mockImplementation(() => {});
+});
+afterEach(() => { vi.unstubAllEnvs(); vi.restoreAllMocks(); });
 
 describe('currency diagnostic snapshots', () => {
   it('captures independent scalar fields with correlation, without mutable references or descriptions', () => {
@@ -10,6 +14,7 @@ describe('currency diagnostic snapshots', () => {
       originalCurrency: { code: 'USD' }, originalAmount: 9.65, isInternational: true,
       description: 'Private merchant', cardHolder: 'Private name' };
     logCurrencyEvidence('canonical transactions', [row], { runId: 'run-a' });
+    const output = vi.mocked(console.log);
     row.originalAmount = 852.58;
     expect(output).toHaveBeenCalledOnce();
     const [origin, label, encoded] = output.mock.calls[0];
@@ -24,20 +29,20 @@ describe('currency diagnostic snapshots', () => {
   it('distinguishes missing, explicit null and zero in raw extraction', () => {
     vi.stubEnv('DEBUG_LOGGING', 'true');
     logCurrencyEvidence('parsed', [{ localCurrency: 'INR', originalAmount: null }, { originalAmount: 0 }], { runId: 'run-a', chunk: 2, attempt: 3 });
-    const encoded = output.mock.calls[0][2];
+    const encoded = vi.mocked(console.log).mock.calls[0][2];
     expect(JSON.parse(String(encoded))).toMatchObject({ chunk: 2, attempt: 3, rows: [
       { billedCurrency: 'INR', originalCurrency: '<missing>', originalAmount: null },
       { billedCurrency: '<missing>', originalCurrency: '<missing>', originalAmount: 0 },
     ] });
   });
 
-  it('does not inspect rows or log in production unless explicitly enabled', () => {
+  it.each(['DEBUG_LOGGING', 'SENSITIVE_DEBUG_LOGGING'])('only reads currency details after enabling %s', flag => {
     vi.stubEnv('NODE_ENV', 'production');
-    vi.stubEnv('DEBUG_LOGGING', 'false');
+    const output = vi.mocked(console.log);
     const row = { get amount() { throw new Error('Must not inspect'); } };
     expect(() => logCurrencyEvidence('ledger accepted', [row])).not.toThrow();
     expect(output).not.toHaveBeenCalled();
-    vi.stubEnv('DEBUG_LOGGING', 'true');
+    vi.stubEnv(flag, 'true');
     logCurrencyEvidence('ledger accepted', [{ amount: 10 }]);
     expect(output).toHaveBeenCalledOnce();
   });

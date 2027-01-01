@@ -1,132 +1,71 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { debugError, debugLog, debugSensitive, debugWarn, sensitiveLoggingEnabled } from '@/lib/utils/debug';
 
-describe('debug', () => {
-  let debugLog: typeof import('@/lib/utils/debug').debugLog;
-  let debugError: typeof import('@/lib/utils/debug').debugError;
+const origin = { file: 'lib/example.ts', method: 'extract' };
+const prefix = '[lib/example.ts:extract]';
+const sensitive = { ...origin, sensitive: true };
+const payload = { merchant: 'Private merchant', amount: 900 };
 
-  beforeEach(async () => {
-    vi.restoreAllMocks();
-    vi.spyOn(console, 'log').mockImplementation(() => {});
-    vi.spyOn(console, 'error').mockImplementation(() => {});
+beforeEach(() => {
+  vi.stubEnv('DEBUG_LOGGING', undefined);
+  vi.stubEnv('SENSITIVE_DEBUG_LOGGING', undefined);
+  vi.spyOn(console, 'log').mockImplementation(() => {});
+  vi.spyOn(console, 'warn').mockImplementation(() => {});
+  vi.spyOn(console, 'error').mockImplementation(() => {});
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllEnvs();
+});
+
+describe.each(['development', 'production'] as const)('%s logging', mode => {
+  it.each([
+    { server: undefined, detailed: undefined, enabled: false },
+    { server: 'false', detailed: 'false', enabled: false },
+    { server: 'true', detailed: 'false', enabled: true },
+    { server: 'false', detailed: 'true', enabled: true },
+    { server: 'true', detailed: 'true', enabled: true },
+  ])('server=$server, detailed=$detailed', ({ server, detailed, enabled }) => {
+    vi.stubEnv('NODE_ENV', mode);
+    vi.stubEnv('DEBUG_LOGGING', server);
+    vi.stubEnv('SENSITIVE_DEBUG_LOGGING', detailed);
+    expect(sensitiveLoggingEnabled()).toBe(enabled);
+    const error = new Error('retry limit');
+    debugLog(origin, 'started', { attempt: 1 });
+    debugWarn(origin, 'retry', error);
+    debugError(origin, 'failed', error);
+    debugSensitive(origin, 'model reply', payload);
+    debugLog(sensitive, 'statement', payload);
+    debugWarn(sensitive, 'invalid amount', payload);
+    debugError(sensitive, 'invalid reply', payload);
+
+    const routine = mode === 'development' || enabled;
+    expect(vi.mocked(console.log).mock.calls).toEqual([
+      ...(routine ? [[prefix, 'started', { attempt: 1 }]] : []),
+      ...(enabled ? [[prefix, 'model reply', payload], [prefix, 'statement', payload]] : []),
+    ]);
+    expect(vi.mocked(console.warn).mock.calls).toEqual([
+      ...(routine ? [[prefix, 'retry', error]] : []),
+      ...(enabled ? [[prefix, 'invalid amount', payload]] : []),
+    ]);
+    expect(vi.mocked(console.error).mock.calls).toEqual([
+      [prefix, 'failed', error],
+      enabled ? [prefix, 'invalid reply', payload] : [prefix, 'Error details withheld; sensitive logging is disabled.'],
+    ]);
   });
 
-  afterEach(() => {
-    vi.restoreAllMocks();
-    vi.unstubAllEnvs();
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- globalThis extension for test
-    delete (globalThis as any).__DEBUG_LOGGING__;
-  });
-
-  it('debugLog outputs in development mode', async () => {
-    vi.stubEnv('NODE_ENV', 'development');
-    vi.resetModules();
-    const mod = await import('@/lib/utils/debug');
-    debugLog = mod.debugLog;
-    debugLog('test', 'message');
-    expect(console.log).toHaveBeenCalled();
-  });
-
-  it('debugLog suppressed in production', async () => {
-    vi.stubEnv('NODE_ENV', 'production');
-    delete process.env.DEBUG_LOGGING;
-    vi.resetModules();
-    const mod = await import('@/lib/utils/debug');
-    debugLog = mod.debugLog;
-    debugLog('test', 'message');
+  it.each([null, 'old stage', { file: 'x', sensitive: true }, { method: 'x', sensitive: true },
+    { ...sensitive, method: ' ' }, { ...sensitive, file: 42 }, { ...origin, sensitive: 'true' }])
+  ('withholds all arguments from a malformed caller (%j)', invalid => {
+    vi.stubEnv('NODE_ENV', mode);
+    // Simulate an untyped caller without bypassing the typed interface in application code.
+    for (const log of [debugLog, debugWarn, debugError, debugSensitive]) {
+      Reflect.apply(log, undefined, [invalid, 'private event', payload]);
+    }
     expect(console.log).not.toHaveBeenCalled();
-  });
-
-  it('debugLog forced with DEBUG_LOGGING', async () => {
-    vi.stubEnv('NODE_ENV', 'production');
-    vi.stubEnv('DEBUG_LOGGING', 'true');
-    vi.resetModules();
-    const mod = await import('@/lib/utils/debug');
-    debugLog = mod.debugLog;
-    debugLog('test', 'message');
-    expect(console.log).toHaveBeenCalled();
-  });
-
-  it('debugError outputs in all modes', async () => {
-    const mod = await import('@/lib/utils/debug');
-    debugError = mod.debugError;
-    debugError('test', 'error message');
-    expect(console.error).toHaveBeenCalled();
-  });
-
-  it('debugWarn outputs in development mode', async () => {
-    vi.stubEnv('NODE_ENV', 'development');
-    vi.resetModules();
-    vi.spyOn(console, 'warn').mockImplementation(() => {});
-    const mod = await import('@/lib/utils/debug');
-    mod.debugWarn('stage', 'warning message');
-    expect(console.warn).toHaveBeenCalledWith('[stage]', 'warning message');
-  });
-
-  it('debugWarn suppressed in production without DEBUG_LOGGING', async () => {
-    vi.stubEnv('NODE_ENV', 'production');
-    delete process.env.DEBUG_LOGGING;
-    vi.resetModules();
-    vi.spyOn(console, 'warn').mockImplementation(() => {});
-    const mod = await import('@/lib/utils/debug');
-    mod.debugWarn('stage', 'warning message');
     expect(console.warn).not.toHaveBeenCalled();
-  });
-
-  it('debugSensitive outputs only with DEBUG_LOGGING=true', async () => {
-    vi.stubEnv('DEBUG_LOGGING', 'true');
-    vi.resetModules();
-    vi.spyOn(console, 'log').mockImplementation(() => {});
-    const mod = await import('@/lib/utils/debug');
-    mod.debugSensitive('prompt', 'sensitive data');
-    expect(console.log).toHaveBeenCalledWith('[prompt]', 'sensitive data');
-  });
-
-  it('debugSensitive suppressed without DEBUG_LOGGING', async () => {
-    delete process.env.DEBUG_LOGGING;
-    vi.resetModules();
-    vi.spyOn(console, 'log').mockImplementation(() => {});
-    const mod = await import('@/lib/utils/debug');
-    mod.debugSensitive('prompt', 'sensitive data');
-    expect(console.log).not.toHaveBeenCalled();
-  });
-
-  it('debugLog formats with [stage] prefix', async () => {
-    vi.stubEnv('NODE_ENV', 'development');
-    vi.resetModules();
-    const mod = await import('@/lib/utils/debug');
-    mod.debugLog('pipeline', 'step completed', { count: 5 });
-    expect(console.log).toHaveBeenCalledWith('[pipeline]', 'step completed', { count: 5 });
-  });
-
-  it('debugLog passes non-string first arg through without prefix', async () => {
-    vi.stubEnv('NODE_ENV', 'development');
-    vi.resetModules();
-    const mod = await import('@/lib/utils/debug');
-    const err = new Error('raw error');
-    mod.debugLog(err, 'context');
-    expect(console.log).toHaveBeenCalledWith(err, 'context');
-  });
-
-  it('debugError formats with [stage] prefix', async () => {
-    const mod = await import('@/lib/utils/debug');
-    mod.debugError('parser', 'parse failed', { row: 10 });
-    expect(console.error).toHaveBeenCalledWith('[parser]', 'parse failed', { row: 10 });
-  });
-
-  it('debugError passes non-string first arg through without prefix', async () => {
-    const mod = await import('@/lib/utils/debug');
-    const err = new Error('raw error');
-    mod.debugError(err);
-    expect(console.error).toHaveBeenCalledWith(err);
-  });
-
-  it('debugWarn passes non-string first arg through without prefix', async () => {
-    vi.stubEnv('NODE_ENV', 'development');
-    vi.resetModules();
-    vi.spyOn(console, 'warn').mockImplementation(() => {});
-    const mod = await import('@/lib/utils/debug');
-    const err = new Error('raw warning');
-    mod.debugWarn(err, 'extra');
-    expect(console.warn).toHaveBeenCalledWith(err, 'extra');
+    expect(vi.mocked(console.error).mock.calls).toEqual(
+      Array(4).fill(['Invalid logging origin. Event details withheld.']));
   });
 });
