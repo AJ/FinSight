@@ -49,19 +49,25 @@ describe('PDF omission recovery with identified columns', () => {
 });
 
 describe('PDF extraction and omission recovery use the same statement dates', () => {
-  it.each(['2025-11-03', '2025-03-11'])('checks a retry returning %s against a month-first statement', async date => {
-    const rawText = '11 03 2025 Second merchant 200.00';
-    const statement = '11 20 2025 First merchant 100.00\n' + rawText;
-    const first = { ...row, date: '2025-11-20', sourceDateText: '11 20 2025' };
+  it.each([
+    ['11 20 2025', '11 03 2025', '2025-11-03', 0],
+    ['11 20 2025', '11 03 2025', '2025-03-11', 1],
+    ['11.20.2025', '11.03.2025', '2025-11-03', 0],
+    ['11.20.2025', '11.03.2025', '2025-03-11', 1],
+  ] as const)('uses %s to check recovery of %s returned as %s', async (anchor, printed, date, remaining) => {
+    const rawText = printed + ' Second merchant 200.00';
+    const statement = anchor + ' First merchant 100.00\n' + rawText;
+    const first = { ...row, date: '2025-11-20', sourceDateText: anchor };
     fetchMock.mockResolvedValueOnce(response(summary('bank')))
       .mockResolvedValueOnce(response({ transactions: [{ ...first, type: 'invalid' }],
         _debug: { droppedTransactions: [{ ...drop, rawText }] } }))
-      .mockResolvedValueOnce(response({ transactions: [first, { ...second, date, sourceDateText: '11 03 2025' }] }));
+      .mockResolvedValueOnce(response({ transactions: [first, { ...second, date, sourceDateText: printed }] }));
     const result = await processStatement(statement, { ...options, statementType: 'bank' });
     expect(result.success).toBe(true);
-    expect(result.data?.dateOrderEvidence).toMatchObject({ kind: 'determined', order: 'MDY' });
+    const evidence = result.data?.dateOrderEvidence;
+    expect(anchor.includes('.') ? evidence?.dotted : evidence).toMatchObject({ kind: 'determined', order: 'MDY' });
     expect(result.data?.transactions).toHaveLength(2);
-    expect(failures(result)).toHaveLength(date === '2025-11-03' ? 0 : 1);
+    expect(failures(result)).toHaveLength(remaining);
   });
 });
 

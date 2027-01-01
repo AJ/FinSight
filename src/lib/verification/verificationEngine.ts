@@ -1,4 +1,4 @@
-import { extractAllDatesFromText, identifyStatementDateOrder, isDateInterpretationUncertain, type StatementDateOrderEvidence } from '@/lib/parsers/dateParser';
+import { contradictsBothDateReadings, extractAllDatesFromText, identifyStatementDateOrder, isDateInterpretationUncertain, type StatementDateOrderEvidence } from '@/lib/parsers/dateParser';
 import { Transaction } from '@/models/Transaction';
 import { SourceType } from '@/models/SourceType';
 import { debugLog } from '@/lib/utils/debug';
@@ -39,7 +39,7 @@ export interface VerifiedTransaction extends Transaction {
     descriptionUnconfirmed?: boolean
     amountMatched: boolean
     dateMatched: boolean
-    dateCheck?: 'inconclusive' | 'unconfirmed' | 'not_rechecked'
+    dateCheck?: 'inconclusive' | 'unconfirmed' | 'not_rechecked' | 'mismatch'
     descriptionMatched: boolean
     contextMatched: boolean
     typeMatched: boolean
@@ -169,9 +169,10 @@ export function verifyStatement(
     const dateUncertain = dateOrderEvidence || tx.sourceDateText
       ? isDateInterpretationUncertain(tx.sourceDateText, order)
       : [...tx.reviewReasons, ...tx.dismissedReviewReasons].includes('date_interpretation_uncertain');
-    if (dateUncertain) {
+    const mismatch = contradictsBothDateReadings(tx.sourceDateText, tx.date);
+    if (mismatch || dateUncertain) {
       result = makeVerifiedTransaction(tx, Math.max(0, result.confidence - (result.verification.dateMatched ? 23 : 0)), result.evidenceAnchor,
-        { ...result.verification, dateMatched: false, dateCheck: 'inconclusive' });
+        { ...result.verification, dateMatched: false, dateCheck: mismatch ? 'mismatch' : 'inconclusive' });
     } else if (!result.verification.dateMatched &&
         (result.verification.contextMatched || !result.verification.descriptionUnconfirmed)) {
       result.verification.dateCheck = 'unconfirmed';

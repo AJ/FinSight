@@ -72,7 +72,7 @@ function ReviewTransactionRowInner({
     >
       {/* Date */}
       <TableCell className={cn('font-mono text-center', transaction.reviewReasons.some(
-        reason => reason === 'date_interpretation_uncertain' || reason === 'date_unchecked',
+        reason => reason === 'date_interpretation_uncertain' || reason === 'date_unchecked' || reason === 'date_mismatch',
       ) && 'text-amber-600 dark:text-amber-400')}>
         {formatDate(transaction.date)}
       </TableCell>

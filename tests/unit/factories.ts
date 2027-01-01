@@ -86,15 +86,16 @@ export function makeTransaction(input: MakeTransactionInput = {}): Transaction {
     input.sourceType ?? SourceType.Bank,
   );
 
-  // D1: fromExtracted no longer assigns a subtype (the classification pass owns it; fixtures
-  // here model POST-classification transactions). Assign the subtype the test passed, else the
-  // direction default. llmConfidence follows the pre-D1 convention: the extracted confidence
-  // when a subtype was supplied (undefined if the test gave none — matching fromExtracted),
-  // 0 when the subtype is a direction default (the inferred signal).
+  // Explicit subtype inputs model confirmed, post-classification rows; omitted
+  // inputs retain the producer's inferred placeholder. Preserve extraction confidence.
   const subType = input.transactionSubType ?? defaultSubtype(txn.type).transactionSubType;
   Object.defineProperty(txn, 'transactionSubType', { value: subType, writable: true });
-  const llmConfidence = input.transactionSubType ? input.confidence : 0;
+  const llmConfidence = input.confidence;
   Object.defineProperty(txn, 'llmConfidence', { value: llmConfidence, writable: true });
+  // This factory models post-classification rows when an explicit subtype is supplied.
+  Object.defineProperty(txn, 'reviewReasons', {
+    value: input.transactionSubType ? [] : ['subtype_inferred'], writable: true,
+  });
 
   // Override id (readonly, but fromExtracted always generates uuid —
   // tests often need deterministic IDs for assertions)

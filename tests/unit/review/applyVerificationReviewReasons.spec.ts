@@ -87,6 +87,18 @@ describe('applyVerificationReviewReasons (collect-all, spec §6.4)', () => {
       .toContain('date_interpretation_uncertain');
   });
 
+  it('checks both readings without a summary report and preserves dismissal', () => {
+    const row = makeTransaction({ date: '2025-01-02', sourceLine: 1, transactionSubType: 'purchase' })
+      .cloneWith({ category: 'groceries', sourceDateText: '04.07.2025' });
+    const source = { format: 'pdf' as const, dateOrderEvidence: identifyStatementDateOrder('04.07.2025') };
+    const [flagged] = applyVerificationReviewReasons([row], undefined, source);
+    expect(flagged.reviewReasons).toContain('date_mismatch');
+    expect(flagged.reviewReasons).not.toContain('date_interpretation_uncertain');
+    const dismissed = buildReviewFlagChange(flagged, true, 'import');
+    expect(dismissed.dismissedReviewReasons).toContain('date_mismatch');
+    expect(applyVerificationReviewReasons([dismissed], undefined, source)[0]).toBe(dismissed);
+  });
+
   it('flags fingerprint_collision for duplicates', () => {
     const dup = makeTransaction({ id: 't1', transactionSubType: 'purchase' });
     const out = applyVerificationReviewReasons([dup], baseReport({ duplicates: [dup] }));

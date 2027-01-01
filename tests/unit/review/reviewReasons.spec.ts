@@ -34,6 +34,7 @@ describe('review-reason severity table (spec §6)', () => {
       'amount_unconfirmed',
       'classification_unresolved',
       'date_interpretation_uncertain',
+      'date_mismatch',
       'date_unchecked',
       'description_unconfirmed',
       'fingerprint_collision',
@@ -48,10 +49,7 @@ describe('review-reason severity table (spec §6)', () => {
     ]);
   });
 
-  // Amended 2026-07-10 (spec §6.1/§6.2): subtype_inferred moved advisory→hard (A1);
-  // fingerprint_collision moved hard→advisory, provisional (A2). The hard set is the
-  // 6 user-actionable reasons; advisories are the 3 that flag but do not block.
-  it('hard set is the 5 user-actionable reasons (amended 2026-07-10)', () => {
+  it('blocks only reasons requiring a correction before saving', () => {
     expect(HARD_REASONS).toEqual(new Set([
       'classification_unresolved',
       'missing_or_invalid_field',
@@ -145,6 +143,7 @@ describe('review-reason list helpers (spec §6.4)', () => {
     expect([...DISPLAY_ORDER].sort()).toEqual(Object.keys(REVIEW_REASONS).sort());
     expect(isBlocking('date_interpretation_uncertain')).toBe(false);
     expect(isBlocking('date_unchecked')).toBe(false);
+    expect(isBlocking('date_mismatch')).toBe(false);
     expect(isBlocking('possible_direction_mismatch')).toBe(false);
     const firstAdvisory = DISPLAY_ORDER.findIndex((r) => !HARD_REASONS.has(r));
     // Every hard reason precedes the first advisory in the spec's order.

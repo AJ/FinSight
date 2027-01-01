@@ -61,19 +61,14 @@ const DATE_PATTERNS: DatePattern[] = [
     regex: /^([A-Za-z]{3,9})[-/. \t]+(\d{1,2})(?:st|nd|rd|th)?[-/. \t,]+(\d{4}|\d{2})$/i,
     extract: m => ({ month: MONTH_MAP[m[1].toLowerCase()], day: +m[2], year: expandYear(m[3]) }),
   },
-  {
-    regex: NUMERIC_DAY_MONTH_PATTERN,
+  ...[NUMERIC_DAY_MONTH_PATTERN, DOTTED_NUMERIC_PATTERN].map((regex): DatePattern => ({
+    regex,
     extract: (m, order) => {
       const a = +m[1], b = +m[2];
       const monthFirst = b > 12 && a <= 12 || a <= 12 && b <= 12 && order === 'MDY';
       return { day: monthFirst ? b : a, month: (monthFirst ? a : b) - 1, year: expandYear(m[3]) };
     },
-  },
-  {
-    // Dot-separated numeric dates retain their existing day-first interpretation.
-    regex: DOTTED_NUMERIC_PATTERN,
-    extract: m => ({ day: +m[1], month: +m[2] - 1, year: expandYear(m[3]) }),
-  },
+  })),
   {
     regex: COMPACT_YEAR_FIRST_PATTERN,
     extract: m => ({ year: +m[1], month: +m[2] - 1, day: +m[3] }),
@@ -219,11 +214,11 @@ export function extractAllDatesFromText(
   text: string, order: 'DMY' | 'MDY' | StatementDateOrderEvidence = 'DMY',
 ): Date[] {
   if (!text) return [];
-  const preferred = typeof order === 'string' ? order : order.kind === 'determined' ? order.order : 'DMY';
   const results: Date[] = [];
   for (const token of scanDateTokens(text)) {
     if (typeof order !== 'string' && ambiguousDayMonth(token.text, order)) continue;
-    const date = parseDate(token.text, preferred);
+    const support = typeof order === 'string' ? undefined : evidenceForDate(token.text, order);
+    const date = parseDate(token.text, typeof order === 'string' ? order : support?.kind === 'determined' ? support.order : 'DMY');
     if (date) results.push(date);
   }
   return results;
@@ -232,7 +227,7 @@ export function extractAllDatesFromText(
 function ambiguousDayMonth(token: string, evidence: StatementDateOrderEvidence): boolean {
   const dotted = token.match(DOTTED_NUMERIC_PATTERN);
   const numeric = dotted ?? token.match(NUMERIC_DAY_MONTH_PATTERN);
-  if (!numeric || (dotted ? evidence.dottedDayFirst : evidence.kind === 'determined')) return false;
+  if (!numeric || evidenceForDate(token, evidence)?.kind === 'determined') return false;
   const first = +numeric[1], second = +numeric[2];
   return first !== second && first <= 12 && second <= 12;
 }
@@ -242,11 +237,19 @@ interface DateOrderExample {
   readonly normalized: string;
 }
 
-export type StatementDateOrderEvidence = { readonly dottedDayFirst?: true } & (
+type NumericOrder = (
   | { readonly kind: 'determined'; readonly order: 'DMY' | 'MDY'; readonly example: DateOrderExample }
   | { readonly kind: 'unknown'; readonly reason: 'no_usable_numeric_dates' | 'ambiguous_numeric_dates' }
   | { readonly kind: 'conflicting'; readonly dmyExample: DateOrderExample; readonly mdyExample: DateOrderExample }
 );
+
+// Dotted dates have independent evidence. A slash-separated issue date cannot
+// establish the order of a dotted transaction column, or vice versa.
+export type StatementDateOrderEvidence = NumericOrder & { readonly dotted?: NumericOrder };
+
+function evidenceForDate(token: string, evidence: StatementDateOrderEvidence) {
+  return DOTTED_NUMERIC_PATTERN.test(token) ? evidence.dotted : evidence;
+}
 
 /** Optional extraction metadata; never substitute the interpreted date for missing source text. */
 export function readSourceDateText(value: unknown): string | undefined {
@@ -273,37 +276,66 @@ export function isDateInterpretationUncertain(raw: unknown, evidence: StatementD
   return ambiguousDayMonth(token, evidence);
 }
 
-/** Infer numeric order from source values, without assuming a default or counting votes. */
-export function identifyStatementDateOrder(text: string): StatementDateOrderEvidence {
-  let dmyExample: DateOrderExample | undefined;
-  let mdyExample: DateOrderExample | undefined;
-  let ambiguous = false;
-  let dottedDayFirst = false;
-  let dottedMonthFirst = false;
-  for (const token of scanDateTokens(text)) {
-    // A clear dotted day can support another dotted date only. A competing
-    // month-first example removes that support regardless of source order.
-    const dotted = token.text.match(DOTTED_NUMERIC_PATTERN);
-    if (dotted) {
-      const year = expandYear(dotted[3]);
-      if (+dotted[1] > 12 && parseDate(token.text)) dottedDayFirst = true;
-      if (+dotted[2] > 12 && calendarDate({ day: +dotted[2], month: +dotted[1] - 1, year })) dottedMonthFirst = true;
-      continue;
+/** Compare only a single copied numeric date with two calendar-valid readings.
+ * This cannot prove that the model copied the right cell. */
+export function contradictsBothDateReadings(raw: unknown, date: Date): boolean {
+  const text = readSourceDateText(raw);
+  if (!text) return false;
+  const [token, other] = scanDateTokens(text);
+  if (!token || other || !(DOTTED_NUMERIC_PATTERN.test(token.text) || NUMERIC_DAY_MONTH_PATTERN.test(token.text))) return false;
+  const dmy = parseDate(token.text, 'DMY');
+  const mdy = parseDate(token.text, 'MDY');
+  if (!dmy || !mdy || dmy.getTime() === mdy.getTime()) return false;
+  const actual = calendarDateKey(date);
+  return actual !== calendarDateKey(dmy) && actual !== calendarDateKey(mdy);
+}
+
+interface Examples {
+  dmy?: DateOrderExample;
+  mdy?: DateOrderExample;
+  ambiguous?: boolean;
+}
+
+function conclude({ dmy, mdy, ambiguous }: Examples): NumericOrder {
+  if (dmy && mdy) return { kind: 'conflicting', dmyExample: dmy, mdyExample: mdy };
+  if (dmy) return { kind: 'determined', order: 'DMY', example: dmy };
+  if (mdy) return { kind: 'determined', order: 'MDY', example: mdy };
+  return { kind: 'unknown', reason: ambiguous ? 'ambiguous_numeric_dates' : 'no_usable_numeric_dates' };
+}
+
+/** Infer order without voting. For tabular data, use only complete, valid date
+ * cells from the selected column. Never join adjacent cells into a date. */
+export function identifyStatementDateOrder(source: string | Iterable<string>): StatementDateOrderEvidence {
+  const regular: Examples = {};
+  const dotted: Examples = {};
+  const fields = typeof source === 'string' ? [source] : source;
+  for (const field of fields) {
+    if (typeof source !== 'string' && !parseDate(field)) continue;
+    for (const { text } of scanDateTokens(field)) {
+      const dot = text.match(DOTTED_NUMERIC_PATTERN);
+      const match = dot ?? text.match(NUMERIC_DAY_MONTH_PATTERN);
+      if (!match) continue;
+      const date = parseDate(text);
+      if (!date) continue;
+      const group = dot ? dotted : regular;
+      const example = () => ({ source: text.replace(/[ \t]+/g, ' '), normalized: calendarDateKey(date) });
+      if (+match[1] > 12) group.dmy ??= example();
+      else if (+match[2] > 12) group.mdy ??= example();
+      else group.ambiguous = true;
     }
-    const match = token.text.match(NUMERIC_DAY_MONTH_PATTERN);
-    if (!match) continue;
-    const date = parseDate(token.text);
-    if (!date) continue;
-    const first = Number(match[1]), second = Number(match[2]);
-    if (first > 12) dmyExample ??= { source: token.text.replace(/[ \t]+/g, ' '), normalized: calendarDateKey(date) };
-    else if (second > 12) mdyExample ??= { source: token.text.replace(/[ \t]+/g, ' '), normalized: calendarDateKey(date) };
-    else ambiguous = true;
   }
-  const dotted = dottedDayFirst && !dottedMonthFirst ? { dottedDayFirst: true as const } : {};
-  if (dmyExample && mdyExample) return { ...dotted, kind: 'conflicting', dmyExample, mdyExample };
-  if (dmyExample) return { ...dotted, kind: 'determined', order: 'DMY', example: dmyExample };
-  if (mdyExample) return { ...dotted, kind: 'determined', order: 'MDY', example: mdyExample };
-  return { ...dotted, kind: 'unknown', reason: ambiguous ? 'ambiguous_numeric_dates' : 'no_usable_numeric_dates' };
+  const order = conclude(regular);
+  return dotted.dmy || dotted.mdy || dotted.ambiguous ? { ...order, dotted: conclude(dotted) } : order;
+}
+
+/** Choose a convention only within the date cell's own separator family. */
+export function parseStatementDate(raw: string, evidence: StatementDateOrderEvidence) {
+  const [token] = scanDateTokens(raw);
+  const support = token && evidenceForDate(token.text, evidence);
+  const date = parseDate(raw, support?.kind === 'determined' ? support.order : 'DMY');
+  const conflict = support?.kind === 'conflicting' && date !== null &&
+    parseDate(raw, 'MDY')?.getTime() !== date.getTime();
+  return { date, conflict };
 }
 
 /**

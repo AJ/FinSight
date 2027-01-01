@@ -310,7 +310,8 @@ test('real PDF import retains an ambiguous date and offers a soft Review advisor
   expect(row.amount).toBe(12);
   expect(row.sourceDateText).toBe('04/07/2025');
   expect(row.reviewReasons).toContain('date_interpretation_uncertain');
-  expect(Number.isFinite(new Date(String(row.date)).getTime())).toBe(true);
+  const possibleDates = await page.evaluate(() => [new Date(2025, 3, 7), new Date(2025, 6, 4)].map(date => date.toISOString()));
+  expect(possibleDates).toContain(row.date);
   await page.getByRole('region', { name: 'Statement verification', exact: true })
     .getByRole('button', { name: /^Verification (Warnings|Failed)$/ }).click();
   await expect(page.getByRole('region', { name: 'Statement verification', exact: true })

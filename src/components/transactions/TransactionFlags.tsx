@@ -105,10 +105,10 @@ export function ReviewFlag({ transaction, onEdit, onChange, children, context = 
           {details.map(reason => <li key={reason}>
             <p className="font-medium">{REVIEW_REASONS[reason].label}</p>
             <p className="mt-1 text-muted-foreground">{reviewReasonHint(reason)}</p>
-            {reason === 'date_interpretation_uncertain' && <dl className="mt-2 space-y-1 text-muted-foreground">
+            {(reason === 'date_interpretation_uncertain' || reason === 'date_mismatch') && <dl className="mt-2 space-y-1 text-muted-foreground">
               <div><dt className="inline">Printed date: </dt><dd className="inline">{transaction.sourceDateText ?? 'Source date text unavailable'}</dd></div>
               <div><dt className="inline">Interpreted date: </dt><dd className="inline">{formatDate(transaction.date)}</dd></div>
-              <div><dt className="inline">Date check: </dt><dd className="inline">Inconclusive</dd></div>
+              <div><dt className="inline">Date check: </dt><dd className="inline">{reason === 'date_mismatch' ? 'Mismatch' : 'Inconclusive'}</dd></div>
             </dl>}
           </li>)}
         </ul>}

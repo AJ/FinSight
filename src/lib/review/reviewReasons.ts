@@ -4,7 +4,7 @@ import { DEBIT_SUB_TYPES, CREDIT_SUB_TYPES, type TransactionSubType } from '@/mo
 import { TransactionType } from '@/models/TransactionType';
 import { SourceType } from '@/models/SourceType';
 import type { VerificationReport } from '@/lib/verification/verificationEngine';
-import { isDateInterpretationUncertain, type StatementDateOrderEvidence } from '@/lib/parsers/dateParser';
+import { contradictsBothDateReadings, isDateInterpretationUncertain, type StatementDateOrderEvidence } from '@/lib/parsers/dateParser';
 import type { StatementFormat } from '@/types';
 import { isFormDateValid } from '@/lib/validation/transactionEditDates';
 import { isValidCombo } from '@/lib/classification/subtypeCategories';
@@ -46,6 +46,12 @@ export const REVIEW_REASONS = {
     label: 'Possible direction mismatch',
     hint: 'The source indicates the opposite of the imported debit or credit direction. Check the statement before editing.',
     action: 'Check direction',
+  },
+  date_mismatch: {
+    severity: 'advisory',
+    label: 'Imported date conflicts with the printed date',
+    hint: 'Neither day-first nor month-first order gives this date. Check the original statement and correct the transaction if needed.',
+    action: 'Check date',
   },
   date_interpretation_uncertain: {
     severity: 'advisory',
@@ -196,7 +202,7 @@ export function reviewFlagsAfterEdit(
   if (classificationChanged) clear.push(...transaction.dismissedReviewReasons.filter(isBlocking));
   if (edit.amount !== undefined && edit.amount !== transaction.amount) clear.push('amount_unconfirmed');
   if (edit.description !== undefined && edit.description !== transaction.description) clear.push('description_unconfirmed');
-  if (dateChanged) clear.push('date_interpretation_uncertain', 'date_unchecked');
+  if (dateChanged) clear.push('date_interpretation_uncertain', 'date_unchecked', 'date_mismatch');
   if (directionChanged) clear.push('possible_direction_mismatch');
   if (context === 'import') clear.push('low_confidence');
   return {
@@ -338,12 +344,17 @@ export function applyVerificationReviewReasons(
       : rejectedIds.has(t.id) || (conf !== undefined && conf < VERIFICATION_FLAG_THRESHOLD);
     const dateUncertain = evidence?.dateCheck === 'inconclusive' ||
       (!evidence && source?.dateOrderEvidence && isDateInterpretationUncertain(t.sourceDateText, source.dateOrderEvidence));
-    if (dateUncertain) {
+    // The PDF may still have copied dates when there is no summary to verify.
+    if (evidence?.dateCheck === 'mismatch' ||
+        (!evidence && source?.dateOrderEvidence && contradictsBothDateReadings(t.sourceDateText, t.date))) {
+      add.push('date_mismatch');
+      clear.push('date_interpretation_uncertain', 'date_unchecked');
+    } else if (dateUncertain) {
       add.push('date_interpretation_uncertain');
-      clear.push('date_unchecked');
+      clear.push('date_unchecked', 'date_mismatch');
     } else if (evidence?.dateCheck === 'unconfirmed') {
       add.push('date_unchecked');
-      clear.push('date_interpretation_uncertain');
+      clear.push('date_interpretation_uncertain', 'date_mismatch');
     }
     if (evidence?.amountUnconfirmed) add.push('amount_unconfirmed');
     if (evidence?.descriptionUnconfirmed) add.push('description_unconfirmed');
@@ -608,6 +619,7 @@ export const DISPLAY_ORDER: readonly ReviewReason[] = [
   'invalid_subtype_category',
   'self_transfer_unresolved',
   'low_confidence',
+  'date_mismatch',
   'date_interpretation_uncertain',
   'amount_unconfirmed',
   'description_unconfirmed',

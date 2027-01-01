@@ -3,7 +3,7 @@ import { Category, Transaction, type Currency, type SourceType } from '@/types';
 import type { ParsingError } from './contracts';
 import { type ColumnMapping, resolveAmount } from './columnDetection';
 import { type CurrencyMark, getCurrencyByCode, tabularCurrencyMarks } from './currencyDetector';
-import { excelSerialToDate, parseDate } from './dateParser';
+import { excelSerialToDate, identifyStatementDateOrder, parseStatementDate } from './dateParser';
 import { parseTabularAmounts } from './tabularAmounts';
 import { balanceSummary, isBlankOrRepeatedHeader, isExplicitZeroMovement } from './tabularRowPolicy';
 
@@ -19,21 +19,6 @@ interface Input {
   inspectCells?: (row: Row, marks: CurrencyMark[]) => string | undefined;
 }
 
-// Use the full field parser to validate clocks and calendar days. Only a
-// non-year-first, numeric text date can establish the order of other dates.
-function dateOrder(rows: Row[], column: string) {
-  let dayFirst = false;
-  let monthFirst = false;
-  for (const row of rows) {
-    const raw = row[column];
-    if (typeof raw !== 'string') continue;
-    const parts = raw.trim().match(/^(?:(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)[a-z]*[,.]?\s*)?(\d{1,2})(?:[-/]|[ \t]+)(\d{1,2})(?:[-/]|[ \t]+)(?:\d{2}|\d{4})(?=\s|$)/i);
-    if (!parts || !parseDate(raw)) continue;
-    if (+parts[1] > 12) dayFirst = true;
-    if (+parts[2] > 12) monthFirst = true;
-  }
-  return { order: monthFirst ? 'MDY' as const : 'DMY' as const, conflict: dayFirst && monthFirst };
-}
 
 /** A statement has one billed currency. A shared sign narrows the possible
  * codes without deciding between them before later rows are examined. */
@@ -70,7 +55,13 @@ function warningsFor(errors: ParsingError[]) {
 export function readTabularStatement(input: Input) {
   const { mapping, rows, sourceType } = input;
   const dateColumn = mapping.dateCol!;
-  const { order, conflict } = dateOrder(rows, dateColumn);
+  function* dateCells() {
+    for (const row of rows) {
+      const raw = row[dateColumn];
+      if (typeof raw === 'string') yield raw;
+    }
+  }
+  const evidence = identifyStatementDateOrder(dateCells());
   const errors = [...(input.errors ?? [])];
   const marks = [mapping.amountCol, mapping.creditCol, mapping.debitCol]
     .flatMap(column => column ? tabularCurrencyMarks(column) : []);
@@ -91,10 +82,12 @@ export function readTabularStatement(input: Input) {
     if (summary === 'conflict') return fail('The balance description has conflicting amount and balance values.');
 
     const raw = row[dateColumn];
-    const date = typeof raw === 'number' ? excelSerialToDate(raw, input.date1904) : parseDate(String(raw ?? ''), order);
+    const { date, conflict } = typeof raw === 'number'
+      ? { date: excelSerialToDate(raw, input.date1904), conflict: false }
+      : parseStatementDate(String(raw ?? ''), evidence);
     if (!date) return fail('unparseable date "' + String(raw ?? '') + '"');
     if (isExplicitZeroMovement(monetary.values)) return;
-    if (conflict && typeof raw === 'string' && parseDate(raw, 'DMY')?.getTime() !== date.getTime()) {
+    if (conflict) {
       return fail('The file uses both day-first and month-first dates. Write "' + raw + '" as YYYY-MM-DD.');
     }
     const typeValue = mapping.typeCol ? String(row[mapping.typeCol] ?? '') : '';

@@ -31,6 +31,26 @@ describe('per-row date interpretation uncertainty', () => {
     });
 });
 
+describe('dotted calendar dates', () => {
+  it.each(['07.15.2025', '07.15.25', '07.15.2025 11:25'])('uses %s to support earlier dotted dates only', anchor => {
+    const evidence = identifyStatementDateOrder('04.07.2025\n' + anchor);
+    expect(parseDate(anchor)).toEqual(new Date(2025, 6, 15));
+    expect(extractAllDatesFromText('04.07.2025 04/07/2025', evidence)).toEqual([new Date(2025, 3, 7)]);
+    expect(isDateInterpretationUncertain('04.07.2025', evidence)).toBe(false);
+    expect(isDateInterpretationUncertain('04/07/2025', evidence)).toBe(true);
+  });
+  it('checks leap days before accepting an example', () => {
+    expect(parseDate('02.29.2024')).toEqual(new Date(2024, 1, 29));
+    expect(parseDate('02.29.2025')).toBeNull();
+    expect(extractAllDatesFromText('04.07.2025', identifyStatementDateOrder('02.29.2025'))).toEqual([]);
+  });
+  it('uses independent evidence in the same document', () => {
+    const order = identifyStatementDateOrder('07/15/2025 15.07.2025');
+    expect(extractAllDatesFromText('04.07.2025 and 04/07/2025', order))
+      .toEqual([new Date(2025, 6, 4), new Date(2025, 3, 7)]);
+  });
+});
+
 describe('statement-wide numeric date-order evidence', () => {
   it.each(['15/07/2025', '15-07-2025', '15 07 2025', '15/07/25'])(
     'uses valid source date %s to establish DMY', source => {
@@ -113,7 +133,8 @@ describe('date field and source scanner agreement', () => {
   });
   it('requires independent dotted evidence and checks it for contradictions', () => {
     const supported = identifyStatementDateOrder('15.07.2025');
-    expect(supported).toEqual({ kind: 'unknown', reason: 'no_usable_numeric_dates', dottedDayFirst: true });
+    expect(supported).toEqual({ kind: 'unknown', reason: 'no_usable_numeric_dates',
+      dotted: { kind: 'determined', order: 'DMY', example: { source: '15.07.2025', normalized: '2025-07-15' } } });
     expect(isDateInterpretationUncertain('04.07.2025', supported)).toBe(false);
     expect(isDateInterpretationUncertain('04/07/2025', supported)).toBe(true);
     for (const text of ['31.02.2025', '15.07.2025\n07.16.2025', '07.16.2025\n15.07.2025']) {

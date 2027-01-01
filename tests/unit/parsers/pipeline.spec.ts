@@ -1634,6 +1634,27 @@ describe('processStatement — geometry header injection', () => {
   });
 });
 
+describe.each(['bank', 'credit_card'] as const)('%s printed date verification', statementType => {
+  it.each([
+    ['04.07.2025', '2025-01-02', 'date_mismatch'],
+    ['04/07/2025 12:30', '2025-01-02', 'date_mismatch'],
+    ['04.07.25', '2025-04-07', 'date_interpretation_uncertain'],
+    ['04.07.25', '2025-07-04', 'date_interpretation_uncertain'],
+    ['04/07/2025', '2025-07-04', 'date_interpretation_uncertain'],
+    ['04/07/2025 and 07/04/2025', '2025-01-02', 'date_interpretation_uncertain'],
+  ])('checks %s against %s without changing the extracted date', async (sourceDateText, date, expected) => {
+    const rows = [{ date, sourceDateText, description: 'River Cafe', amount: 12, type: 'debit', sourceLine: 2 }];
+    if (statementType === 'bank') setupBankFetch(rows); else setupCCFetch(rows);
+    const result = await processStatement('Date||Description||Amount\n' + sourceDateText + '||River Cafe||12.00', { ...defaultOptions, statementType });
+    if (!result.data) throw new Error('Missing extraction result');
+    const v = attachVerificationToExtractionBundle(result.data);
+    const [review] = applyVerificationReviewReasons(v.transactions, v.verificationReport, v);
+    expect(review.reviewReasons.filter(reason => reason.startsWith('date_'))).toEqual([expected]);
+    expect(review.date).toEqual(new Date(date + 'T00:00:00'));
+    expect(review.sourceDateText).toBe(sourceDateText);
+  });
+});
+
 describe('processStatement — full-statement date-order guidance', () => {
   it.each(['bank', 'credit_card'] as const)('%s retains ambiguous dates with a soft advisory and source text', async statementType => {
     const rows = [{ date: '2025-04-07', sourceDateText: '04/07/2025', description: 'Example merchant', amount: 12, type: 'debit', sourceLine: 2 }];

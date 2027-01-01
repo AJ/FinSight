@@ -23,6 +23,16 @@ async function parse(format: Format, dates: (string | number)[]) {
 }
 
 describe.each(['csv', 'xls', 'xlsx'] as const)('A-07 %s text-date order', format => {
+  it.each(['07.15.2025', '07.15.25', '07.15.2025 09:10'])('recognizes %s in a later row', async anchor => {
+    const result = await parse(format, ['04.07.2025', anchor]);
+    expect(result.parsingErrors).toEqual([]);
+    expect(result.transactions.map(tx => calendar(tx.date))).toEqual([[2025, 4, 7], [2025, 7, 15]]);
+  });
+  it('respects dotted day-first dates and rejects invalid supporting dates', async () => {
+    const result = await parse(format, ['04.07.25', '15.07.25', '02.29.2025']);
+    expect(result.transactions.map(tx => calendar(tx.date))).toEqual([[2025, 7, 4], [2025, 7, 15]]);
+    expect(result.parsingErrors).toHaveLength(1);
+  });
   it('uses later month-first evidence and preserves dates through serialization', async () => {
     const result = await parse(format, ['11/02/2025', '11/20/2025']);
     expect(result.parsingErrors).toEqual([]);
