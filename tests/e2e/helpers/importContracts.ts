@@ -45,7 +45,10 @@ export async function expectImportDashboard(page: Page) {
 }
 
 /** Explicit reviewer decisions for fixture transactions; the real dialog enforces permissions. */
-export async function classifyAndConfirm(page: Page) {
+export async function classifyAndConfirm(
+  page: Page,
+  checkBeforeSave?: (rows: Record<string, unknown>[]) => void,
+) {
   const initial = await getReviewSessionTransactions(page);
   const count = initial.length;
   expect(count).toBeGreaterThan(0);
@@ -82,6 +85,7 @@ export async function classifyAndConfirm(page: Page) {
       .toMatchObject(decision);
   }
   const rows = await getReviewSessionTransactions(page);
+  checkBeforeSave?.(rows);
   const previous = await getTransactionsFromStorage(page, { allowMissing: true });
   await expect(page.getByRole('button', { name: 'Confirm & Import', exact: true })).toBeEnabled();
   await page.getByRole('button', { name: 'Confirm & Import', exact: true }).click();

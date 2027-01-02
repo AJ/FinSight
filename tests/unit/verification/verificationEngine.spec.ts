@@ -19,6 +19,54 @@ describe('source verification policy', () => {
     return { result, flags: applyVerificationReviewReasons([tx], report)[0].reviewReasons };
   }
 
+  it('keeps same-day purchases distinct when the second row lacks a trailing balance', () => {
+    const text = 'Date||Description||Amount (INR)||Balance\n15/07/2025||River Cafe||100.00||500\n15/07/2025||River Cafe||250.00';
+    const second = { sourceLine: 3, description: 'River Cafe' };
+    const { result } = compare(text, { ...second, amount: 250 });
+    expect(result.amount).toBe(250);
+    expect(result.verification).toMatchObject({ lineMatched: true, amountMatched: true });
+    // The first purchase cannot corroborate the same amount on line 3.
+    const mistakenCopy = compare(text, { ...second, amount: 100 });
+    expect(mistakenCopy.result.verification.amountMatched).toBe(false);
+    expect(mistakenCopy.flags).toContain('amount_unconfirmed');
+  });
+
+  it.each([
+    ['Original Amount||Points||Billed Amount', '40.72||115||3,504.27'],
+    ['Billed Amount||Points||Original Amount', '3,504.27||115||40.72'],
+  ])('checks the billed value independently of foreign money and rewards in %s', (header, cells) => {
+    const text = `Date||Description||${header}\n15/07/2025||Example merchant||${cells}`;
+    const billed = compare(text, { amount: 3504.27, sourceLine: 2 });
+    expect(billed.result.verification.lineMatched).toBe(true);
+    for (const amount of [40.72, 115]) {
+      const { result, flags } = compare(text, { amount, sourceLine: 2 });
+      expect(result.amount).toBe(amount);
+      expect(result.verification.amountMatched).toBe(false);
+      expect(flags).toContain('amount_unconfirmed');
+    }
+  });
+
+  it('does not accept points or the original charge when both currency codes appear in the headings', () => {
+    const text = 'Date||Description||Original amount (USD)||Points||Billed amount (INR)\n15/07/2025||Example merchant||40.72||115||3,504.27';
+    for (const amount of [40.72, 115]) {
+      expect(compare(text, { amount, sourceLine: 2 }).flags).toContain('amount_unconfirmed');
+    }
+  });
+
+  it('distinguishes four fils even when the difference is below half a cent', () => {
+    const text = 'Date||Description||Amount (KWD)\n15/07/2025||Example merchant||1.234';
+    const row = { localCurrency: 'KWD', sourceLine: 2 };
+    expect(compare(text, { ...row, amount: 1.234 }).result.verification.lineMatched).toBe(true);
+    expect(compare(text, { ...row, amount: 1.230 }).flags).toContain('amount_unconfirmed');
+  });
+
+  it.each([0.9, 90, 117.30, 11730])('requires the printed credit amount %s without rescaling it', amount => {
+    const text = `Date||Description||Amount\n15/07/2025||Example merchant||${amount.toFixed(2)} Cr`;
+    const row = { sourceLine: 2, type: 'credit' as const };
+    expect(compare(text, { ...row, amount }).result.verification.lineMatched).toBe(true);
+    expect(compare(text, { ...row, amount: amount * 100 }).result.verification.amountMatched).toBe(false);
+  });
+
   it('does not flag a correct purchase merely because direction evidence is absent', () => {
     const { result, flags } = compare('15/07/2025 Example merchant 1,250.00');
     expect(result.verification).toMatchObject({ dateMatched: true, typeMatched: false });

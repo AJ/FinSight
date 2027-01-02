@@ -1,7 +1,7 @@
 import { test, expect } from '@playwright/test';
-import { setupTestContext } from '../e2e/helpers/e2eHelpers';
-import { expectImportDashboard } from '../e2e/helpers/importContracts';
-import { cardRow, cardStatement, seedLedger } from '../e2e/helpers/uiFixtures';
+import { setupTestContext } from './helpers/e2eHelpers';
+import { expectImportDashboard } from './helpers/importContracts';
+import { cardRow, cardStatement, seedLedger } from './helpers/uiFixtures';
 import { getReviewSessionTransactions, getTransactionsFromStorage } from '../utils/storageHelpers';
 
 const confirmBtn = (page: import('@playwright/test').Page) =>
@@ -12,7 +12,13 @@ async function expectStorageSaveError(page: import('@playwright/test').Page) {
   await expect(page.getByText('Some transactions may already have been saved. Check Transactions before retrying to avoid duplicates.', { exact: true })).toBeVisible();
 }
 
-test('a later statement write failure preserves the ledger and a retry adds each reviewed ID once', async ({ context, page }) => {
+// The user chose Import Anyway. The earlier purchase must survive, and the
+// new copy should appear exactly once, only after the statement also saves.
+// Reloading removes the simulated storage failure so the user can retry.
+// FIXME(A-25): The ledger can already contain the new copy after a failed
+// statement write. Once fixed, verify both the unchanged ledger and the retry
+// pass, then remove the known-issue label and keep this regression test.
+test('[Known issue A-25] a failed card statement save leaves transactions unchanged and retry saves one copy', async ({ context, page }) => {
   await setupTestContext(context);
   const incoming = cardRow({ id: 'reviewed-posting', amount: 125, description: 'Stationery purchase',
     cardIssuer: 'Example Bank', cardLastFour: '0001', sourceFileHash: 'b'.repeat(64) });
