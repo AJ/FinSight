@@ -14,14 +14,20 @@
       "amount": 500,
       "type": "credit",
       "sourceType": "credit_card",
-      "transactionSubType": "debt_payment"
+      "transactionSubType": "income",
+      "date": "2025-10-04",
+      "sourceDateText": "04/10/2025",
+      "sourceLine": 8
     },
     {
       "description": "AMAZON.IN",
       "amount": 1299,
       "type": "debit",
       "sourceType": "credit_card",
-      "transactionSubType": "purchase"
+      "transactionSubType": "purchase",
+      "date": "2025-10-05",
+      "sourceDateText": "05/10/2025",
+      "sourceLine": 9
     }
   ]
 }

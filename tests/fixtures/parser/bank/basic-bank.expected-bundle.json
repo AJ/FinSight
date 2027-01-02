@@ -11,13 +11,21 @@
       "description": "Salary Credit",
       "amount": 1000,
       "type": "credit",
-      "sourceType": "bank"
+      "sourceType": "bank",
+      "date": "2025-10-20",
+      "sourceDateText": "20/10/2025",
+      "sourceLine": 5,
+      "transactionSubType": "income"
     },
     {
-      "description": "Coffee",
+      "description": "Coffee Shop",
       "amount": 250,
       "type": "debit",
-      "sourceType": "bank"
+      "sourceType": "bank",
+      "date": "2025-10-21",
+      "sourceDateText": "21/10/2025",
+      "sourceLine": 6,
+      "transactionSubType": "purchase"
     }
   ]
 }
