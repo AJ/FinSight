@@ -37,6 +37,7 @@ function toCreditCardStatement(summary: CCSummary, fileName: string, lastTransac
     interestCharged: summary.interestCharged ?? null,
     lateFee: summary.lateFee ?? null,
     otherCharges: summary.otherCharges ?? null,
+    financeCharges: summary.financeCharges ?? null,
     cashbackEarned: summary.cashbackEarned ?? null,
     rewardPoints: summary.rewardPoints
       ? {

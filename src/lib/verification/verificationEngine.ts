@@ -1,3 +1,4 @@
+import { statementDebitTotal } from './statementDebitTotal';
 import { contradictsBothDateReadings, extractAllDatesFromText, identifyStatementDateOrder, isDateInterpretationUncertain, type StatementDateOrderEvidence } from '@/lib/parsers/dateParser';
 import { Transaction } from '@/models/Transaction';
 import { SourceType } from '@/models/SourceType';
@@ -23,6 +24,7 @@ export type StatementMeta =
       interestCharged?: number;
       lateFee?: number;
       otherCharges?: number;
+      financeCharges?: number;
       // NOTE: cashbackEarned ("earned this cycle") is NOT the same as cashback credited
       // (the amount actually applied to the card this cycle). Earned is often accrued and
       // credited in a later cycle. Only the CREDITED figure is relevant to this app's
@@ -618,24 +620,6 @@ function reconcile(
 // CC AGGREGATE VERIFICATION
 //
 
-// Resolve summary scope using ONLY the summary equation, never whichever
-// candidate happens to match the transaction extraction being verified.
-function statementDebitTotal(meta: Extract<StatementMeta, { kind: 'credit_card' }>, scale: number): {
-  amount?: number; issue?: string;
-} {
-  if (meta.purchasesAndCharges == null) return {};
-  const units = (value: number) => minorUnits(value, scale);
-  const purchases = units(meta.purchasesAndCharges);
-  const charges = units(meta.interestCharged ?? 0) + units(meta.lateFee ?? 0) + units(meta.otherCharges ?? 0);
-  if (charges === 0) return { amount: meta.purchasesAndCharges };
-  if (meta.previousBalance != null && meta.paymentsReceived != null && meta.totalDue != null) {
-    const delta = units(meta.previousBalance) + purchases - units(meta.paymentsReceived) - units(meta.totalDue);
-    const included = delta === 0;
-    const additional = delta + charges === 0;
-    if (included !== additional) return { amount: (included ? purchases : purchases + charges) / scale };
-  }
-  return { issue: 'Cannot determine whether the summary charges are included in Purchases & Charges. The debit-total comparison is unconfirmed.' };
-}
 
 function buildCCAggregate(
   transactions: Transaction[],
@@ -656,7 +640,7 @@ function buildCCAggregate(
 
   // Statement-side sums (full debit/credit stacks)
   const comparable = !totals.issue && [meta.purchasesAndCharges, meta.interestCharged, meta.lateFee,
-    meta.otherCharges, meta.paymentsReceived, meta.previousBalance, meta.totalDue]
+    meta.otherCharges, meta.financeCharges, meta.paymentsReceived, meta.previousBalance, meta.totalDue]
     .every(value => value == null || minorUnits(value, scale) / scale === value);
   const debitSummary = comparable ? statementDebitTotal(meta, scale)
     : { issue: totals.issue === 'currency'

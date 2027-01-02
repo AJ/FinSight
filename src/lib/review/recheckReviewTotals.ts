@@ -25,6 +25,7 @@ export function recheckReviewTotals(session: ReviewSessionPayload, rows: Transac
       interestCharged: summary.interestCharged ?? undefined,
       lateFee: summary.lateFee ?? undefined,
       otherCharges: summary.otherCharges ?? undefined,
+      financeCharges: summary.financeCharges ?? undefined,
     }, report);
   }
   if (session.statementType === 'bank' && 'closingBalance' in summary) {

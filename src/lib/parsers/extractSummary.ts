@@ -27,6 +27,8 @@ export interface CCSummary {
   interestCharged: number | null;
   lateFee: number | null;
   otherCharges: number | null;
+  // The reported combined figure can overlap interest and fees.
+  financeCharges?: number | null;
   cashbackEarned: number | null;
   rewardPoints: RewardPoints | null;
   previousBalanceCandidates?: Array<{ label: string; value: number }>;  // For debugging extraction strategy

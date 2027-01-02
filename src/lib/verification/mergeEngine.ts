@@ -3,6 +3,7 @@
  */
 
 import { extractionScale } from '@/lib/parsers/balanceReconcile';
+import { statementDebitTotal } from './statementDebitTotal';
 import { minorUnits } from '@/lib/currencyPrecision';
 import type { ExtractedTransaction } from '@/types/extractedTransaction';
 import type { StatementExtractionData } from '@/lib/parsers/extractionResult';
@@ -261,19 +262,17 @@ export function validateCCCrossSection(
     .filter((t) => t.type === 'credit')
     .reduce((s: number, t) => s + t.amount, 0);
 
-  // CC debit total vs purchasesAndCharges (15% tolerance)
-  if (
-    summary.purchasesAndCharges !== null &&
-    summary.purchasesAndCharges !== undefined &&
-    summary.purchasesAndCharges > 0
-  ) {
-    const debitGap = Math.abs(totalDebit - summary.purchasesAndCharges);
-    const debitGapPct = debitGap / summary.purchasesAndCharges;
+  // Compare the same debit total used by Review. The billed currency
+  // is resolved later, so preserve all supported decimal places here.
+  const { amount: expectedDebits } = statementDebitTotal(summary, extractionScale);
+  if (expectedDebits !== undefined && expectedDebits > 0) {
+    const debitGap = Math.abs(totalDebit - expectedDebits);
+    const debitGapPct = debitGap / expectedDebits;
 
     if (debitGapPct > 0.15) {
       warnings.push(
         `CC cross-section: transaction debits (${totalDebit.toFixed(2)}) differ from ` +
-        `summary purchasesAndCharges (${summary.purchasesAndCharges}) ` +
+        `summary debits (${expectedDebits}) ` +
         `by ${(debitGapPct * 100).toFixed(1)}% — review extraction`
       );
     }

@@ -43,6 +43,7 @@ export interface CreditCardStatement {
   interestCharged?: number | null;
   lateFee?: number | null;
   otherCharges?: number | null;
+  financeCharges?: number | null;
   addonCards?: AddonCard[];
   // Payment status (Feature 1)
   isPaid: boolean;

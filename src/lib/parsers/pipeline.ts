@@ -922,6 +922,7 @@ function buildVerificationInputs(
         interestCharged: ccSummary.interestCharged ?? undefined,
         lateFee: ccSummary.lateFee ?? undefined,
         otherCharges: ccSummary.otherCharges ?? undefined,
+        financeCharges: ccSummary.financeCharges ?? undefined,
         cashbackEarned: ccSummary.cashbackEarned ?? undefined,
         currency: currency.code,
       },

@@ -32,6 +32,7 @@ export interface CreditCardVerificationInputs {
     interestCharged?: number;
     lateFee?: number;
     otherCharges?: number;
+    financeCharges?: number;
     cashbackEarned?: number;
     currency?: string;
   };

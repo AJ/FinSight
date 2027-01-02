@@ -155,6 +155,7 @@ export function validateCCSummary(summary: unknown, today = new Date()): Validat
     availableCredit: read.number('availableCredit'), previousBalance: read.number('previousBalance'),
     paymentsReceived: read.number('paymentsReceived'), purchasesAndCharges: read.number('purchasesAndCharges'),
     interestCharged: read.number('interestCharged'), lateFee: read.number('lateFee'), otherCharges: read.number('otherCharges'),
+    ...(summary.financeCharges == null ? {} : { financeCharges: read.number('financeCharges') }),
     cashbackEarned: read.number('cashbackEarned'), rewardPoints: checkedRewardPoints(summary.rewardPoints, errors),
     ...(candidates === undefined ? {} : { previousBalanceCandidates: candidates }),
   };
@@ -180,6 +181,7 @@ export function validateCCSummary(summary: unknown, today = new Date()): Validat
     ['interestCharged', s.interestCharged],
     ['lateFee', s.lateFee],
     ['otherCharges', s.otherCharges],
+    ['financeCharges', s.financeCharges ?? null],
     ['cashbackEarned', s.cashbackEarned],
   ];
 
